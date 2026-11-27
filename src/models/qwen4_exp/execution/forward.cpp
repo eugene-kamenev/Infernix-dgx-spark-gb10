@@ -259,6 +259,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     std::size_t bytes = 0;
     bytes += w * t * bf * 3;                                  // residual, normalized, mix logits
     bytes += (c.hc.rank + c.hc.streams) * t * (bf + 4) + c.hc.rank * t * bf;
+    bytes += 512; // a split mix's injection rows (ops::hyper_connection_mix_split)
     bytes += h * t * bf * 4;                                  // x, y, embedding, final
     bytes += std::size_t(c.ple.embed_dim) * t * bf * 2 + (w + h) * t * bf + w * t * bf * 2;
     bytes += std::size_t(c.gdn.conv_channels()) * t * bf * 2 + std::size_t(c.gdn.value_width()) * t * bf * 4;
@@ -678,6 +679,13 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
     Tensor x = into != nullptr ? *into : work_.alloc(DType::BF16, {H, T});
     Tensor* inject_out = p.combine ? inject : nullptr;
+    if (p.inject && inject_out != nullptr) {
+        // Injection rows of their own (HyperConnectionParameters::inject): down holds the rank rows only.
+        ops::hyper_connection_mix_split(residual, p.norm, p.down.weight, p.inject->weight, p.up.weight,
+                                        p.down.policy, p.inject->policy, S, rank, config_.rms_norm_eps, x, *inject_out,
+                                        work_, s);
+        return x;
+    }
     if (pre_norm != nullptr && !ops::hyper_connection_mix_is_fused(p.down.weight, p.up.weight, H, S, rank, T)) {
         ops::hyper_connection_mix_normalized(*pre_norm, p.down.weight, p.up.weight, p.down.policy, S, rank, x,
                                              inject_out, work_, s);
@@ -694,6 +702,14 @@ Tensor Forward::inject_mix(const HyperConnectionParameters& p, const Tensor& y, 
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
     Tensor x = into != nullptr ? *into : work_.alloc(DType::BF16, {H, T});
+    if (p.inject && inject != nullptr) {
+        // The fused route reads down and the injection rows as one matrix; a split mixer runs the two Ops in turn.
+        ops::hyper_connection_inject(y, pending, residual, s);
+        ops::hyper_connection_mix_split(residual, p.norm, p.down.weight, p.inject->weight, p.up.weight,
+                                        p.down.policy, p.inject->policy, S, rank, config_.rms_norm_eps, x,
+                                        *inject, work_, s);
+        return x;
+    }
     ops::hyper_connection_inject_mix(y, pending, residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
                                      config_.rms_norm_eps, x, p.combine ? inject : nullptr, work_, s);
     return x;
@@ -1295,6 +1311,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             }
         };
         add(next.attn_hc.down.weight.payload, next.attn_hc.down.weight.payload_bytes);
+        if (next.attn_hc.inject) { add(next.attn_hc.inject->weight.payload, next.attn_hc.inject->weight.payload_bytes); }
         add(next.attn_hc.up.weight.payload, next.attn_hc.up.weight.payload_bytes);
         const LinearParameters* input  = nullptr;
         const LinearParameters* output = nullptr;
@@ -1315,6 +1332,9 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             if (extra != nullptr) { add_linear(*extra, H, ~std::size_t{0}); }
             add_linear(*output, output_k, ~std::size_t{0});
             add(next.mlp_hc.down.weight.payload, next.mlp_hc.down.weight.payload_bytes);
+            if (next.mlp_hc.inject) {
+                add(next.mlp_hc.inject->weight.payload, next.mlp_hc.inject->weight.payload_bytes);
+            }
             add(next.mlp_hc.up.weight.payload, next.mlp_hc.up.weight.payload_bytes);
             add(next.moe.router.data, next.moe.router.bytes());
             add_linear(next.moe.shared_gate_up, H, ~std::size_t{0});

@@ -61,6 +61,15 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, 
                                  const Tensor& norm_weight, const Weight& down, const Weight& up,
                                  LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
                                  Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream);
+/// hyper_connection_mix where the injection rows are their own projection: down [rank, S*H] and inject_rows
+/// [S, S*H] in different formats or parents (a GGUF import whose down is Q8_0 and whose inject rows are plain
+/// values, stored as the GGUF holds them). It runs the composed route: z's two parts by their own linears (each
+/// with its policy), the gates over both, then W_up and the collapse as hyper_connection_mix does. `inject`: FP32
+/// [S, T]. `workspace`: hyper_connection_mix_split_workspace_capacity_bytes.
+void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
+                                const Weight& inject_rows, const Weight& up, LinearPolicy policy,
+                                LinearPolicy inject_policy, std::int32_t streams, std::int32_t rank, float eps,
+                                Tensor& x, Tensor& inject, WorkspaceArena& workspace, cudaStream_t stream);
 
 /// The workspace hyper_connection_mix needs for every T in [1, max_tokens].
 [[nodiscard]] std::size_t hyper_connection_mix_workspace_capacity_bytes(
@@ -84,6 +93,11 @@ void hyper_connection_mix_normalized(const Tensor& normalized, const Weight& dow
                                      LinearPolicy policy, std::int32_t streams, std::int32_t rank,
                                      Tensor& x, Tensor* inject, WorkspaceArena& workspace,
                                      cudaStream_t stream);
+/// The workspace hyper_connection_mix_split needs for every T in [1, max_tokens], and hyper_connection_mix over
+/// down alone (a call without injects).
+[[nodiscard]] std::size_t hyper_connection_mix_split_workspace_capacity_bytes(
+    const Weight& down, const Weight& inject_rows, const Weight& up, LinearPolicy policy, LinearPolicy inject_policy,
+    std::int32_t streams, std::int32_t rank, std::int32_t max_tokens);
 
 /// residual[s*H+d,t] = bf16(residual[s*H+d,t] + inject[s,t] * y[d,t]). y: BF16 [H, T];
 /// inject: FP32 [S, T]; residual: BF16 [S*H, T], updated in place.
