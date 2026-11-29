@@ -24,6 +24,12 @@ infernix_add_test(infernix_kv_capacity_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_kv_capacity.cpp"
   LIBRARIES infernix_runtime_support)
 
+# Inkling 2's KV fit: the start and Engine::plan check the pool against what it was sized in (kv_sizing_bytes), not
+# free_device_bytes (CPU only).
+infernix_add_test(infernix_inkling2_kv_fit_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_kv_fit.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+
 infernix_add_test(infernix_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES infernix_engine infernix_core)
