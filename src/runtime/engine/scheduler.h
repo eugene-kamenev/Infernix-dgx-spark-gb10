@@ -145,6 +145,16 @@ public:
         return std::nullopt;
     }
 
+    // Whether admitting `request` would pass a waiting request whose allowance is spent: one that arrived
+    // before it and that `concurrency` admissions already passed. The worker checks it before binding a
+    // fresh candidate, and only the worker changes an allowance (admitted).
+    [[nodiscard]] static bool passes_spent(const std::deque<RequestPtr>& fresh, const Request& request,
+                                           std::uint32_t concurrency) noexcept {
+        return std::any_of(fresh.begin(), fresh.end(), [&](const auto& waiting) {
+            return waiting->id < request.id && waiting->admission_bypasses >= concurrency;
+        });
+    }
+
     void prefill_executed(std::uint32_t lane, std::uint32_t concurrency) noexcept {
         prefill_cursor_ = (lane + 1U) % concurrency;
     }
@@ -214,35 +224,48 @@ public:
             return candidates;
         }
         admission_scan_head_ = fresh.front()->id;
-        std::size_t limit    = fresh.size();
-        for (std::size_t i = 0; i < fresh.size(); ++i) {
-            if (fresh[i]->admission_bypasses >= concurrency) {
-                limit = i + 1;
-                break;
-            }
+        // The oldest waiting request whose allowance is spent: nothing that arrived after it may be admitted
+        // charged (passes_spent), so the scan holds it and what arrived before it.
+        std::optional<std::uint64_t> spent;
+        for (const auto& request : fresh) {
+            if (request->admission_bypasses >= concurrency && (!spent || request->id < *spent)) { spent = request->id; }
         }
+        const auto eligible = [&](const Request& request) {
+            return !spent || request.id <= *spent;
+        };
         if (admission_scan_requested_) {
             admission_scan_remaining_.clear();
-            for (std::size_t i = 0; i < limit; ++i) {
-                admission_scan_remaining_.push_back(fresh[i]->id);
+            for (const auto& request : fresh) {
+                if (eligible(*request)) { admission_scan_remaining_.push_back(request->id); }
             }
             admission_scan_requested_ = false;
         } else {
             // Cancellation and a newly exhausted bypass allowance can remove eligibility
             // while the pass is in progress. Keep tickets, not queue positions or iterators.
             std::erase_if(admission_scan_remaining_, [&](std::uint64_t id) {
-                return std::none_of(fresh.begin(), fresh.begin() + limit,
-                                    [id](const auto& request) { return request->id == id; });
+                return std::none_of(fresh.begin(), fresh.end(),
+                                    [&](const auto& request) { return request->id == id && eligible(*request); });
             });
         }
         if (admission_scan_remaining_.empty()) { return candidates; }
+        const auto remaining = [&](const RequestPtr& request) {
+            return std::find(admission_scan_remaining_.begin(), admission_scan_remaining_.end(), request->id) !=
+                   admission_scan_remaining_.end();
+        };
         candidates.push_back(fresh.front());
+        // The spent request itself is always tried, ahead of the capped rest: nothing that arrived after it may
+        // take a lane it could use, so leaving it out would leave a free general lane idle behind it.
+        const auto spent_request = spent ? std::find_if(fresh.begin(), fresh.end(),
+                                                        [&](const auto& request) { return request->id == *spent; })
+                                         : fresh.end();
+        if (spent_request != fresh.end() && spent_request != fresh.begin() && remaining(*spent_request)) {
+            candidates.push_back(*spent_request);
+        }
+        // Behind the head: the other requests in the rotation after the last one checked.
         std::vector<RequestPtr> younger;
-        for (std::size_t i = 1; i < limit; ++i) {
-            if (std::find(admission_scan_remaining_.begin(), admission_scan_remaining_.end(),
-                          fresh[i]->id) != admission_scan_remaining_.end()) {
-                younger.push_back(fresh[i]);
-            }
+        for (std::size_t i = 1; i < fresh.size(); ++i) {
+            if (fresh.begin() + static_cast<std::ptrdiff_t>(i) == spent_request) { continue; }
+            if (eligible(*fresh[i]) && remaining(fresh[i])) { younger.push_back(fresh[i]); }
         }
         std::sort(younger.begin(), younger.end(),
                   [](const auto& a, const auto& b) { return a->id < b->id; });
@@ -255,16 +278,21 @@ public:
         return candidates;
     }
 
+    // `admitted` leaves the fresh queue and each waiting request that arrived before it is charged one
+    // bypass. The worker checks passes_spent before it binds, and only the worker changes allowances, so a
+    // spent allowance here is a broken invariant.
     void admitted(const std::deque<RequestPtr>& fresh, const Request& admitted,
                   std::uint32_t concurrency) const {
-        for (const auto& skipped : fresh) {
-            if (skipped->id == admitted.id) { return; }
-            if (skipped->admission_bypasses >= concurrency) {
-                throw std::logic_error("fresh admission exceeded the FIFO bypass allowance");
-            }
-            ++skipped->admission_bypasses;
+        if (std::none_of(fresh.begin(), fresh.end(),
+                         [&](const auto& request) { return request->id == admitted.id; })) {
+            throw std::logic_error("admitted request is absent from the fresh queue");
         }
-        throw std::logic_error("admitted request is absent from the fresh queue");
+        if (passes_spent(fresh, admitted, concurrency)) {
+            throw std::logic_error("fresh admission exceeded the FIFO bypass allowance");
+        }
+        for (const auto& skipped : fresh) {
+            if (skipped->id < admitted.id) { ++skipped->admission_bypasses; }
+        }
     }
 
     template <class Slots>

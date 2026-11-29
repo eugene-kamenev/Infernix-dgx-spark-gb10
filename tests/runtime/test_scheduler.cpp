@@ -215,6 +215,47 @@ void test_scan_keeps_unexamined_candidates() {
             "a later capacity event did not retry a previously failed request");
 }
 
+void test_admission_charges_by_arrival_not_queue_position() {
+    // The worker assigns identities with the queue position, but an admission charges by arrival (id),
+    // not by the place a request happens to hold in the queue.
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(3), request(1), request(2)};
+    scheduler.admitted(fresh, *fresh.front(), 2);
+    require(fresh[0]->admission_bypasses == 0, "an admitted request charged itself");
+    require(fresh[1]->admission_bypasses == 1 && fresh[2]->admission_bypasses == 1,
+            "an admission charged by queue position, not by arrival");
+}
+
+void test_scan_holds_the_oldest_spent_arrival() {
+    // Arrival 2 has spent its allowance while it waits behind the head: the scan tries it first and
+    // nothing that arrived after it is a charged candidate.
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(1), request(4), request(2), request(3)};
+    fresh[2]->admission_bypasses = 2;
+    scheduler.begin_admission_scan();
+    const auto candidates = scheduler.fresh_candidates(fresh, 2);
+    require(candidates.size() == 2 && candidates[0]->id == 1 && candidates[1]->id == 2,
+            "the scan did not try the spent request right after the head");
+    require(std::none_of(candidates.begin(), candidates.end(),
+                         [](const auto& request) { return request->id == 3 || request->id == 4; }),
+            "the scan offered a request that arrived after the spent one");
+}
+
+void test_an_admission_never_passes_a_spent_request() {
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(1), request(3)};
+    fresh[0]->admission_bypasses = 2;
+    require(!Scheduler::passes_spent(fresh, *fresh[0], 2), "the spent request was barred by itself");
+    require(Scheduler::passes_spent(fresh, *fresh[1], 2),
+            "a later admission did not see the spent request ahead of it");
+    bool threw = false;
+    try {
+        scheduler.admitted(fresh, *fresh[1], 2);
+    } catch (const std::logic_error&) { threw = true; }
+    require(threw, "a charged admission passed a spent request");
+    require(fresh[0]->admission_bypasses == 2, "a refused admission charged the spent request again");
+}
+
 void test_pressure_victims_and_first_unit() {
     Scheduler scheduler;
     Slots slots{};
@@ -426,6 +467,9 @@ int main() {
         test_fifo_bypass_survives_pressure();
         test_scan_progress_and_waiter_barrier();
         test_scan_keeps_unexamined_candidates();
+        test_admission_charges_by_arrival_not_queue_position();
+        test_scan_holds_the_oldest_spent_arrival();
+        test_an_admission_never_passes_a_spent_request();
         test_pressure_victims_and_first_unit();
         test_restore_events();
         test_prefill_replay_round_robin();
