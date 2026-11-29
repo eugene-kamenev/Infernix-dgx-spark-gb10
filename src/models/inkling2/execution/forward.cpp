@@ -927,9 +927,15 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         // One column: the router and the experts in one launch (the same bits).
         moe::moe_single(xm, experts_x, op.router, op.router_bias, c_.route_scale, op.bank, b_.moe, b_.experts, stream);
     } else {
+        const float prune_tau = T >= 2 ? draft_prune_threshold_ : 0.0F;
         moe::moe_route(xm, T, op.router, op.router_bias, op.bank.experts, kH, c_.route_scale, b_.moe, stream,
-                       reading ? b_.expert_record + static_cast<std::size_t>(v) * moe::kTopK : nullptr);
+                       reading ? b_.expert_record + static_cast<std::size_t>(v) * moe::kTopK : nullptr, prune_tau,
+                       prune_tau > 0.0F ? b_.lane : nullptr);
         mark("router");
+        if (prune_tau > 0.0F) {
+            CUDA_CHECK(cudaMemsetAsync(
+                b_.experts, 0, static_cast<std::size_t>(T) * moe::kTopK * kH * sizeof(std::uint16_t), stream));
+        }
         moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
     }
     mark("experts");

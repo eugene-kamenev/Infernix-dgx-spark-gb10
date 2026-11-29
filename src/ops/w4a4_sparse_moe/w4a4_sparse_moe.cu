@@ -184,18 +184,39 @@ constexpr int kDispatchThreads = 256;
 // ascending expert id, entries in ascending order within each expert, and the per-call state cleared. Counts live
 // in shared memory and one block scan gives each expert its offset and its job index together (count in the low
 // 16 bits, has-entries in the high ones), so no thread walks the experts.
-__device__ void dispatch_block(const std::int32_t* routed, int columns, int experts, const Workspace& ws,
-                               std::int32_t* cursor) {
+__device__ void dispatch_block(const Routing& routing, int columns, int experts, const Workspace& ws,
+                               std::int32_t* cursor, float draft_prune_threshold = 0.0F, float route_scale = 0.0F,
+                               const std::int32_t* column_lanes = nullptr) {
     __shared__ std::int32_t counts[kDispatchThreads];
+    __shared__ std::int32_t has_base[kDispatchThreads];
+    __shared__ float weight_sum[kDispatchThreads];
     __shared__ std::int32_t warp_sums[kDispatchThreads / 32];
     const int tid = static_cast<int>(threadIdx.x), lane = tid % 32, warp = tid / 32, n = columns * kTopK;
-    counts[tid] = 0;
+    const bool prune = columns >= 2 && draft_prune_threshold > 0.0F && column_lanes != nullptr &&
+                       routing.gamma != nullptr && route_scale > 0.0F;
+    counts[tid]     = 0;
+    has_base[tid]   = 0;
+    weight_sum[tid] = 0.0F;
     if (tid < experts) { ws.job_done[tid] = 0U; }
     for (int i = tid; i < n; i += kDispatchThreads) { ws.h_amax[i] = 0U; }
     __syncthreads();
-    for (int i = tid; i < n; i += kDispatchThreads) { atomicAdd(&counts[routed[i]], 1); }
+    for (int i = tid; i < n; i += kDispatchThreads) {
+        const int e = routing.experts[i];
+        atomicAdd(&counts[e], 1);
+        if (prune) {
+            const int t = i / kTopK;
+            if (column_lanes[t] < 0 || t == 0 || column_lanes[t] != column_lanes[t - 1]) {
+                has_base[e] = 1;
+            } else {
+                atomicAdd(&weight_sum[e], routing.gamma[i]);
+            }
+        }
+    }
     __syncthreads();
-    const int count = counts[tid];
+    const int raw_count = counts[tid];
+    const bool drop     = prune && tid < experts && raw_count != 0 && has_base[tid] == 0 &&
+                      weight_sum[tid] < draft_prune_threshold * route_scale;
+    const int count  = drop ? 0 : raw_count;
     const int packed = count | ((count != 0 ? 1 : 0) << 16);
     int inclusive    = packed;
 #pragma unroll
@@ -215,6 +236,7 @@ __device__ void dispatch_block(const std::int32_t* routed, int columns, int expe
         cursor[tid]     = offset;
         if (count != 0) { ws.jobs[job] = tid; }
     }
+    if (prune) { has_base[tid] = drop ? 1 : 0; }
     if (tid == kDispatchThreads - 1) {
         const int total = before + inclusive; // every expert slot past `experts` has count 0
         ws.offsets[experts] = total & 0xFFFF;
@@ -226,11 +248,14 @@ __device__ void dispatch_block(const std::int32_t* routed, int columns, int expe
         const unsigned lane_mask_lt = (1U << tid) - 1U;
         for (int base = 0; base < n; base += 32) {
             const int i      = base + tid;
-            const int e      = i < n ? routed[i] : -1 - tid; // distinct sentinels past the end
-            const unsigned m = __match_any_sync(0xFFFFFFFFU, e);
-            if (i < n) { ws.entries[cursor[e] + __popc(m & lane_mask_lt)] = i; }
+            const bool live  = i < n;
+            const int e      = live ? routing.experts[i] : -1 - tid;
+            const bool keep  = live && (!prune || has_base[e] == 0);
+            const int key    = keep ? e : -1 - tid; // distinct sentinels past the end or pruned
+            const unsigned m = __match_any_sync(0xFFFFFFFFU, key);
+            if (keep) { ws.entries[cursor[e] + __popc(m & lane_mask_lt)] = i; }
             __syncwarp();
-            if (i < n && (m & lane_mask_lt) == 0U) { cursor[e] += __popc(m); }
+            if (keep && (m & lane_mask_lt) == 0U) { cursor[e] += __popc(m); }
             __syncwarp();
         }
     }
@@ -240,7 +265,7 @@ __device__ void dispatch_block(const std::int32_t* routed, int columns, int expe
 __global__ void __launch_bounds__(kDispatchThreads) dispatch_kernel(Routing routing, int columns, int experts,
                                                                      Workspace ws) {
     __shared__ std::int32_t cursor[256];
-    dispatch_block(routing.experts, columns, experts, ws, cursor);
+    dispatch_block(routing, columns, experts, ws, cursor);
 }
 
 // ---------------------------------------------------------------------------- router
@@ -253,7 +278,9 @@ constexpr int kRouteChunks  = Inkling::kHidden / 256; // 16-byte chunks of a row
 __global__ void __launch_bounds__(kRouteThreads) route_kernel(const std::uint16_t* __restrict__ x, int columns,
                                                               const std::uint16_t* __restrict__ router,
                                                               const float* __restrict__ bias, int experts,
-                                                              float route_scale, Workspace ws, std::int32_t* record) {
+                                                              float route_scale, Workspace ws, std::int32_t* record,
+                                                              float draft_prune_threshold,
+                                                              const std::int32_t* column_lanes) {
     __shared__ std::int32_t cursor[256];
     __shared__ float keys[kRouteWarps][256];
     __shared__ float sel[kRouteWarps][kTopK];
@@ -304,7 +331,8 @@ __global__ void __launch_bounds__(kRouteThreads) route_kernel(const std::uint16_
                               sel[warp], lane, ws.routed + t * kTopK, ws.gamma + t * kTopK);
     }
     __syncthreads();
-    dispatch_block(ws.routed, columns, experts, ws, cursor);
+    dispatch_block(Routing{ws.routed, ws.gamma}, columns, experts, ws, cursor, draft_prune_threshold, route_scale,
+                   column_lanes);
     if (tid == 0) { *ws.route_done = 0U; }
     if (record != nullptr && tid < kTopK) { // the last column's experts: a later call's prefetch hint (relaxed)
         asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" ::"l"(record + tid), "r"(ws.routed[(columns - 1) * kTopK + tid])
@@ -1996,13 +2024,15 @@ Workspace carve_workspace(void* base, std::int32_t experts, std::int32_t interme
 
 void moe_route(const std::uint16_t* x, std::int32_t columns, const std::uint16_t* router, const float* bias,
                std::int32_t experts, std::int32_t hidden, float route_scale, const Workspace& workspace,
-               cudaStream_t stream, std::int32_t* record) {
+               cudaStream_t stream, std::int32_t* record, float draft_prune_threshold,
+               const std::int32_t* column_lanes) {
     if (hidden != Inkling::kHidden || experts <= 0 || experts > 256 || columns <= 0 || columns > workspace.capacity) {
         throw std::invalid_argument("w4a4_sparse_moe router: H = 2304, at most 256 experts, 1..capacity columns");
     }
     const dim3 grid((experts + kRouteWarps - 1) / kRouteWarps, (columns + kRouteColumns - 1) / kRouteColumns);
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic, {grid, dim3(kRouteThreads), 0, stream}, route_kernel, x,
-                                columns, router, bias, experts, route_scale, workspace, record));
+                                columns, router, bias, experts, route_scale, workspace, record, draft_prune_threshold,
+                                column_lanes));
     check_launch("router");
 }
 

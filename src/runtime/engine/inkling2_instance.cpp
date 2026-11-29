@@ -89,6 +89,7 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .causal_scoring  = options.purpose == EnginePurpose::CausalScoring,
             .lossless        = options.lossless,
             .reference       = options.reference,
+            .fast_paths      = options.fast_paths,
             .prefill_chunk   = options.prefill_chunk,
             .use_cuda_graph  = options.use_cuda_graph,
             .dspark            = options.speculative.backend == SpeculativeBackend::DSpark &&

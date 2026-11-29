@@ -206,6 +206,7 @@ public:
     // Profiling: `marker` is called with each Op's name right after its launches (null: none), so a caller can record
     // events between them.
     void set_marker(std::function<void(const char*)> marker) { marker_ = std::move(marker); }
+    void set_draft_prune_threshold(float threshold) noexcept { draft_prune_threshold_ = threshold; }
     // ScoreOptions::prompt_hidden_states: while set, the calls copy `column` of each layer's output on its last visit
     // (the prelude's and coda's only visit, the core's third pass) to rows[layer][H] (BF16), and hidden_counts()[layer]
     // counts the row written.
@@ -268,6 +269,7 @@ private:
     ops::w4a4_moe::ExpertActivation activation_ = ops::w4a4_moe::ExpertActivation::Checkpoint;
     bool a8_                 = false;
     ops::inkling2::KvCodec window_codec_ = ops::inkling2::KvCodec::Bf16;
+    float draft_prune_threshold_ = 0.0F;
     std::int32_t max_groups_ = 0;
     std::int32_t staging_pages_ = 0;
     std::int32_t columns_   = 0;

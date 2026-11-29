@@ -161,9 +161,14 @@ inline constexpr std::int32_t kPromptHRowBytes = 1152 / 2 + 80;            // 57
 // (E <= 256), bias FP32 [E]. The routing lands in the workspace (routed_routing).
 // `record`, if set, receives the last column's kTopK experts in slot order (relaxed stores: a later call's prefetch
 // hint, moe_prefetch_l2 reads it with relaxed loads, so a record rewritten while it is read is a defined, stale hint).
+// Optional `draft_prune_threshold` (> 0, with `columns >= 2` and non-null `column_lanes`): prunes any routed expert
+// not used by any lane's base column (column `t == 0 || column_lanes[t] != column_lanes[t - 1]`) whose summed
+// normalized routing weight across draft columns is `< draft_prune_threshold * route_scale`. Pruned experts are
+// omitted from `workspace.jobs` / `workspace.entries` (callers must ensure `outputs` slots are zeroed).
 void moe_route(const std::uint16_t* x, std::int32_t columns, const std::uint16_t* router, const float* bias,
                std::int32_t experts, std::int32_t hidden, float route_scale, const Workspace& workspace,
-               cudaStream_t stream, std::int32_t* record = nullptr);
+               cudaStream_t stream, std::int32_t* record = nullptr, float draft_prune_threshold = 0.0F,
+               const std::int32_t* column_lanes = nullptr);
 
 // The workspace's routing (moe_route's output) as a Routing.
 [[nodiscard]] inline Routing routed_routing(const Workspace& workspace) noexcept {

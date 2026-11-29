@@ -418,6 +418,16 @@ public:
                 align_256(4)) {
         const StateLayout& layout = forward_.layout();
         const std::uint32_t pages = pages_per_lane(o_.max_context);
+        if (o_.fast_paths && !o_.lossless) {
+            const char* env = std::getenv("INFERNIX_DRAFT_EXPERT_PRUNE");
+            if (env != nullptr && env[0] != '\0') {
+                char* end     = nullptr;
+                const float v = std::strtof(env, &end);
+                if (end != env && *end == '\0' && std::isfinite(v) && v > 0.0F) {
+                    forward_.set_draft_prune_threshold(v);
+                }
+            }
+        }
         if (o_.lossless) {
             lossless_ = std::make_unique<LosslessForward>(p_, lossless_columns(o_), o_.reference, lossless_keys(o_));
         } else if (o_.causal_scoring) { // ScoreOptions::prompt_hidden_states: BF16 [layers][H]

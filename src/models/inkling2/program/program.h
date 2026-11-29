@@ -311,6 +311,7 @@ struct ProgramOptions {
     // (--reference: V stored as the bf16 profile's FP16).
     bool lossless  = false;
     bool reference = false;
+    bool fast_paths = true;
     // Columns a prefill call takes of one lane (1..kMaxPrefillChunk); the forward's call capacity follows it.
     std::uint32_t prefill_chunk = kDefaultPrefillChunk;
     bool use_cuda_graph         = true;

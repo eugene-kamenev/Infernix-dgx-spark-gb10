@@ -988,7 +988,7 @@ void launch_dmma(const MmaParams& p, std::int32_t tiles, cudaStream_t stream) {
     } else if (p.seg[0].codes != nullptr) {
         CUDA_CHECK(
             pdl::launch_consumer(config, projections_dmma_kernel<Splits, NT, Out, MmaFormat::Q8, kDmmaQ8Ahead>, p));
-    } else if (tiles * Splits <= kDmmaDeepWarps) {
+    } else if (d::device_sm_count() <= 64 || tiles * Splits <= kDmmaDeepWarps) {
         CUDA_CHECK(
             pdl::launch_consumer(config, projections_dmma_kernel<Splits, NT, Out, MmaFormat::BF16, kDmmaDeep>, p));
     } else {
@@ -1001,8 +1001,9 @@ void launch_dmma(const MmaParams& p, std::int32_t tiles, cudaStream_t stream) {
 // in the launch (loads in flight on every SM), each run at least 4 blocks.
 int dmma_splits(std::int32_t k, std::int32_t tiles) {
     const int blocks = k / 32;
+    const int target = d::device_sm_count() <= 64 ? 4096 : 2048;
     int splits       = 1;
-    while (splits < 16 && tiles * splits < 2048 && blocks % (2 * splits) == 0 && blocks / (2 * splits) >= 4) {
+    while (splits < 16 && tiles * splits < target && blocks % (2 * splits) == 0 && blocks / (2 * splits) >= 4) {
         splits *= 2;
     }
     return splits;

@@ -1669,11 +1669,167 @@ void native_core_case() {
     cuda_check(cudaFree(d_bad), "cudaFree");
 }
 
+void draft_prune_case() {
+    constexpr int T = 8;
+    constexpr float kRouteScale = 8.0F;
+    constexpr float kTau        = 0.15F;
+    const HostBank b            = make_bank(false, 131U);
+    DeviceBank db{upload(b.records), upload(b.amax), upload(std::vector<float>{b.den[0], b.den[1]})};
+    moe::Bank bank;
+    bank.records       = db.records;
+    bank.record_stride = b.stride;
+    bank.format        = moe::ExpertFormat::Nvfp4FourOverSix;
+    bank.amax          = db.amax;
+    bank.denominators  = db.den;
+    bank.experts       = E;
+    bank.hidden        = H;
+    bank.intermediate  = I;
+
+    std::mt19937 rng(211);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<std::uint16_t> w(std::size_t(E) * H);
+    for (auto& v : w) { v = canon::f32_to_bf16_rn(normal(rng) * 0.02F); }
+    std::vector<float> bias(E);
+    for (float& v : bias) { v = normal(rng) * 0.01F; }
+    std::vector<std::uint16_t> x(std::size_t(T) * H);
+    std::vector<std::uint8_t> rows_bytes;
+    std::vector<float> amaxes(T);
+    const int row_bytes = moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, H);
+    rows_bytes.reserve(std::size_t(T) * row_bytes);
+    for (int t = 0; t < T; ++t) {
+        std::vector<float> xf(H);
+        for (int k = 0; k < H; ++k) {
+            x[std::size_t(t) * H + k] = canon::f32_to_bf16_rn(normal(rng));
+            xf[k]                     = canon::bf16_to_f32(x[std::size_t(t) * H + k]);
+        }
+        const QuantRow q = quantize_a4(xf);
+        rows_bytes.insert(rows_bytes.end(), q.bytes.begin(), q.bytes.end());
+        amaxes[t] = q.amax;
+    }
+
+    const std::vector<std::int32_t> lanes = {0, 0, 0, 0, 1, 1, 1, 1};
+    std::uint16_t* d_w       = upload(w);
+    float* d_bias            = upload(bias);
+    std::uint16_t* d_x       = upload(x);
+    std::uint8_t* d_rows     = upload(rows_bytes);
+    float* d_amax            = upload(amaxes);
+    std::int32_t* d_lanes    = upload(lanes);
+    const std::size_t ws_bytes = moe::workspace_bytes(E, I, moe::kMaxColumns);
+    void* workspace          = nullptr;
+    cuda_check(cudaMalloc(&workspace, ws_bytes), "cudaMalloc ws");
+    cuda_check(cudaMemset(workspace, 0, ws_bytes), "cudaMemset ws");
+    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, moe::kMaxColumns);
+    std::uint16_t *d_ref = nullptr, *d_out = nullptr;
+    cuda_check(cudaMalloc(&d_ref, std::size_t(T) * K * H * 2), "cudaMalloc ref");
+    cuda_check(cudaMalloc(&d_out, std::size_t(T) * K * H * 2), "cudaMalloc out");
+
+    moe::Activations act{d_rows, d_amax, T};
+    moe::moe_route(d_x, T, d_w, d_bias, E, H, kRouteScale, ws, nullptr);
+    moe::moe_experts(act, moe::routed_routing(ws), bank, ws, d_ref, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "unpruned");
+    const auto unpruned_routed = download(ws.routed, std::size_t(T) * K);
+    const auto unpruned_gamma  = download(ws.gamma, std::size_t(T) * K);
+    const auto unpruned_counts = download(ws.counts, E);
+    const auto ref             = download(d_ref, std::size_t(T) * K * H);
+
+    moe::moe_route(d_x, T, d_w, d_bias, E, H, kRouteScale, ws, nullptr, nullptr, kTau, d_lanes);
+    cuda_check(cudaMemsetAsync(d_out, 0, std::size_t(T) * K * H * 2, nullptr), "memset out");
+    moe::moe_experts(act, moe::routed_routing(ws), bank, ws, d_out, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "pruned");
+
+    const auto pruned_routed  = download(ws.routed, std::size_t(T) * K);
+    const auto pruned_gamma   = download(ws.gamma, std::size_t(T) * K);
+    const auto counts         = download(ws.counts, E);
+    const auto offsets        = download(ws.offsets, E + 1);
+    const auto entries        = download(ws.entries, std::size_t(T) * K);
+    const auto jobs           = download(ws.jobs, E);
+    const int job_count       = download(ws.job_count, 1)[0];
+    const auto out            = download(d_out, std::size_t(T) * K * H);
+
+    check(pruned_routed == unpruned_routed && pruned_gamma == unpruned_gamma,
+          "draft prune changed routing ids or gamma");
+
+    std::vector<bool> has_base(E, false);
+    std::vector<float> wsum(E, 0.0F);
+    for (int t = 0; t < T; ++t) {
+        const bool is_base = lanes[t] < 0 || t == 0 || lanes[t] != lanes[t - 1];
+        for (int j = 0; j < K; ++j) {
+            const int entry = t * K + j;
+            const int e     = unpruned_routed[entry];
+            if (is_base) {
+                has_base[e] = true;
+            } else {
+                wsum[e] += unpruned_gamma[entry];
+            }
+        }
+    }
+    std::vector<bool> expected_pruned(E, false);
+    int pruned_expert_count = 0, kept_draft_only_count = 0;
+    for (int e = 0; e < E; ++e) {
+        if (unpruned_counts[e] == 0) { continue; }
+        expected_pruned[e] = !has_base[e] && wsum[e] < kTau * kRouteScale;
+        if (expected_pruned[e]) {
+            ++pruned_expert_count;
+        } else if (!has_base[e]) {
+            ++kept_draft_only_count;
+        }
+    }
+    check(pruned_expert_count > 0, "draft_prune_case expected at least one pruned draft-only expert");
+
+    int count_mismatch = 0, dispatch_bad = 0, listed = 0;
+    for (int e = 0; e < E; ++e) {
+        const int exp_count = expected_pruned[e] ? 0 : unpruned_counts[e];
+        if (counts[e] != exp_count) { ++count_mismatch; }
+        if (offsets[e + 1] - offsets[e] != exp_count) { ++dispatch_bad; }
+        for (int i = offsets[e]; i < offsets[e + 1]; ++i) {
+            if (unpruned_routed[entries[i]] != e || (i > offsets[e] && entries[i] <= entries[i - 1])) { ++dispatch_bad; }
+        }
+        if (exp_count > 0 && (listed >= job_count || jobs[listed++] != e)) { ++dispatch_bad; }
+    }
+    if (listed != job_count) { ++dispatch_bad; }
+
+    int base_diff = 0, kept_diff = 0, pruned_nonzero = 0;
+    for (int t = 0; t < T; ++t) {
+        const bool is_base = t == 0 || lanes[t] != lanes[t - 1];
+        for (int j = 0; j < K; ++j) {
+            const int entry = t * K + j;
+            const int e     = unpruned_routed[entry];
+            for (int h = 0; h < H; ++h) {
+                const std::size_t idx = std::size_t(entry) * H + h;
+                if (expected_pruned[e]) {
+                    if (out[idx] != 0) { ++pruned_nonzero; }
+                } else {
+                    if (out[idx] != ref[idx]) {
+                        ++kept_diff;
+                        if (is_base) { ++base_diff; }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("draft prune (tau=%.2f, scale=%.1f): pruned=%d experts, kept_draft_only=%d; counts_bad=%d, "
+                "dispatch_bad=%d, base_diff=%d, kept_diff=%d, pruned_nonzero=%d\n",
+                kTau, kRouteScale, pruned_expert_count, kept_draft_only_count, count_mismatch, dispatch_bad, base_diff,
+                kept_diff, pruned_nonzero);
+    check(count_mismatch == 0, "draft prune expert counts differ from oracle");
+    check(dispatch_bad == 0, "draft prune dispatch offsets/entries/jobs inconsistent");
+    check(base_diff == 0 && kept_diff == 0, "draft prune altered kept/base expert outputs");
+    check(pruned_nonzero == 0, "pruned draft expert output slot was non-zero");
+
+    for (void* p : {static_cast<void*>(db.records), static_cast<void*>(db.amax), static_cast<void*>(db.den),
+                    static_cast<void*>(d_w), static_cast<void*>(d_bias), static_cast<void*>(d_x),
+                    static_cast<void*>(d_rows), static_cast<void*>(d_amax), static_cast<void*>(d_lanes), workspace,
+                    static_cast<void*>(d_ref), static_cast<void*>(d_out)}) {
+        cuda_check(cudaFree(p), "cudaFree");
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(w4a4_sparse_moe) {
     native_core_case();
     router_case();
+    draft_prune_case();
     single_case(false);
     single_case(false, false, moe::Nvfp4Core::Exact);
     single_case(true);
