@@ -396,7 +396,9 @@ void PrefixCache::poll() {
             index_->supersede(*c.capture.supersedes, c.capture.continuation);
         }
         if (c.capture.anchor.valid()) { index_->unpin_node(c.capture.anchor); }
-        published_[c.capture.id] = result;
+        // A capture forgotten while it copied (its lane released with it in flight) keeps no result: nothing would
+        // ever read or erase it.
+        if (!c.forgotten) { published_[c.capture.id] = result; }
         for (cudaEvent_t event : c.events) { recycle(event); }
         captures_.pop_front();
     }
@@ -450,7 +452,12 @@ std::optional<pc::PublishResult> PrefixCache::capture_result(std::uint64_t id) c
     return found->second;
 }
 
-void PrefixCache::forget_capture(std::uint64_t id) noexcept { published_.erase(id); }
+void PrefixCache::forget_capture(std::uint64_t id) noexcept {
+    published_.erase(id);
+    for (PendingCapture& c : captures_) {
+        if (c.capture.id == id) { c.forgotten = true; }
+    }
+}
 
 // ---- restores --------------------------------------------------------------------------------------
 
