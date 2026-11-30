@@ -33,6 +33,7 @@ struct RequestLogRotation {
 
 struct ServeOptions {
     bool help_requested = false;
+    bool plan_only      = false;
     std::string artifact_path;
     std::filesystem::path lora_path;
     std::filesystem::path ablate_sidecar_path;
@@ -158,6 +159,10 @@ struct ServeOptions {
 // without the dashes (product/config/config_file.h); options on the command line override the
 // file, and the file overrides the defaults.
 ServeOptions parse_serve_options(int argc, char** argv);
+// Lowers ServeOptions to the EngineOptions used by both --plan and Engine startup.
+[[nodiscard]] infernix::EngineOptions to_engine_options(const ServeOptions& options);
+// Renders an EnginePlan (per-component device/host/reserve bytes and fit status) for --plan.
+[[nodiscard]] std::string format_engine_plan(const infernix::EnginePlan& plan);
 // "off", "stop" or "conclude".
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept;
 std::string resolve_public_model_id(const ServeOptions& options,

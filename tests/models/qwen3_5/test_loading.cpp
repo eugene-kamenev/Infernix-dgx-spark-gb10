@@ -237,6 +237,15 @@ void logical_data_and_instances() {
             "config did not drive layer geometry and compact indices");
     require(expanded.materialization().device_capacity_bytes == capacity,
             "cross-layer sharing duplicated parent storage");
+    {
+        auto geometry_model = qwen::materialize_geometry_model(qwen::plan_load(changed));
+        require(geometry_model->config().text.hidden_size == 128 &&
+                    geometry_model->weights().text.layers.size() == 2 &&
+                    !geometry_model->weight_data().empty(),
+                "geometry-only materialization did not bind config, weights and weight data");
+        require(geometry_model->storage_stats().h2d_bytes == 0,
+                "geometry-only materialization uploaded weight data to device");
+    }
 }
 
 void native_uses() {

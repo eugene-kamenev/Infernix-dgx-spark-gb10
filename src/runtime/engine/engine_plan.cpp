@@ -11,9 +11,11 @@ namespace infernix::runtime {
 
 void plan_readings(EnginePlan& plan, std::string gpu_name, const VramSnapshot& vram, const HostMemorySnapshot& host,
                    const EngineOptions& options) {
-    plan.gpu.name        = std::move(gpu_name);
-    plan.gpu.total_bytes = vram.device_total;
-    plan.gpu.free_bytes  = vram.device_free;
+    plan.gpu.name              = std::move(gpu_name);
+    plan.gpu.total_bytes       = vram.device_total;
+    plan.gpu.free_bytes        = vram.device_free;
+    plan.gpu.reclaimable_bytes = vram.integrated ? vram.reclaimable : 0;
+    plan.gpu.integrated        = vram.integrated;
     plan.gpu.budget_bytes.reset();
     if (vram.has_budget) { plan.gpu.budget_bytes = vram.local_budget; }
     plan.ram.total_bytes     = host.total_physical;
@@ -27,9 +29,14 @@ void plan_refuse(EnginePlan& plan, std::string refusal) {
 }
 
 std::size_t free_device_bytes(const VramSnapshot& s) noexcept {
-    if (!s.has_budget) { return s.device_free; }
+    std::uint64_t free_pool = s.device_free;
+    if (s.integrated && s.reclaimable > 0) {
+        free_pool = s.device_free + s.reclaimable;
+        if (s.device_total > 0) { free_pool = std::min<std::uint64_t>(free_pool, s.device_total); }
+    }
+    if (!s.has_budget) { return static_cast<std::size_t>(free_pool); }
     const std::uint64_t left = s.local_budget > s.local_usage ? s.local_budget - s.local_usage : 0U;
-    return static_cast<std::size_t>(std::min<std::uint64_t>(s.device_free, left));
+    return static_cast<std::size_t>(std::min<std::uint64_t>(free_pool, left));
 }
 
 std::size_t kv_sizing_bytes(const VramSnapshot& s, bool automatic, std::size_t headroom, std::size_t retry_headroom) {
@@ -39,7 +46,12 @@ std::size_t kv_sizing_bytes(const VramSnapshot& s, bool automatic, std::size_t h
     } else if (s.has_budget) {
         return free_device_bytes(s);
     }
-    return kv_available_bytes(automatic, s.device_free, budget_left, headroom,
+    std::uint64_t free_pool = s.device_free;
+    if (s.integrated && s.reclaimable > 0) {
+        free_pool = s.device_free + s.reclaimable;
+        if (s.device_total > 0) { free_pool = std::min<std::uint64_t>(free_pool, s.device_total); }
+    }
+    return kv_available_bytes(automatic, static_cast<std::size_t>(free_pool), budget_left, headroom,
                               static_cast<std::size_t>(expert_offload::kVramBudgetMarginBytes) + retry_headroom);
 }
 

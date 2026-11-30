@@ -1,4 +1,5 @@
 #include "test_temp_path.h"
+#include "product/logging/pretty_format.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
 
@@ -1399,6 +1400,152 @@ int main() {
         }
         std::error_code ignored;
         std::filesystem::remove(config, ignored);
+    }
+
+    {
+        const ServeOptions positional_plan =
+            parse({"infernix-serve", "model.infernix", "--plan", "--max-context", "1048576",
+                   "--max-concurrency", "2", "--kv-capacity", "2097152", "--kv-dtype", "int8"});
+        failures += check(positional_plan.plan_only && positional_plan.artifact_path == "model.infernix" &&
+                              positional_plan.max_context == 1048576 && positional_plan.max_concurrency == 2 &&
+                              positional_plan.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
+                              positional_plan.kv_capacity.explicit_tokens == 2097152 &&
+                              positional_plan.kv_cache == infernix::KvCacheStorage::Int8Group64,
+                          "--plan with positional artifact path did not preserve serve options");
+
+        const std::string cfg = write_config("model = \"from-cfg.infernix\"\nplan = true\nmax-context = 262144\n");
+        const ServeOptions config_plan = parse({"infernix-serve", "--config", cfg});
+        failures += check(config_plan.plan_only && config_plan.artifact_path == "from-cfg.infernix" &&
+                              config_plan.max_context == 262144,
+                          "--plan via --config did not preserve model and plan_only");
+        std::error_code ignored;
+        std::filesystem::remove(cfg, ignored);
+
+        failures += check(parse_error({"infernix-serve", "--plan"}).find("artifact path is required") != std::string::npos,
+                          "--plan without artifact path must still require --model / positional artifact");
+        failures += check(serve_usage_text("infernix-serve").find("--plan") != std::string::npos,
+                          "serving help omits --plan");
+
+        const ServeOptions opts = parse({"infernix-serve", "model.infernix", "--max-context", "1048576",
+                                         "--max-concurrency", "2", "--kv-capacity", "2097152", "--kv-dtype", "int8",
+                                         "--ram-free-mib", "8192", "--host-context-mib", "4096", "--w4-weights",
+                                         "--spec", "dflash2", "--draft-tokens", "auto", "--draft-model", "draft.infernix"});
+        const infernix::EngineOptions engine_opts = to_engine_options(opts);
+        failures += check(engine_opts.artifact_path == "model.infernix" &&
+                              engine_opts.max_context == 1048576 && engine_opts.max_concurrency == 2 &&
+                              engine_opts.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
+                              engine_opts.kv_capacity.explicit_tokens == 2097152 &&
+                              engine_opts.kv_cache == infernix::KvCacheStorage::Int8Group64 &&
+                              engine_opts.ram_free_bytes == (8192ULL << 20) &&
+                              engine_opts.context_cache.host_capacity_bytes == (4096ULL << 20) &&
+                              engine_opts.w4_weights &&
+                              engine_opts.speculative.backend == infernix::SpeculativeBackend::DFlash2 &&
+                              engine_opts.speculative.draft_tokens_auto &&
+                              engine_opts.speculative.draft_model == "draft.infernix",
+                          "to_engine_options dropped serve options");
+
+        // Format check 1: unified-memory fitting plan (Inkling 2 style)
+        infernix::EnginePlan uma_fit;
+        uma_fit.fits                       = true;
+        uma_fit.architecture               = "inkling2_loop";
+        uma_fit.gpu.name                   = "NVIDIA GB10";
+        uma_fit.gpu.integrated             = true;
+        uma_fit.gpu.total_bytes            = 128ULL << 30;
+        uma_fit.gpu.free_bytes             = 100ULL << 30;
+        uma_fit.gpu.reclaimable_bytes      = 10ULL << 30;
+        uma_fit.vram.weights_bytes         = 18886262784ULL;
+        uma_fit.vram.kv_bytes              = 35434692608ULL;
+        uma_fit.vram.kv_tokens             = 2097152U;
+        uma_fit.vram.bytes_per_page_group  = 1081344ULL;
+        uma_fit.vram.page_group_tokens     = 64U;
+        uma_fit.vram.state_bytes           = 400ULL << 20;
+        uma_fit.vram.workspace_bytes       = 600ULL << 20;
+        uma_fit.vram.io_bytes              = 100ULL << 20;
+        uma_fit.vram.graph_allowance_bytes = 50ULL << 20;
+        uma_fit.vram.planned_bytes         = uma_fit.vram.weights_bytes + uma_fit.vram.kv_bytes +
+                                     *uma_fit.vram.state_bytes + *uma_fit.vram.workspace_bytes +
+                                     *uma_fit.vram.io_bytes + *uma_fit.vram.graph_allowance_bytes;
+        uma_fit.vram.headroom_bytes        = 0;
+        uma_fit.ram.total_bytes            = 128ULL << 30;
+        uma_fit.ram.available_bytes        = 110ULL << 30;
+        uma_fit.ram.ram_free_bytes         = 8ULL << 30;
+        uma_fit.ram.host_context_bytes     = 4ULL << 30;
+        uma_fit.ram.planned_bytes          = 4ULL << 30;
+        uma_fit.ram.shared_host_claim_bytes = 12ULL << 30;
+        const std::uint64_t uma_avail = uma_fit.gpu.free_bytes + uma_fit.gpu.reclaimable_bytes;
+        const std::uint64_t uma_req   = uma_fit.vram.planned_bytes + *uma_fit.ram.shared_host_claim_bytes;
+        uma_fit.vram.left_bytes       = uma_avail - uma_req;
+        uma_fit.ram.left_bytes        = uma_fit.vram.left_bytes;
+        uma_fit.max_context           = 1048576U;
+
+        const std::string uma_text = format_engine_plan(uma_fit);
+        for (const std::string& needle : std::vector<std::string>{
+                 "plan: fits (inkling2_loop on NVIDIA GB10, unified memory)",
+                 "weights: ",
+                 "18886262784 B",
+                 "kv_pool: ",
+                 "35434692608 B",
+                 "2097152 tokens, 16896 B/token",
+                 "lane_state: ",
+                 "workspace: ",
+                 "io: ",
+                 "cuda_graphs: ",
+                 "total_device: ",
+                 "host_context: ",
+                 "os_reserve: ",
+                 "unified_memory:",
+                 "required: " + infernix::product::format_pretty_bytes(uma_req) + " (" + std::to_string(uma_req) + " B)",
+                 "remaining: " + infernix::product::format_pretty_bytes(uma_fit.vram.left_bytes) + " (" +
+                     std::to_string(uma_fit.vram.left_bytes) + " B)",
+                 "max_context_fit: 1048576 tokens"}) {
+            failures += check(uma_text.find(needle) != std::string::npos,
+                              ("UMA plan output missing: " + needle).c_str());
+        }
+
+        // Format check 2: unified-memory refusing plan
+        infernix::EnginePlan uma_refuse = uma_fit;
+        uma_refuse.fits                 = false;
+        uma_refuse.error                = "insufficient unified memory";
+        uma_refuse.vram.left_bytes      = 0;
+        const std::string refuse_text   = format_engine_plan(uma_refuse);
+        failures += check(refuse_text.find("plan: does not fit") != std::string::npos &&
+                              refuse_text.find("error: insufficient unified memory") != std::string::npos,
+                          "refused plan output missing failure status or error");
+
+        // Format check 3: discrete GPU plan
+        infernix::EnginePlan discrete;
+        discrete.fits                       = true;
+        discrete.architecture               = "qwen4_exp";
+        discrete.gpu.name                   = "NVIDIA GeForce RTX 5090";
+        discrete.gpu.integrated             = false;
+        discrete.gpu.total_bytes            = 32ULL << 30;
+        discrete.gpu.free_bytes             = 30ULL << 30;
+        discrete.vram.weights_bytes         = 10ULL << 30;
+        discrete.vram.kv_bytes              = 4ULL << 30;
+        discrete.vram.kv_tokens             = 262144U;
+        discrete.vram.expert_cache_bytes    = 12ULL << 30;
+        discrete.vram.expert_frames         = 4000U;
+        discrete.vram.planned_bytes         = 26ULL << 30;
+        discrete.vram.headroom_bytes        = 1ULL << 30;
+        discrete.vram.left_bytes            = 3ULL << 30;
+        discrete.ram.total_bytes            = 128ULL << 30;
+        discrete.ram.available_bytes        = 100ULL << 30;
+        discrete.ram.ram_free_bytes         = 8ULL << 30;
+        discrete.ram.experts_bytes          = 64ULL << 30;
+        discrete.ram.tier                   = infernix::EnginePlanExpertTier::Full;
+        discrete.ram.expert_ram_layout      = infernix::ExpertRamLayout::Exclusive;
+        discrete.ram.host_context_bytes     = 8ULL << 30;
+        discrete.ram.planned_bytes          = 72ULL << 30;
+        discrete.ram.left_bytes             = 20ULL << 30;
+        const std::string discrete_text = format_engine_plan(discrete);
+        for (const char* needle :
+             {"plan: fits (qwen4_exp on NVIDIA GeForce RTX 5090, discrete GPU)",
+              "expert_cache: ", "4000 frames",
+              "experts: ", "full, exclusive",
+              "vram_headroom: ", "vram:", "ram:"}) {
+            failures += check(discrete_text.find(needle) != std::string::npos,
+                              (std::string("discrete plan output missing: ") + needle).c_str());
+        }
     }
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

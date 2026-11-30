@@ -1,5 +1,6 @@
 #include "infernix_build_id.h"
 
+#include "infernix/engine.h"
 #include "product/config/config_file.h"
 #include "product/logging/logging.h"
 #include "product/logging/engine_diagnostics.h"
@@ -188,6 +189,16 @@ int main(int argc, char** argv) {
     if (options.help_requested) {
         std::cout << infernix::serve::serve_usage_text(argv[0]);
         return 0;
+    }
+    if (options.plan_only) {
+        try {
+            const infernix::EnginePlan plan = infernix::Engine::plan(infernix::serve::to_engine_options(options));
+            std::cout << infernix::serve::format_engine_plan(plan);
+            return plan.fits ? 0 : 1;
+        } catch (const std::exception& exception) {
+            std::cerr << "infernix-serve: " << exception.what() << '\n';
+            return 1;
+        }
     }
     if (!options.context_cache.hybrid.persistent_file.empty()) {
         options.context_cache.hybrid.persistent_identity = binary_identity(argv[0]);

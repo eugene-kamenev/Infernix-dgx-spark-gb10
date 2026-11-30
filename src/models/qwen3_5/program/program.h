@@ -60,7 +60,10 @@ public:
     [[nodiscard]] std::uint32_t kv_capacity() const noexcept;
     [[nodiscard]] std::uint32_t max_concurrency() const noexcept;
     [[nodiscard]] std::size_t device_reservation_bytes() const noexcept;
+    [[nodiscard]] std::size_t kv_payload_bytes() const noexcept;
+    [[nodiscard]] std::size_t persistent_other_bytes() const noexcept;
     [[nodiscard]] std::size_t workspace_capacity_bytes() const noexcept;
+    [[nodiscard]] std::size_t graph_allowance_bytes() const noexcept;
     [[nodiscard]] std::size_t host_capacity_bytes() const noexcept;
     // Whether automatic tree widths are active: requested and verifiable by the target.
     [[nodiscard]] bool draft_tree_auto() const noexcept;

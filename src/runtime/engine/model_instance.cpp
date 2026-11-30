@@ -10,6 +10,7 @@
 #include "models/qwen3_5/program/offload.h"
 #include "models/qwen3_5/program/planning/fast_paths.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/expert_offload/vram_monitor.h"
@@ -528,7 +529,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
 
 ModelInstance::~ModelInstance() = default;
 
-ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) {
+ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, EnginePlan* planned) {
     // The artifact is opened once; an unreadable one is reported after the option checks.
     const auto start = Clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
@@ -643,6 +644,203 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         };
     }
     binding.complete();
+    if (planned != nullptr) {
+        const auto vram_source        = open_vram_budget_source(device.device);
+        const VramSnapshot vram       = vram_source->query();
+        const HostMemorySnapshot host = host_memory_snapshot();
+        planned->architecture         = std::string(models::architecture_name(plan.config().text.architecture));
+        plan_readings(*planned, device.props.name, vram, host, options);
+
+        const std::uint64_t weights_bytes = plan.materialization().device_capacity_bytes;
+        const std::uint64_t pinned_other_bytes =
+            plan.offloaded_experts() ? plan.pinned_other_bytes() : plan.materialization().pinned_capacity_bytes;
+        const std::uint64_t host_context_bytes =
+            options.context_cache.enabled ? options.context_cache.host_capacity_bytes.value_or(0U) : 0U;
+        const std::uint64_t experts_ram_bytes = expert_ram ? expert_ram->ledger.expert_ram : 0U;
+        const std::uint64_t host_planned =
+            expert_ram ? (expert_ram->ledger.planned + expert_ram->ledger.expert_ram)
+                       : (pinned_other_bytes + host_context_bytes);
+        planned->vram.weights_bytes = weights_bytes;
+        if (pinned_other_bytes != 0) { planned->ram.pinned_bytes = pinned_other_bytes; }
+        if (options.context_cache.enabled) { planned->ram.host_context_bytes = host_context_bytes; }
+        if (expert_ram) {
+            planned->ram.experts_bytes     = experts_ram_bytes;
+            planned->ram.tier              = expert_ram->tier ? EnginePlanExpertTier::Ssd : EnginePlanExpertTier::Full;
+            planned->ram.expert_ram_layout = exclusive_experts ? ExpertRamLayout::Exclusive : ExpertRamLayout::Full;
+        }
+
+        auto model = models::qwen3_5::materialize_geometry_model(std::move(plan));
+        if (options.speculative.ngram_draft_tokens_auto) {
+            if (const std::uint32_t window = models::qwen3_5::resolve_auto_ngram(*model, options);
+                window == 0 && options.speculative.ngram_archive_bytes != 0) {
+                throw std::invalid_argument("--ngram-archive-mib needs copy proposals, which "
+                                            "--ngram-draft-tokens auto leaves off here");
+            }
+        }
+        const models::qwen3_5::execution::Parameters parameters(*model, /*geometry_only=*/true);
+        if (options.a8_activations) {
+            const models::qwen3_5::A8Routes a8 =
+                models::qwen3_5::a8_activation_routes(models::qwen3_5::fast_path_configuration(*model, options));
+            if (!a8.any()) {
+                throw std::invalid_argument(
+                    "--a8-activations: no 8-bit activation route applies to this artifact (it covers offloaded "
+                    "experts in decode and prefill and a groupwise Q4 MLP gate/up in prefill; the NVFP4 27B's FP8 "
+                    "and NVFP4 projections already take the 8- and 4-bit activations their artifact permits)");
+            }
+            if (a8.experts) { offload_options.value().engine.narrow_a16 = ops::offloaded_moe::NarrowA16::kA8; }
+        }
+        (void)models::qwen3_5::resolve_auto_draft_length(parameters, options);
+
+        const std::size_t default_headroom =
+            device.props.integrated != 0 ? (512ULL * 1024ULL * 1024ULL) : kDefaultKvCapacityHeadroomBytes;
+        const std::size_t base_headroom = options.vram_headroom_bytes.value_or(default_headroom);
+        KvCapacityPolicy kv_policy      = options.kv_capacity;
+        auto planner                    = models::qwen3_5::make_sequence_planner(parameters, device, options);
+        if (expert_ram && options.kv_capacity.mode == KvCapacityMode::Automatic) {
+            const std::uint64_t page   = planner.capacity_curve().main_page_tokens;
+            const std::uint64_t tokens = static_cast<std::uint64_t>(options.max_concurrency) *
+                                         ((static_cast<std::uint64_t>(options.max_context) + page - 1U) / page) *
+                                         page;
+            if (tokens > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--max-context x --max-concurrency exceeds the KV capacity range");
+            }
+            kv_policy = KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(tokens));
+        }
+        const std::uint64_t shared_host_claim =
+            vram.integrated
+                ? (expert_ram ? runtime::expert_offload::shared_host_claim(expert_ram->demand,
+                                                                           expert_ram->ledger.expert_ram)
+                              : (host_planned + options.ram_free_bytes))
+                : 0U;
+        if (vram.integrated) { planned->ram.shared_host_claim_bytes = shared_host_claim; }
+        const std::size_t sizing_pool =
+            vram.integrated ? free_device_bytes(vram)
+                            : kv_sizing_bytes(vram, kv_policy.mode == KvCapacityMode::Automatic, base_headroom, 0);
+        const std::size_t free_after_weights =
+            planned_free_after_weights(sizing_pool, weights_bytes, shared_host_claim);
+        auto resolution =
+            plan_capacity(*planned, kv_policy, planner.capacity_curve(), free_after_weights, base_headroom);
+        std::optional<models::qwen3_5::SequencePlan> sequence;
+        if (resolution) {
+            const std::uint64_t page_tokens = planner.capacity_curve().main_page_tokens;
+            const std::uint64_t lane_page_groups =
+                static_cast<std::uint64_t>(options.max_concurrency) *
+                ((static_cast<std::uint64_t>(options.max_context) + page_tokens - 1U) / page_tokens);
+            for (const std::uint32_t width : models::qwen3_5::idle_prefill_widths(parameters, options)) {
+                auto wide = models::qwen3_5::make_sequence_planner(parameters, device, options, width);
+                if (const auto fitted = resolve_kv_capacity_beside(kv_policy, wide.capacity_curve(),
+                                                                   free_after_weights, base_headroom, *resolution,
+                                                                   lane_page_groups)) {
+                    planner                                 = std::move(wide);
+                    resolution                              = *fitted;
+                    const auto& curve                       = planner.capacity_curve();
+                    planned->vram.minimum_reservation_bytes = curve.minimum_device_reservation_bytes;
+                    planned->vram.bytes_per_page_group      = curve.bytes_per_additional_main_page_group;
+                    planned->vram.page_group_tokens         = curve.main_page_tokens;
+                    planned->vram.kv_tokens                 = resolution->resolved_tokens;
+                    planned->vram.planned_bytes             = weights_bytes + planned_beside_weights_bytes(planned->vram) +
+                                                  resolution->runtime_reservation_bytes;
+                    const std::uint64_t used =
+                        static_cast<std::uint64_t>(resolution->runtime_reservation_bytes) +
+                        planned->vram.headroom_bytes;
+                    planned->vram.left_bytes = free_after_weights > used ? free_after_weights - used : 0U;
+                    break;
+                }
+            }
+            sequence.emplace(std::move(planner).finalize(resolution->main_page_groups));
+        } else {
+            sequence.emplace(std::move(planner).finalize(planner.capacity_curve().minimum_main_page_groups));
+        }
+        planned->vram.kv_bytes              = sequence->kv_payload_bytes();
+        planned->vram.state_bytes           = sequence->persistent_other_bytes();
+        planned->vram.workspace_bytes       = sequence->workspace_capacity_bytes();
+        planned->vram.graph_allowance_bytes = sequence->graph_allowance_bytes();
+
+        if (expert_ram) {
+            const std::uint32_t draft_window =
+                options.speculative.backend == SpeculativeBackend::None
+                    ? 0U
+                    : std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens);
+            models::qwen3_5::detail::OffloadGeometry geometry;
+            geometry.lanes     = static_cast<std::int32_t>(options.max_concurrency);
+            geometry.max_width = static_cast<std::int32_t>(draft_window + 1U);
+            geometry.columns   = static_cast<std::int32_t>(std::max<std::uint32_t>(
+                std::max(sequence->idle_prefill_width(), sequence->prefill_chunk()),
+                options.max_concurrency * (draft_window + 1U)));
+            geometry.chunk     = static_cast<std::int32_t>(sequence->prefill_chunk());
+            geometry.speculative = options.speculative.backend != SpeculativeBackend::None ||
+                                   options.speculative.ngram_draft_tokens != 0;
+            geometry.mtp_draft_tokens =
+                options.speculative.backend == SpeculativeBackend::Mtp ? options.speculative.draft_tokens : 0U;
+            geometry.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
+            geometry.graph_bound        = static_cast<std::uint32_t>(
+                (sequence->graph_allowance_bytes() + runtime::expert_offload::kGraphExecutableBytes - 1) /
+                runtime::expert_offload::kGraphExecutableBytes);
+            geometry.device = device.device;
+            const auto setup = models::qwen3_5::detail::offload_setup(parameters, geometry, /*geometry_only=*/true);
+            const std::uint64_t staging_bytes =
+                runtime::expert_offload::ExpertOffload::fixed_bytes(setup, offload_options->engine);
+            const std::uint64_t frame_bytes = runtime::expert_offload::ExpertOffload::record_stride(setup);
+            const auto& moe                 = std::get<models::qwen3_5::MoeConfig>(model->config().text.ffn);
+            runtime::expert_offload::VramDemand vram_demand;
+            vram_demand.headroom    = options.vram_headroom_bytes;
+            vram_demand.graphs      = geometry.graph_bound;
+            vram_demand.fixed       = weights_bytes +
+                                      (sequence->device_reservation_bytes() - sequence->graph_allowance_bytes()) +
+                                      staging_bytes;
+            vram_demand.frame_bytes = frame_bytes;
+            vram_demand.max_frames  = static_cast<std::uint32_t>(parameters.text.layers.size()) * moe.num_experts;
+            if (vram.integrated) {
+                vram_demand.frame_pool_cap    = runtime::expert_offload::kIntegratedFramePoolCapBytes;
+                vram_demand.shared_host_bytes = shared_host_claim;
+            }
+            const auto check                  = runtime::expert_offload::size_expert_frames(vram, vram_demand);
+            const std::uint64_t frames_bytes  = static_cast<std::uint64_t>(check.frames) * frame_bytes;
+            planned->vram.staging_bytes       = staging_bytes;
+            planned->vram.graph_allowance_bytes = check.reserve;
+            planned->vram.expert_cache_bytes  = frames_bytes;
+            planned->vram.expert_frames       = check.frames;
+            planned->vram.headroom_bytes      = check.headroom;
+            planned->vram.planned_bytes       = vram_demand.fixed + check.reserve + frames_bytes;
+            if (check.frame_bytes < 0) {
+                planned->vram.left_bytes = 0;
+                const auto mib = [](std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20U); };
+                plan_refuse(*planned,
+                            planned->architecture + " does not fit in device memory: " +
+                                std::to_string(mib(vram.device_free)) + " MiB free (" +
+                                std::to_string(mib(free_device_bytes(vram))) + " MiB allocatable); needed " +
+                                std::to_string(mib(vram_demand.fixed + check.reserve + check.headroom)) + " MiB (" +
+                                check.describe() + ")");
+            } else {
+                const auto s      = [](std::uint64_t v) { return static_cast<std::int64_t>(v); };
+                std::int64_t room = s(vram.device_free) - s(vram_demand.fixed) - s(check.headroom);
+                if (vram.integrated) { room += s(vram.reclaimable) - s(shared_host_claim); }
+                if (vram.has_budget) {
+                    room = std::min(room, s(vram.local_budget) - s(vram.local_usage) - s(vram_demand.fixed) -
+                                              s(runtime::expert_offload::kVramBudgetMarginBytes));
+                }
+                const std::int64_t left  = room - s(check.reserve) - s(frames_bytes);
+                planned->vram.left_bytes = left > 0 ? static_cast<std::uint64_t>(left) : 0U;
+            }
+        }
+        if (vram.integrated) {
+            planned->ram.planned_bytes = host_planned;
+            planned->ram.left_bytes    = planned->fits ? planned->vram.left_bytes : 0U;
+        } else {
+            plan_ram_totals(*planned, host_planned);
+            if (expert_ram) {
+                planned->ram.left_bytes = ledger_left_bytes(expert_ram->ledger);
+            } else if (host_planned + options.ram_free_bytes > host.available_physical) {
+                const auto mib = [](std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20U); };
+                plan_refuse(*planned,
+                            "pinned weights and host context need " + std::to_string(mib(host_planned)) +
+                                " MiB of RAM beyond " + std::to_string(mib(options.ram_free_bytes)) +
+                                " MiB reserve, and " + std::to_string(mib(host.available_physical)) +
+                                " MiB is available");
+            }
+        }
+        return {};
+    }
     // Offloaded experts: the dense weights must fit beside the headroom, and land in device memory
     // (WDDM can place an allocation in shared system memory silently); the expert frames take what the
     // Program leaves (ExpertOffload::size_frames warns when few fit).

@@ -560,7 +560,12 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
         (void)runtime::construct_inkling2(options, device, &plan);
         return plan;
     }
-    throw std::invalid_argument("--plan is currently supported for Inkling 2 artifacts on this build");
+    if (architecture == models::Architecture::Qwen4Exp) {
+        (void)runtime::construct_qwen4_exp(options, device, &plan);
+        return plan;
+    }
+    (void)runtime::construct_model(options, device, &plan);
+    return plan;
 }
 
 Engine::~Engine()                            = default;

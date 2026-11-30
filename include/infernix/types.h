@@ -2022,19 +2022,25 @@ struct MemorySummary {
 
 struct EnginePlanGpu {
     std::string name;
-    std::uint64_t total_bytes = 0;
-    std::uint64_t free_bytes  = 0;
+    std::uint64_t total_bytes       = 0;
+    std::uint64_t free_bytes        = 0;
+    std::uint64_t reclaimable_bytes = 0;
+    bool integrated                 = false;
     std::optional<std::uint64_t> budget_bytes;
 };
 
 struct EnginePlanVram {
     std::uint64_t weights_bytes = 0;
     std::uint64_t kv_bytes      = 0;
+    std::optional<std::uint64_t> kv_max_bytes;
     std::uint32_t kv_tokens     = 0;
     std::uint64_t minimum_reservation_bytes = 0;
     std::optional<std::uint64_t> bytes_per_page_group;
     std::optional<std::uint32_t> page_group_tokens;
+    std::optional<std::uint64_t> state_bytes;
     std::optional<std::uint64_t> workspace_bytes;
+    std::optional<std::uint64_t> io_bytes;
+    std::optional<std::uint64_t> staging_bytes;
     std::optional<std::uint64_t> graph_allowance_bytes;
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<std::uint32_t> expert_frames;
@@ -2061,6 +2067,7 @@ struct EnginePlanRam {
     std::optional<NgramResidency> ngram_residency;
     std::optional<EnginePlanExpertTier> tier;
     std::optional<ExpertRamLayout> expert_ram_layout;
+    std::optional<std::uint64_t> shared_host_claim_bytes;
     std::uint64_t planned_bytes = 0;
     std::uint64_t left_bytes    = 0;
 };

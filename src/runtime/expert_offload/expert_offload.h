@@ -127,7 +127,7 @@ struct OffloadSetup {
     ExpertLayout layout;
     // Per offloaded layer: its routed bank (pinned host planes, or views into the artifact with the
     // SSD tier) and its device ExpertScales (scales holds `experts` entries; with a shared job the
-    // Program's array holds one more).
+    // Program's array holds one more). `device_scales` is left empty in geometry-only planning mode.
     std::vector<const ExpertBank*> banks;
     std::vector<const ops::offloaded_moe::ExpertScales*> device_scales;
     // The SSD tier's records (the Model's store; null in full mode) and the artifact's id (an

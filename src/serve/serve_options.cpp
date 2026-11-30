@@ -1,6 +1,7 @@
 #include "serve/serve_options.h"
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
+#include "product/logging/pretty_format.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
 
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,6 +30,7 @@ namespace {
 using ServeOptionArity = product::ConfigOption;
 
 constexpr std::array kServeOptionArities{
+    ServeOptionArity{"--plan", false},
     ServeOptionArity{"--host"},
     ServeOptionArity{"--port"},
     ServeOptionArity{"--api-key"},
@@ -284,6 +287,10 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "Serves the OpenAI Responses/Chat Completions and Anthropic Messages APIs.\n"
            "  --help, -h                 show this help and exit\n"
+           "  --plan                     compute and print the startup memory plan (weights,\n"
+           "                             KV pool, state, workspace, host context, reserve)\n"
+           "                             without loading weights or starting the server;\n"
+           "                             exits 0 when the plan fits, 1 otherwise\n"
            "  --config FILE              read options from a TOML file keyed by the long option\n"
            "                             names without the dashes, e.g. port = 8080,\n"
            "                             kv-dtype = \"int8\", greedy = true (a flag takes true or\n"
@@ -710,7 +717,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             return arguments[i].c_str();
         };
         if (find_option(arg) == nullptr) { throw std::invalid_argument("unknown argument: " + arg); }
-        if (arg == "--host") {
+        if (arg == "--plan") {
+            options.plan_only = true;
+        } else if (arg == "--host") {
             options.host = require_value("--host");
         } else if (arg == "--port") {
             options.port = parse_nonnegative_int(require_value("--port"), "port");
@@ -1239,6 +1248,179 @@ std::string resolve_public_model_id(const ServeOptions& options,
         throw std::logic_error("loaded artifact model name must not be empty");
     }
     return std::string(artifact_model_name);
+}
+
+infernix::EngineOptions to_engine_options(const ServeOptions& options) {
+    infernix::EngineOptions engine_options;
+    engine_options.artifact_path                = options.artifact_path;
+    engine_options.lora_path                    = options.lora_path;
+    engine_options.ablate_sidecar_path          = options.ablate_sidecar_path;
+    engine_options.chat_template_path           = options.chat_template_path;
+    engine_options.ngram_volume_path            = options.ngram_volume_path;
+    engine_options.ngram_residency              = options.ngram_residency;
+    engine_options.ngram_cache_bytes            = options.ngram_cache_bytes;
+    engine_options.expert_stripe_path           = options.expert_stripe_path;
+    engine_options.expert_state_path            = options.expert_state
+                                                      ? *options.expert_state
+                                                      : std::filesystem::path(options.artifact_path + ".expert-state");
+    engine_options.expert_state_off             = options.expert_state && options.expert_state->empty();
+    engine_options.thinking_budget_message      = options.thinking_budget_message;
+    engine_options.route_trace_path             = options.route_trace;
+    engine_options.device                       = options.device;
+    engine_options.max_context                  = options.max_context;
+    engine_options.rope_yarn_factor             = options.rope_yarn_factor;
+    engine_options.kv_capacity                  = options.kv_capacity;
+    engine_options.vram_headroom_bytes          = options.vram_headroom_bytes;
+    engine_options.expert_tail_skip             = options.expert_tail_skip;
+    engine_options.expert_a4_activations        = options.expert_a4_activations;
+    engine_options.expert_a16_activations       = options.expert_a16_activations;
+    engine_options.a8_activations               = options.a8_activations;
+    engine_options.q8_weights                   = options.q8_weights;
+    engine_options.w4_weights                   = options.w4_weights;
+    engine_options.embedding_host               = options.embedding_host;
+    engine_options.max_concurrency              = options.max_concurrency;
+    engine_options.max_pending_requests         = options.max_pending_requests;
+    engine_options.pending_timeout_ms           = options.pending_timeout_ms;
+    engine_options.prefill_chunk                = options.prefill_chunk;
+    engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
+    engine_options.prefill_split_workspace_mib  = options.prefill_split_workspace_mib;
+    engine_options.original_nvfp4_prefill_kernel = options.original_nvfp4_prefill_kernel;
+    // The lossless route runs no fast path.
+    engine_options.fast_paths                   = options.fast_paths && !options.lossless;
+    engine_options.lossless                     = options.lossless;
+    engine_options.fast_path_candidates         = options.fast_path_candidates;
+    engine_options.kv_cache                     = options.kv_cache;
+    engine_options.kv_window_cache              = options.kv_window_cache;
+    engine_options.logits_dtype                 = options.logits_dtype;
+    engine_options.enable_vision                = options.enable_vision;
+    engine_options.vision_offload               = options.vision_offload;
+    engine_options.vision_max_merged_tokens     = options.vision_max_merged_tokens;
+    engine_options.use_cuda_graph               = options.use_cuda_graph;
+    engine_options.speculative                  = options.speculative;
+    engine_options.context_cache                = options.context_cache;
+    engine_options.context_cost.preset_path     = options.context_cost_presets;
+    engine_options.media_cache_bytes            = options.media_cache_bytes;
+    engine_options.media_live_bytes             = options.media_live_bytes;
+    engine_options.ram_free_bytes               = options.ram_free_bytes;
+    engine_options.expert_ram_bytes             = options.expert_ram_bytes;
+    engine_options.expert_ram_layout            = options.expert_ram_layout;
+    engine_options.expert_pin_bytes             = options.expert_pin_bytes;
+    engine_options.media_preprocess_threads     = options.media_preprocess_threads;
+    return engine_options;
+}
+
+std::string format_engine_plan(const infernix::EnginePlan& plan) {
+    const auto fmt_bytes = [](std::uint64_t bytes) {
+        return product::format_pretty_bytes(bytes) + " (" + std::to_string(bytes) + " B)";
+    };
+    const auto line = [&](std::ostringstream& out, std::string_view label, std::uint64_t bytes,
+                          std::string_view detail = {}) {
+        out << "  " << label << ": " << fmt_bytes(bytes);
+        if (!detail.empty()) { out << " [" << detail << "]"; }
+        out << '\n';
+    };
+
+    std::ostringstream out;
+    out << "plan: " << (plan.fits ? "fits" : "does not fit") << " (";
+    if (!plan.architecture.empty()) {
+        out << plan.architecture;
+    } else {
+        out << "unknown";
+    }
+    out << " on " << (plan.gpu.name.empty() ? "unknown GPU" : plan.gpu.name) << ", "
+        << (plan.gpu.integrated ? "unified memory" : "discrete GPU") << ")\n";
+    if (!plan.fits && !plan.error.empty()) { out << "error: " << plan.error << '\n'; }
+
+    out << "device:\n";
+    line(out, "weights", plan.vram.weights_bytes);
+    if (plan.vram.adapter_bytes) { line(out, "adapters", *plan.vram.adapter_bytes); }
+    if (plan.vram.draft_screen_bytes) { line(out, "draft_screen", *plan.vram.draft_screen_bytes); }
+    {
+        std::string detail = std::to_string(plan.vram.kv_tokens) + " tokens";
+        if (plan.vram.bytes_per_page_group && plan.vram.page_group_tokens && *plan.vram.page_group_tokens != 0) {
+            detail += ", " + std::to_string(*plan.vram.bytes_per_page_group / *plan.vram.page_group_tokens) + " B/token";
+        }
+        if (plan.vram.kv_max_bytes && *plan.vram.kv_max_bytes > plan.vram.kv_bytes) {
+            detail += ", grows to " + fmt_bytes(*plan.vram.kv_max_bytes);
+        }
+        line(out, "kv_pool", plan.vram.kv_bytes, detail);
+    }
+    if (plan.vram.state_bytes) { line(out, "lane_state", *plan.vram.state_bytes); }
+    if (plan.vram.workspace_bytes) { line(out, "workspace", *plan.vram.workspace_bytes); }
+    if (plan.vram.io_bytes) { line(out, "io", *plan.vram.io_bytes); }
+    if (plan.vram.staging_bytes) { line(out, "staging", *plan.vram.staging_bytes); }
+    if (plan.vram.graph_allowance_bytes) { line(out, "cuda_graphs", *plan.vram.graph_allowance_bytes); }
+    if (plan.vram.expert_cache_bytes) {
+        std::string detail;
+        if (plan.vram.expert_frames) { detail = std::to_string(*plan.vram.expert_frames) + " frames"; }
+        line(out, "expert_cache", *plan.vram.expert_cache_bytes, detail);
+    }
+    line(out, "total_device", plan.vram.planned_bytes);
+
+    out << "host:\n";
+    if (plan.ram.pinned_bytes) { line(out, "pinned_weights", *plan.ram.pinned_bytes); }
+    if (plan.ram.experts_bytes) {
+        std::string detail;
+        if (plan.ram.tier) {
+            detail = *plan.ram.tier == infernix::EnginePlanExpertTier::Ssd ? "ssd tier" : "full";
+        }
+        if (plan.ram.expert_ram_layout) {
+            if (!detail.empty()) { detail += ", "; }
+            detail += *plan.ram.expert_ram_layout == infernix::ExpertRamLayout::Exclusive ? "exclusive" : "full layout";
+        }
+        line(out, "experts", *plan.ram.experts_bytes, detail);
+    }
+    if (plan.ram.ngram_bytes) {
+        std::string detail;
+        if (plan.ram.ngram_residency) {
+            detail = *plan.ram.ngram_residency == infernix::NgramResidency::Ram ? "ram" : "volume";
+        }
+        line(out, "ngram", *plan.ram.ngram_bytes, detail);
+    }
+    line(out, "host_context", plan.ram.host_context_bytes.value_or(0));
+    line(out, "total_host", plan.ram.planned_bytes);
+    if (plan.gpu.integrated && plan.ram.shared_host_claim_bytes &&
+        *plan.ram.shared_host_claim_bytes != plan.ram.planned_bytes + plan.ram.ram_free_bytes) {
+        line(out, "shared_host_claim", *plan.ram.shared_host_claim_bytes, "includes os_reserve and overheads");
+    }
+
+    out << "reserve:\n";
+    line(out, "os_reserve", plan.ram.ram_free_bytes);
+    if (!plan.gpu.integrated || plan.vram.headroom_bytes != 0) {
+        line(out, "vram_headroom", plan.vram.headroom_bytes);
+    }
+
+    if (plan.gpu.integrated) {
+        std::uint64_t avail = plan.gpu.free_bytes + plan.gpu.reclaimable_bytes;
+        if (plan.gpu.total_bytes != 0) { avail = std::min<std::uint64_t>(avail, plan.gpu.total_bytes); }
+        const std::uint64_t host_claim =
+            plan.ram.shared_host_claim_bytes.value_or(plan.ram.planned_bytes + plan.ram.ram_free_bytes);
+        const std::uint64_t required = plan.vram.planned_bytes + plan.vram.headroom_bytes + host_claim;
+        out << "unified_memory:\n";
+        line(out, "total", plan.gpu.total_bytes);
+        line(out, "available", avail,
+             "free " + fmt_bytes(plan.gpu.free_bytes) + " + reclaimable " + fmt_bytes(plan.gpu.reclaimable_bytes));
+        line(out, "required", required);
+        line(out, "remaining", plan.vram.left_bytes);
+    } else {
+        out << "vram:\n";
+        line(out, "total", plan.gpu.total_bytes);
+        {
+            std::string detail;
+            if (plan.gpu.budget_bytes) { detail = "os budget " + fmt_bytes(*plan.gpu.budget_bytes); }
+            line(out, "free", plan.gpu.free_bytes, detail);
+        }
+        line(out, "required", plan.vram.planned_bytes + plan.vram.headroom_bytes);
+        line(out, "remaining", plan.vram.left_bytes);
+
+        out << "ram:\n";
+        line(out, "total", plan.ram.total_bytes);
+        line(out, "available", plan.ram.available_bytes);
+        line(out, "required", plan.ram.planned_bytes + plan.ram.ram_free_bytes);
+        line(out, "remaining", plan.ram.left_bytes);
+    }
+    if (plan.max_context) { out << "max_context_fit: " << *plan.max_context << " tokens\n"; }
+    return out.str();
 }
 
 } // namespace infernix::serve

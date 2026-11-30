@@ -1,4 +1,7 @@
 #include "core/layout.h"
+#include "artifact/formats.h"
+#include "artifact/fixture.h"
+#include "infernix/engine.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/program/speculative/mtp_alignment.h"
 #include "models/qwen3_5/program/round_buffers.h"
@@ -535,6 +538,232 @@ void test_ledger_splits() {
     expect(rejected, "truncation extended the ledger");
 }
 
+void test_qwen3_5_engine_plan() {
+    using namespace infernix::test::artifact_fixture;
+    Fixture file;
+    file.payload.clear();
+    file.root = {
+        {"components",
+         {{"text",
+           {{"config",
+             {{"architectures", {"Qwen3_5ForCausalLM"}},
+              {"model_type", "qwen3_5_text"},
+              {"hidden_size", 5120},
+              {"vocab_size", 272},
+              {"num_hidden_layers", 2},
+              {"max_position_embeddings", 4096},
+              {"tie_word_embeddings", true},
+              {"rms_norm_eps", 1e-6},
+              {"layer_types", {"linear_attention", "full_attention"}},
+              {"num_attention_heads", 24},
+              {"num_key_value_heads", 4},
+              {"head_dim", 256},
+              {"linear_num_key_heads", 16},
+              {"linear_key_head_dim", 128},
+              {"linear_num_value_heads", 48},
+              {"linear_value_head_dim", 128},
+              {"linear_conv_kernel_dim", 4},
+              {"intermediate_size", 17408},
+              {"rope_parameters",
+               {{"rope_theta", 10000}, {"partial_rotary_factor", 0.25}, {"mrope_section", {11, 11, 10}}}}}}}}}},
+        {"objects", Json::array()},
+        {"bindings", Json::object()},
+        {"uses", Json::array()},
+        {"metadata", {{"name", "qwen3_5-plan-fixture"}}}};
+
+    const auto add_tensor = [&](const std::string& id, std::vector<std::uint64_t> shape,
+                                infernix::QType format     = infernix::QType::BF16,
+                                infernix::QuantLayout layout = infernix::QuantLayout::Contiguous) {
+        const auto geometry = infernix::weight_geometry(format, layout, shape);
+        const auto offset   = (file.payload.size() + 255) / 256 * 256;
+        file.payload.resize(offset + geometry.bytes);
+        file.root["objects"].push_back({{"id", id},
+                                        {"kind", "tensor"},
+                                        {"shape", shape},
+                                        {"format", infernix::artifact::format_name(format)},
+                                        {"layout", infernix::artifact::layout_name(layout)},
+                                        {"offset", offset},
+                                        {"bytes", geometry.bytes}});
+    };
+    const auto add_use = [&](const std::string& name, const std::string& input) {
+        file.root["uses"].push_back({{"parameter", name}, {"input", input}, {"activation_policy", "A16Only"}});
+    };
+    const auto add_parameter = [&](const std::string& name, std::vector<std::uint64_t> shape,
+                                   const std::string& input = {},
+                                   infernix::QType format     = infernix::QType::BF16,
+                                   infernix::QuantLayout layout = infernix::QuantLayout::Contiguous) {
+        add_tensor(name, shape, format, layout);
+        file.root["bindings"][name] = {{"object", name}};
+        if (!input.empty()) { add_use(name, input); }
+    };
+    const auto add_resource = [&](const std::string& role, const std::string& bytes) {
+        const auto offset = file.payload.size();
+        for (const auto byte : bytes) { file.payload.push_back(std::byte(byte)); }
+        file.root["objects"].push_back({{"id", role},
+                                        {"kind", "resource"},
+                                        {"encoding", "raw_bytes_v1"},
+                                        {"offset", offset},
+                                        {"bytes", bytes.size()}});
+        file.root["components"]["text"]["resources"][role] = role;
+    };
+
+    add_tensor("embedding-storage", {272, 5120});
+    file.root["bindings"]["text/token_embedding"] = {{"object", "embedding-storage"}};
+    file.root["bindings"]["text/output_head"]     = {{"object", "embedding-storage"}};
+    add_use("text/output_head", "text/final_hidden");
+    add_parameter("text/final_norm", {5120});
+
+    add_tensor("mlp-gate-up-storage", {34816, 5120}, infernix::QType::FP8_E4M3FN_ROW_BF16,
+               infernix::QuantLayout::RowScale);
+    add_tensor("mlp-down-storage", {5120, 17408}, infernix::QType::FP8_E4M3FN_ROW_BF16,
+               infernix::QuantLayout::RowScale);
+    add_tensor("norm-5120-storage", {5120});
+    const auto bind_shared_ffn_and_norms = [&](const std::string& p) {
+        file.root["bindings"][p + "input_norm"]          = {{"object", "norm-5120-storage"}};
+        file.root["bindings"][p + "post_attention_norm"] = {{"object", "norm-5120-storage"}};
+        file.root["bindings"][p + "mlp/gate"] = {
+            {"parts", Json::array({{{"object", "mlp-gate-up-storage"}, {"range", {0, 17408ULL * 5120ULL}}}})}};
+        add_use(p + "mlp/gate", p + "ffn_input");
+        file.root["bindings"][p + "mlp/up"] = {
+            {"parts", Json::array({{{"object", "mlp-gate-up-storage"}, {"range", {17408ULL * 5120ULL, 34816ULL * 5120ULL}}}})}};
+        add_use(p + "mlp/up", p + "ffn_input");
+        file.root["bindings"][p + "mlp/down"] = {{"object", "mlp-down-storage"}};
+        add_use(p + "mlp/down", p + "mlp/product");
+    };
+
+    const std::string p0 = "text/layers/0/";
+    bind_shared_ffn_and_norms(p0);
+    add_tensor("gdn-storage", {16384, 5120}, infernix::QType::FP8_E4M3FN_ROW_BF16, infernix::QuantLayout::RowScale);
+    const std::array<std::string, 4> gdn_roles{"query", "key", "value", "z"};
+    const std::array<std::uint64_t, 5> gdn_rows{0, 2048, 4096, 10240, 16384};
+    for (std::size_t i = 0; i < gdn_roles.size(); ++i) {
+        const auto name = p0 + "gdn/" + gdn_roles[i];
+        file.root["bindings"][name] = {
+            {"parts", Json::array({{{"object", "gdn-storage"}, {"range", {gdn_rows[i] * 5120, gdn_rows[i + 1] * 5120}}}})}};
+        add_use(name, p0 + "mixer_input");
+    }
+    add_tensor("gdn-ab-storage", {96, 5120});
+    file.root["bindings"][p0 + "gdn/a_projection"] = {
+        {"parts", Json::array({{{"object", "gdn-ab-storage"}, {"range", {0, 48ULL * 5120ULL}}}})}};
+    add_use(p0 + "gdn/a_projection", p0 + "mixer_input");
+    file.root["bindings"][p0 + "gdn/b_projection"] = {
+        {"parts", Json::array({{{"object", "gdn-ab-storage"}, {"range", {48ULL * 5120ULL, 96ULL * 5120ULL}}}})}};
+    add_use(p0 + "gdn/b_projection", p0 + "mixer_input");
+    add_parameter(p0 + "gdn/a_log", {48}, {}, infernix::QType::FP32);
+    add_parameter(p0 + "gdn/dt_bias", {48}, {}, infernix::QType::FP32);
+    add_parameter(p0 + "gdn/convolution", {4, 10240});
+    add_parameter(p0 + "gdn/norm", {128});
+    add_parameter(p0 + "gdn/output", {5120, 6144}, p0 + "gdn/gated_output");
+
+    const std::string p1 = "text/layers/1/";
+    bind_shared_ffn_and_norms(p1);
+    add_tensor("mixer-storage", {14336, 5120});
+    const std::array<std::string, 4> attn_roles{"query", "key", "gate", "value"};
+    const std::array<std::uint64_t, 5> attn_rows{0, 6144, 7168, 13312, 14336};
+    for (std::size_t i = 0; i < attn_roles.size(); ++i) {
+        const auto name = p1 + "attention/" + attn_roles[i];
+        file.root["bindings"][name] = {
+            {"parts", Json::array({{{"object", "mixer-storage"}, {"range", {attn_rows[i] * 5120, attn_rows[i + 1] * 5120}}}})}};
+        add_use(name, p1 + "mixer_input");
+    }
+    add_parameter(p1 + "attention/query_norm", {256});
+    add_parameter(p1 + "attention/key_norm", {256});
+    add_parameter(p1 + "attention/output", {5120, 6144}, p1 + "attention/gated_output");
+
+    Json vocab    = Json::object();
+    unsigned next = 256;
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        const bool visible =
+            (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174;
+        const unsigned cp = visible ? byte : next++;
+        std::string token;
+        if (cp < 128) {
+            token.push_back(static_cast<char>(cp));
+        } else {
+            token.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            token.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+        vocab[token] = byte;
+    }
+    const auto added_token = [](int id, const std::string& content) {
+        return Json{{"id", id},        {"content", content}, {"special", true},    {"single_word", false},
+                    {"lstrip", false}, {"rstrip", false},    {"normalized", false}};
+    };
+    Json added                = Json::array();
+    Json decoder              = Json::object();
+    const std::array specials = {"<|endoftext|>",  "<|im_start|>",  "<|im_end|>",
+                                 "<think>",        "</think>",      "<|vision_start|>",
+                                 "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"};
+    for (std::size_t i = 0; i < specials.size(); ++i) {
+        const auto token = added_token(static_cast<int>(256 + i), specials[i]);
+        if (i < 8) { added.push_back(token); }
+        decoder[std::to_string(256 + i)] = token;
+    }
+    add_resource("tokenizer.json",
+                 Json{{"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", Json::array()}}},
+                      {"added_tokens", added}}
+                     .dump());
+    add_resource("tokenizer_config.json", Json{{"added_tokens_decoder", decoder}}.dump());
+    add_resource("generation_config.json", Json{{"eos_token_id", {256, 258}}}.dump());
+    add_resource("chat_template.jinja", "{{ messages }}");
+    file.root["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", file.payload.size()}}});
+    file.write();
+
+    const auto check_totals = [&](const infernix::EnginePlan& plan, const char* tag) {
+        const std::uint64_t device_sum =
+            plan.vram.weights_bytes + plan.vram.kv_bytes + plan.vram.state_bytes.value_or(0) +
+            plan.vram.workspace_bytes.value_or(0) + plan.vram.graph_allowance_bytes.value_or(0);
+        expect(plan.vram.weights_bytes > 0 && plan.vram.kv_bytes > 0 &&
+                   plan.vram.state_bytes.value_or(0) > 0 && plan.vram.workspace_bytes.value_or(0) > 0 &&
+                   plan.vram.graph_allowance_bytes.value_or(0) > 0 && device_sum == plan.vram.planned_bytes,
+               tag);
+        if (plan.gpu.integrated && plan.fits) {
+            std::uint64_t avail = plan.gpu.free_bytes + plan.gpu.reclaimable_bytes;
+            if (plan.gpu.total_bytes != 0) { avail = std::min<std::uint64_t>(avail, plan.gpu.total_bytes); }
+            const std::uint64_t host_claim =
+                plan.ram.shared_host_claim_bytes.value_or(plan.ram.planned_bytes + plan.ram.ram_free_bytes);
+            const std::uint64_t required = plan.vram.planned_bytes + plan.vram.headroom_bytes + host_claim;
+            expect(required + plan.vram.left_bytes == avail, "Qwen3.5 UMA required + left_bytes != available");
+        }
+    };
+
+    {
+        infernix::EngineOptions opts;
+        opts.artifact_path   = file.entry;
+        opts.max_context     = 512;
+        opts.max_concurrency = 2;
+        opts.kv_cache        = infernix::KvCacheStorage::Int8Group64;
+        opts.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(1024);
+        const infernix::EnginePlan plan = infernix::Engine::plan(opts);
+        expect(plan.fits && plan.architecture == "Qwen3_5ForCausalLM" && plan.vram.kv_tokens == 1024,
+               "Qwen3.5 explicit KV plan failed to fit or misreported tokens");
+        check_totals(plan, "Qwen3.5 explicit KV component bytes did not sum to planned_bytes");
+    }
+    {
+        infernix::EngineOptions opts;
+        opts.artifact_path   = file.entry;
+        opts.max_context     = 512;
+        opts.max_concurrency = 2;
+        opts.kv_cache        = infernix::KvCacheStorage::Int8Group64;
+        opts.kv_capacity     = infernix::KvCapacityPolicy::automatic();
+        const infernix::EnginePlan plan = infernix::Engine::plan(opts);
+        expect(plan.fits && plan.architecture == "Qwen3_5ForCausalLM" && plan.vram.kv_tokens >= 512,
+               "Qwen3.5 automatic KV plan failed to fit");
+        check_totals(plan, "Qwen3.5 automatic KV component bytes did not sum to planned_bytes");
+    }
+    {
+        infernix::EngineOptions opts;
+        opts.artifact_path   = file.entry;
+        opts.max_context     = 512;
+        opts.max_concurrency = 2;
+        opts.kv_cache        = infernix::KvCacheStorage::Int8Group64;
+        opts.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(100'000'000U);
+        const infernix::EnginePlan plan = infernix::Engine::plan(opts);
+        expect(!plan.fits && !plan.error.empty(), "Qwen3.5 oversized KV plan unexpectedly fitted");
+        check_totals(plan, "Qwen3.5 oversized refusal component bytes did not sum to planned_bytes");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -545,6 +774,7 @@ int main() {
     test_mtp_alignment();
     test_vision_control();
     test_ledger_splits();
+    test_qwen3_5_engine_plan();
     if (failures != 0) {
         std::cerr << failures << " Qwen3.6 runtime mechanism checks failed\n";
         return 1;

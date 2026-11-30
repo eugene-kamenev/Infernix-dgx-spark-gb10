@@ -73,6 +73,7 @@ struct ConstructedModel {
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
                              bool offloaded_experts = false);
 
-[[nodiscard]] ConstructedModel construct_model(EngineOptions& options, DeviceContext& device);
+[[nodiscard]] ConstructedModel construct_model(EngineOptions& options, DeviceContext& device,
+                                               EnginePlan* planned = nullptr);
 
 } // namespace infernix::runtime

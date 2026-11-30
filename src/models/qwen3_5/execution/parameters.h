@@ -222,7 +222,7 @@ struct DecodePrecision {
 // Shape-dependent kernel selection and scratch remain with the calling implementation and Op.
 class Parameters {
 public:
-    explicit Parameters(const Model& source);
+    explicit Parameters(const Model& source, bool geometry_only = false);
     Parameters(const Parameters&)            = delete;
     Parameters& operator=(const Parameters&) = delete;
     Parameters(Parameters&&)                 = delete;

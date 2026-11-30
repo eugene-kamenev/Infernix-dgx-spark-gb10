@@ -32,7 +32,7 @@ expert_offload::OffloadOptions with_isolated_engine(expert_offload::OffloadOptio
 } // namespace
 
 runtime::expert_offload::OffloadSetup offload_setup(const execution::Parameters& parameters,
-                                                    const OffloadGeometry& geometry) {
+                                                    const OffloadGeometry& geometry, bool geometry_only) {
     const Model& model = parameters.model;
     if (!model.offloaded_experts()) { throw std::logic_error("Qwen3.5 offload: the artifact offloads no experts"); }
     const auto& moe = std::get<MoeConfig>(model.config().text.ffn);
@@ -42,12 +42,12 @@ runtime::expert_offload::OffloadSetup offload_setup(const execution::Parameters&
     for (const execution::BlockParameters& block : parameters.text.layers) {
         // Every text MoE layer offloads its bank, or none does (load.cpp).
         const auto* layer = std::get_if<execution::OffloadedMoeParameters>(&block.ffn);
-        if (layer == nullptr || layer->device_scales == nullptr ||
+        if (layer == nullptr || (!geometry_only && layer->device_scales == nullptr) ||
             layer->layer != static_cast<std::uint32_t>(setup.banks.size())) {
             throw std::logic_error("Qwen3.5 offload: every text layer must be an offloaded MoE layer, in order");
         }
         setup.banks.push_back(layer->bank);
-        setup.device_scales.push_back(layer->device_scales);
+        if (!geometry_only) { setup.device_scales.push_back(layer->device_scales); }
     }
     // With the SSD tier (the RAM ledger keeps only part of the experts in RAM) the banks are views into
     // the artifact and the store reads their records; null in full mode.

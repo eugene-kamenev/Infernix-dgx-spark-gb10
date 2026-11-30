@@ -67,9 +67,11 @@ struct ProgramOffloadOptions {
 };
 
 // The engine's setup for these Parameters (an artifact with offloaded experts): every offloaded
-// layer's routed bank and device scales, in text-layer order.
+// layer's routed bank and device scales, in text-layer order. When `geometry_only` is true (planning),
+// `device_scales` is left empty because device weights have not been materialized.
 [[nodiscard]] runtime::expert_offload::OffloadSetup offload_setup(const execution::Parameters& parameters,
-                                                                  const OffloadGeometry& geometry);
+                                                                  const OffloadGeometry& geometry,
+                                                                  bool geometry_only = false);
 
 class ProgramOffload {
 public:

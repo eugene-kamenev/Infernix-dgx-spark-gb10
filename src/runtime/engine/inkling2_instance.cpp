@@ -224,17 +224,10 @@ std::string read_text(const std::filesystem::path& path) {
 
 std::uint64_t inkling2_kv_fit_bytes(const VramSnapshot& vram, bool automatic, std::uint64_t headroom, std::uint64_t retry,
                                     std::uint64_t adapter_bytes) {
-    // A unified-memory GPU's device memory is system memory: cudaMemGetInfo reports only MemFree, while the
-    // allocatable pool also holds the OS's reclaimable file cache (measured on GB10: tens of GiB of cache sit in the
-    // LPDDR5X and an allocation past MemFree succeeds by evicting it). Sizing counts it, as the Qwen4Exp start does;
-    // the startup ledger keeps reporting the driver's free figure.
-    VramSnapshot reachable = vram;
-    if (reachable.integrated) {
-        reachable.device_free = static_cast<std::size_t>(
-            static_cast<std::uint64_t>(reachable.device_free) + reachable.reclaimable);
-    }
-    const std::uint64_t bytes = kv_sizing_bytes(reachable, automatic, static_cast<std::size_t>(headroom + retry),
-                                                static_cast<std::size_t>(retry));
+    // kv_sizing_bytes counts the OS's reclaimable file cache on integrated GPUs (clamped to device_total);
+    // subtracting adapters gives the pool the KV cache and Program buffers are sized into.
+    const std::uint64_t bytes =
+        kv_sizing_bytes(vram, automatic, static_cast<std::size_t>(headroom + retry), static_cast<std::size_t>(retry));
     return bytes > adapter_bytes ? bytes - adapter_bytes : 0U;
 }
 
@@ -654,7 +647,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     auto plan                = models::inkling2::plan_load(reader, load);
     const VramSnapshot vram  = open_vram_budget_source(device.device, options.vram_past_budget)->query();
     const std::uint64_t headroom =
-        expert_offload::display_headroom(vram.display, false, options.vram_headroom_bytes);
+        vram.integrated ? options.vram_headroom_bytes.value_or(0U)
+                        : expert_offload::display_headroom(vram.display, false, options.vram_headroom_bytes);
     // --lora's factors and --ablate's direction, allocated with the Parameters after the free memory is read below.
     const std::uint32_t lora_rank = plan.lora() != nullptr ? plan.lora()->padded_rank : 0;
     const std::uint64_t adapter_bytes = (plan.lora() != nullptr ? plan.lora()->device_bytes(options.lossless) : 0) +
@@ -678,12 +672,15 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
             planned->ram.host_context_bytes = host_tier;
             program.prefix_host_bytes       = host_tier;
         }
-        const std::uint64_t effective_headroom =
-            vram.integrated ? std::max<std::uint64_t>(headroom, options.ram_free_bytes) + host_tier : headroom;
-        // Engine::plan: the memory a start reads after its weights, so the largest context and the pool are the start's.
+        const std::uint64_t reserve =
+            vram.integrated ? std::max<std::uint64_t>(headroom, options.ram_free_bytes) : headroom;
+        const std::uint64_t effective_headroom = vram.integrated ? reserve + host_tier : headroom;
+        // Engine::plan: the memory a start reads after its weights (and pinned host weights on unified memory), so
+        // the largest context and the pool match real startup.
+        const std::uint64_t beside_weights = adapter_bytes + (vram.integrated ? pinned : 0U);
         const std::uint64_t sizing_after =
             planned_free_after_weights(inkling2_kv_fit_bytes(vram, automatic, effective_headroom, 0, 0),
-                                       plan.device_bytes(), adapter_bytes);
+                                       plan.device_bytes(), beside_weights);
         const auto* vision_host        = plan.vision_host() ? &*plan.vision_host() : nullptr;
         planned->max_context =
             largest_context(options, plan.config(), vision_host, lora_rank, sizing_after, effective_headroom);
@@ -705,35 +702,53 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         if (adapter_bytes != 0) { planned->vram.adapter_bytes = adapter_bytes; }
         planned->vram.kv_bytes                  = device_plan.kv;
         planned->vram.kv_tokens                 = static_cast<std::uint32_t>(pool_tokens(device_plan.kv_pages));
+        planned->vram.bytes_per_page_group      = device_plan.page_bytes;
+        planned->vram.page_group_tokens         = static_cast<std::uint32_t>(ops::inkling2::kKeyUnit);
         planned->vram.minimum_reservation_bytes = device_plan.fixed_bytes();
+        planned->vram.state_bytes               = device_plan.state;
         planned->vram.workspace_bytes           = device_plan.workspace;
+        planned->vram.io_bytes                  = device_plan.io;
+        planned->vram.graph_allowance_bytes     = device_plan.graphs;
         planned->vram.planned_bytes =
             planned->vram.weights_bytes + planned_beside_weights_bytes(planned->vram) + device_plan.fixed_bytes();
-        planned->vram.headroom_bytes = effective_headroom;
         // The readings the plan was made against, and whether the start fits them (an explicit --max-context,
         // --kv-capacity or --max-concurrency that does not fit is refused here, as its start would fail).
         const HostMemorySnapshot host = host_memory_snapshot();
         plan_readings(*planned, device.props.name, vram, host, options);
-        // Against what the pool was sized in (inkling2_kv_fit_bytes, before the weights and adapters), with the
-        // unified-memory headroom this branch keeps (the OS RAM reserve and Host tier share the physical pool).
-        const std::uint64_t free_now = inkling2_kv_fit_bytes(vram, automatic, effective_headroom, 0, 0);
-        const std::uint64_t used     = planned->vram.planned_bytes + effective_headroom;
-        planned->vram.left_bytes     = free_now > used ? free_now - used : 0;
-        if (used > free_now) {
-            plan_refuse(*planned, "the weights, KV cache and workspaces need " + std::to_string(used >> 20U) +
-                                      " MiB with the display headroom, and " + std::to_string(free_now >> 20U) +
-                                      (vram.integrated ? " MiB of VRAM is allocatable (free plus reclaimable cache)"
-                                                       : " MiB of VRAM is free"));
-        }
-        planned->ram.planned_bytes      = pinned + host_tier;
-        const std::uint64_t spare       = host.available_physical > options.ram_free_bytes
-                                              ? host.available_physical - options.ram_free_bytes
-                                              : 0U;
-        planned->ram.left_bytes         = spare > planned->ram.planned_bytes ? spare - planned->ram.planned_bytes : 0U;
-        if (planned->ram.planned_bytes > spare) {
-            plan_refuse(*planned, "the pinned weights and the Host tier need " +
-                                      std::to_string(planned->ram.planned_bytes >> 20U) + " MiB of RAM, and " +
-                                      std::to_string(spare >> 20U) + " MiB is available beyond --ram-free-mib");
+        planned->ram.planned_bytes = pinned + host_tier;
+        if (vram.integrated) {
+            const std::uint64_t extra_vram_headroom =
+                headroom > options.ram_free_bytes ? headroom - options.ram_free_bytes : 0U;
+            planned->vram.headroom_bytes         = extra_vram_headroom;
+            planned->ram.shared_host_claim_bytes = pinned + host_tier + options.ram_free_bytes;
+            const std::uint64_t free_now         = inkling2_kv_fit_bytes(vram, automatic, effective_headroom, 0, 0);
+            const std::uint64_t used =
+                planned->vram.planned_bytes + planned->vram.headroom_bytes + *planned->ram.shared_host_claim_bytes;
+            planned->vram.left_bytes = free_now > used ? free_now - used : 0U;
+            planned->ram.left_bytes  = planned->vram.left_bytes;
+            if (used > free_now) {
+                plan_refuse(*planned, "the weights, KV cache, workspaces, Host tier and reserve need " +
+                                          std::to_string(used >> 20U) + " MiB, and " +
+                                          std::to_string(free_now >> 20U) + " MiB of unified memory is available");
+            }
+        } else {
+            planned->vram.headroom_bytes = headroom;
+            const std::uint64_t free_now = inkling2_kv_fit_bytes(vram, automatic, headroom, 0, 0);
+            const std::uint64_t used     = planned->vram.planned_bytes + headroom;
+            planned->vram.left_bytes     = free_now > used ? free_now - used : 0;
+            if (used > free_now) {
+                plan_refuse(*planned, "the weights, KV cache and workspaces need " + std::to_string(used >> 20U) +
+                                          " MiB with the display headroom, and " + std::to_string(free_now >> 20U) +
+                                          " MiB of VRAM is free");
+            }
+            const std::uint64_t spare =
+                host.available_physical > options.ram_free_bytes ? host.available_physical - options.ram_free_bytes : 0U;
+            planned->ram.left_bytes = spare > planned->ram.planned_bytes ? spare - planned->ram.planned_bytes : 0U;
+            if (planned->ram.planned_bytes > spare) {
+                plan_refuse(*planned, "the pinned weights and the Host tier need " +
+                                          std::to_string(planned->ram.planned_bytes >> 20U) + " MiB of RAM, and " +
+                                          std::to_string(spare >> 20U) + " MiB is available beyond --ram-free-mib");
+            }
         }
         return {};
     }
@@ -801,7 +816,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
             throw std::runtime_error(
                 "Inkling 2: the KV pool (" + std::to_string(pool_tokens(sized.kv_pages)) + " tokens, " +
                 std::to_string(sized.kv / mib) + " MiB), the lanes' state and the workspaces need " +
-                std::to_string((sized.fixed_bytes() + effective_headroom) / mib) + " MiB with the display headroom beside the " +
+                std::to_string((sized.fixed_bytes() + effective_headroom) / mib) +
+                (now.integrated ? " MiB with the Host tier and reserve beside the "
+                                : " MiB with the display headroom beside the ") +
                 "weights, and " + std::to_string(free_now / mib) +
                 (now.integrated ? " MiB of VRAM is allocatable (free plus reclaimable cache)" : " MiB of VRAM is free") +
                 ": lower --max-context or --kv-capacity (--max-context auto takes the largest that fits)");

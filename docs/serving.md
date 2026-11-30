@@ -1223,6 +1223,7 @@ The table lists executable defaults. The startup example selects a long-context 
 
 | Option | Meaning | Default |
 |---|---|---:|
+| `--plan` | inspect the artifact and print the per-component startup memory plan across all supported architectures (`Qwen3.5`/`Qwen3.6`/`Qwen3.8`, `Qwen3.8-Flash-Next`, and `Inkling 2 Mini`) — weights, KV pool, lane state, workspace, IO, CUDA graphs, expert cache, host context, and OS/VRAM reserve — without loading weights, launching kernels, or binding the HTTP port; exits `0` when the configuration fits and `1` otherwise | off |
 | `--config FILE` | read options from a JSON file ([Configuration file](#configuration-file)); command-line options override it | unset |
 | `--host H` | listen address | `127.0.0.1` |
 | `--port N` | listen port | `8080` |
@@ -1726,7 +1727,8 @@ answer quality; validate the workload before deployment.
 `--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
 and leaves 1 GiB of sizing headroom (`--vram-headroom-mib`); omitting the option selects `auto`
-with the prefix cache and follows `--max-context` with `--no-prefix-reuse`. The
+with the prefix cache and follows `--max-context` with `--no-prefix-reuse`. For Inkling 2 Mini
+KV-pool sizing and worked `--plan` examples, see [Inkling 2 Mini](inkling2-mini.md). The
 CUDA Graph driver-state allowance reserved against that budget is 64 MiB plus 4 MiB for every
 decode-graph executable the engine instantiates: one per topology class of each captured family,
 for every batch size up to `--max-concurrency` (DFlash and DFlash2 capture a second family when

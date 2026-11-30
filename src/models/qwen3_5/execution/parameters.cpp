@@ -28,8 +28,9 @@ auto with_context(const std::string& context, Function&& function) {
 class Prepare {
 public:
     // `expert_scales`: the Parameters' device scales of the offloaded layers (null without them).
-    explicit Prepare(const Model& model, const ops::offloaded_moe::ExpertScales* expert_scales = nullptr)
-        : model_(model), expert_scales_(expert_scales) {}
+    explicit Prepare(const Model& model, const ops::offloaded_moe::ExpertScales* expert_scales = nullptr,
+                     bool geometry_only = false)
+        : model_(model), expert_scales_(expert_scales), geometry_only_(geometry_only) {}
 
     LinearParameters linear(WeightId id) const {
         return with_context(model_.weight(id).name,
@@ -86,8 +87,12 @@ public:
             out.layer        = static_cast<std::uint32_t>(layer);
             out.experts      = config.num_experts;
             out.top_k        = config.num_experts_per_tok;
-            if (expert_scales_ == nullptr) { throw std::logic_error("offloaded MoE: the device scales are missing"); }
-            out.device_scales = expert_scales_ + layer * (static_cast<std::size_t>(config.num_experts) + 1);
+            if (geometry_only_) {
+                out.device_scales = nullptr;
+            } else {
+                if (expert_scales_ == nullptr) { throw std::logic_error("offloaded MoE: the device scales are missing"); }
+                out.device_scales = expert_scales_ + layer * (static_cast<std::size_t>(config.num_experts) + 1);
+            }
             const auto h     = static_cast<std::int32_t>(model_.config().text.hidden_size);
             if (out.router.dtype != DType::BF16 || out.router.ne[0] != h ||
                 out.router.ne[1] != static_cast<std::int32_t>(config.num_experts) ||
@@ -321,6 +326,7 @@ public:
 private:
     const Model& model_;
     const ops::offloaded_moe::ExpertScales* expert_scales_;
+    bool geometry_only_ = false;
 };
 
 // Every offloaded layer's scales on the device, [layers][experts + 1]: the routed bank's, then the
@@ -349,8 +355,10 @@ DeviceBuffer offloaded_expert_scales(const Model& model) {
 
 } // namespace
 
-Parameters::Parameters(const Model& source) : model(source), expert_scales(offloaded_expert_scales(source)) {
-    const Prepare prepare(model, static_cast<const ops::offloaded_moe::ExpertScales*>(expert_scales.p));
+Parameters::Parameters(const Model& source, bool geometry_only)
+    : model(source), expert_scales(geometry_only ? DeviceBuffer{} : offloaded_expert_scales(source)) {
+    const Prepare prepare(model, static_cast<const ops::offloaded_moe::ExpertScales*>(expert_scales.p),
+                          geometry_only);
     const auto& w        = model.weights();
     const auto& config   = model.config().text;
     if (config.rope_parameters) {

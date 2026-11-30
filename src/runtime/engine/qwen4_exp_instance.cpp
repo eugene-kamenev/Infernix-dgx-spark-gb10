@@ -3,6 +3,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/host_memory.h"
+#include "core/paged_kv_cache.h"
 #include "core/startup.h"
 #include "core/temporary_switches.h"
 
@@ -10,6 +11,7 @@
 #include "models/load_options.h"
 #include "models/qwen4_exp/load.h"
 #include "models/qwen4_exp/measurement.h"
+#include "runtime/engine/engine_plan.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "models/qwen4_exp/program/fast_paths.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
@@ -149,7 +151,7 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;
 
-ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device) {
+ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device, EnginePlan* planned) {
     validate(options);
     const auto start = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
@@ -535,6 +537,71 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         vram_demand.shared_host_bytes = shared_host_bytes;
     }
     const auto check = expert_offload::size_expert_frames(before, vram_demand);
+    if (planned != nullptr) {
+        planned->architecture = std::string(models::architecture_name(models::Architecture::Qwen4Exp));
+        plan_readings(*planned, device.props.name, before, snapshot, options);
+        planned->vram.weights_bytes = dense;
+        planned->vram.kv_bytes      = device_plan.kv;
+        if (device_plan.kv_max > device_plan.kv) { planned->vram.kv_max_bytes = device_plan.kv_max; }
+        planned->vram.kv_tokens                 = device_plan.kv_pages * static_cast<std::uint32_t>(kPagedKVPageSize);
+        planned->vram.minimum_reservation_bytes = device_plan.fixed_bytes();
+        planned->vram.state_bytes               = device_plan.state;
+        planned->vram.workspace_bytes           = device_plan.workspace;
+        planned->vram.io_bytes                  = device_plan.io;
+        if (device_plan.staging + device_plan.residency != 0) {
+            planned->vram.staging_bytes = device_plan.staging + device_plan.residency;
+        }
+        planned->vram.graph_allowance_bytes = check.reserve;
+        const std::uint64_t frames_bytes =
+            static_cast<std::uint64_t>(check.frames) * device_plan.expert_frame_bytes;
+        if (!device_experts && device_plan.max_frames > 0) {
+            planned->vram.expert_cache_bytes = frames_bytes;
+            planned->vram.expert_frames      = check.frames;
+        }
+        planned->vram.headroom_bytes = check.headroom;
+        planned->vram.planned_bytes  = dense + device_plan.fixed_bytes() + check.reserve + frames_bytes;
+        if (!device_experts) {
+            planned->ram.experts_bytes     = ram.ledger.expert_ram;
+            planned->ram.tier              = tier ? EnginePlanExpertTier::Ssd : EnginePlanExpertTier::Full;
+            planned->ram.expert_ram_layout = exclusive ? ExpertRamLayout::Exclusive : ExpertRamLayout::Full;
+        }
+        if (plan.pinned_other_bytes() != 0) { planned->ram.pinned_bytes = plan.pinned_other_bytes(); }
+        if (cache.enabled) { planned->ram.host_context_bytes = prefix_bytes; }
+        planned->ram.ngram_residency = ngram_in_ram ? NgramResidency::Ram : NgramResidency::Volume;
+        planned->ram.ngram_bytes     = ngram_in_ram ? models::qwen4_exp::NgramVolume::resident_bytes(table)
+                                                    : models::qwen4_exp::NgramVolume::cache_bytes(table, options.ngram_cache_bytes);
+        if (before.integrated) { planned->ram.shared_host_claim_bytes = shared_host_bytes; }
+        planned->ram.planned_bytes = ram.ledger.planned + (device_experts ? 0U : ram.ledger.expert_ram);
+        if (check.frame_bytes < 0) {
+            planned->vram.left_bytes = 0;
+            planned->ram.left_bytes  = before.integrated ? 0U : ledger_left_bytes(ram.ledger);
+            const std::string pool =
+                before.integrated
+                    ? std::to_string(mib(before.device_free)) + " MiB free plus " + std::to_string(mib(before.reclaimable)) +
+                          " MiB the OS can reclaim from this pool ("
+                    : std::to_string(mib(before.device_free)) + " MiB free (";
+            plan_refuse(*planned,
+                        "Qwen3.8-Flash-Next does not fit in device memory: " + pool +
+                            std::to_string(mib(before.device_free + before.reclaimable)) +
+                            " MiB allocatable); " + device_contributors(dense, device_plan) + "; reserve " +
+                            std::to_string(mib(check.reserve)) + "; headroom " + std::to_string(mib(check.headroom)) +
+                            " (" + check.describe() +
+                            "). Lower --max-context, --max-concurrency or --prefill-chunk, use --kv-dtype int8, "
+                            "lower --vram-headroom-mib or --ram-free-mib, or free memory");
+        } else {
+            const auto s = [](std::uint64_t v) { return static_cast<std::int64_t>(v); };
+            std::int64_t room = s(before.device_free) - s(vram_demand.fixed) - s(check.headroom);
+            if (before.integrated) { room += s(before.reclaimable) - s(shared_host_bytes); }
+            if (before.has_budget) {
+                room = std::min(room, s(before.local_budget) - s(before.local_usage) - s(vram_demand.fixed) -
+                                          s(expert_offload::kVramBudgetMarginBytes));
+            }
+            const std::int64_t left = room - s(check.reserve) - s(frames_bytes);
+            planned->vram.left_bytes = left > 0 ? static_cast<std::uint64_t>(left) : 0U;
+            planned->ram.left_bytes  = before.integrated ? planned->vram.left_bytes : ledger_left_bytes(ram.ledger);
+        }
+        return {};
+    }
     if (check.frame_bytes < 0) {
         const std::string pool =
             before.integrated

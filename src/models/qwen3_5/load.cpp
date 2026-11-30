@@ -238,6 +238,19 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     return LoadPlan(std::move(out));
 }
 
+namespace {
+
+std::vector<float> read_scale_tail(const artifact::Reader& reader, const artifact::ObjectHandle& object,
+                                   const WeightView& view) {
+    const auto& geometry = view.parts.front().parent->geometry;
+    std::vector<float> words(geometry.scale_bytes / sizeof(float));
+    reader.read_into(artifact::object_offset(reader.directory().object(object)) + geometry.scale_offset,
+                     std::as_writable_bytes(std::span(words)));
+    return words;
+}
+
+} // namespace
+
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                          const StartupObserver* observer) {
     if (!plan.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
@@ -317,13 +330,6 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     std::vector<runtime::expert_offload::ExpertBank> banks, shared_banks;
     std::vector<std::uint64_t> bank_strides;
     std::vector<std::vector<float>> multipliers, shared_multipliers;
-    const auto read_scale_tail = [&](const artifact::ObjectHandle& object, const WeightView& view) {
-        const auto& geometry = view.parts.front().parent->geometry;
-        std::vector<float> words(geometry.scale_bytes / sizeof(float));
-        reader.read_into(artifact::object_offset(reader.directory().object(object)) + geometry.scale_offset,
-                         std::as_writable_bytes(std::span(words)));
-        return words;
-    };
     if (data->config.text.offloaded_experts) {
         const auto& moe = std::get<MoeConfig>(data->config.text.ffn);
         for (std::size_t i = 0; i < data->weights.text.layers.size(); ++i) {
@@ -331,7 +337,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             const auto& routed = bound.at(w.experts.index);
             try {
                 if (streamed) {
-                    std::vector<float> words = read_scale_tail(bank_objects[i], routed.view);
+                    std::vector<float> words = read_scale_tail(reader, bank_objects[i], routed.view);
                     banks.push_back(runtime::expert_offload::a16_nvfp4_streamed_bank(
                         routed.view, words.data(), moe.num_experts, data->config.text.hidden_size,
                         moe.moe_intermediate_size, routed.name));
@@ -345,11 +351,97 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                 // A dense shared expert (an FP8 checkpoint's) binds as ordinary device projections.
                 if (w.shared_expert) {
                     const auto& shared = bound.at(w.shared_expert->index);
-                    std::vector<float> words = read_scale_tail(shared_objects[shared_banks.size()], shared.view);
+                    std::vector<float> words =
+                        read_scale_tail(reader, shared_objects[shared_banks.size()], shared.view);
                     shared_banks.push_back(runtime::expert_offload::a16_nvfp4_device_bank(
                         shared.view, words.data(), 1, data->config.text.hidden_size,
                         moe.shared_expert_intermediate_size, shared.name));
                     shared_multipliers.push_back(std::move(words));
+                }
+            } catch (const std::invalid_argument& error) {
+                throw artifact::ArtifactError(error.what());
+            }
+        }
+    }
+    std::optional<runtime::expert_offload::ExpertStore> store;
+    if (streamed) {
+        store.emplace(backing.stream_source(), bank_objects, std::move(bank_strides),
+                      std::get<MoeConfig>(data->config.text.ffn).num_experts, std::move(multipliers));
+    }
+    return std::unique_ptr<Model>(new Model(
+        std::move(data->config), data->options, std::move(data->weights), std::move(bound),
+        std::move(data->resources), std::move(data->info), std::move(overlay),
+        std::move(backing), std::move(banks), std::move(shared_banks), std::move(shared_multipliers),
+        std::move(store)));
+}
+
+std::unique_ptr<Model> materialize_geometry_model(LoadPlan&& plan) {
+    if (!plan.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
+    auto data         = std::move(plan.impl_);
+    const bool ladder = data->options.overlay_vision() && !data->config.text.offloaded_experts;
+    if (data->options.overlay_vision()) {
+        if (data->vision_overlay->staging_bytes == 0) {
+            throw std::logic_error("overlay vision requires a staged overlay window");
+        }
+        if (ladder && data->materialization.evictable_tail_bytes == 0) {
+            throw std::logic_error("overlay vision requires an evictable weight ladder");
+        }
+    }
+    const std::size_t pinned_bytes = data->materialization.pinned_capacity_bytes;
+    const std::size_t ladder_bytes = ladder ? data->materialization.evictable_tail_bytes : 0U;
+    std::optional<VisionOverlayAssets> overlay;
+    if (data->options.overlay_vision()) {
+        overlay = VisionOverlayAssets{
+            .pool         = nullptr,
+            .pinned_block = nullptr,
+            .pinned_bytes = pinned_bytes,
+            .ladder_bytes = ladder_bytes,
+            .layout       = std::move(*data->vision_overlay)};
+    }
+    // In geometry-only materialization, memory reservations are PROT_NONE, so capture every
+    // offloaded bank object up front and read its tiny scale tail from the artifact file instead
+    // of dereferencing the unbacked reservation pointer.
+    const bool streamed = data->config.text.offloaded_experts && data->options.stream_experts;
+    std::vector<artifact::ObjectHandle> bank_objects, shared_objects;
+    if (data->config.text.offloaded_experts) {
+        for (const auto& layer : data->weights.text.layers) {
+            const auto& w = std::get<OffloadedMoeWeights>(layer.ffn);
+            bank_objects.push_back(data->pending.at(w.experts.index).reference.binding.parts.front().object);
+            if (w.shared_expert) {
+                shared_objects.push_back(data->pending.at(w.shared_expert->index).reference.binding.parts.front().object);
+            }
+        }
+    }
+    const artifact::Reader& reader = *data->materialization.source;
+    auto backing                   = artifact::materialize_geometry(reader, std::move(data->materialization));
+    auto bound                     = loading::resolve_weights(std::move(data->pending), backing);
+    std::vector<runtime::expert_offload::ExpertBank> banks, shared_banks;
+    std::vector<std::uint64_t> bank_strides;
+    std::vector<std::vector<float>> multipliers, shared_multipliers;
+    if (data->config.text.offloaded_experts) {
+        const auto& moe = std::get<MoeConfig>(data->config.text.ffn);
+        for (std::size_t i = 0; i < data->weights.text.layers.size(); ++i) {
+            const auto& w      = std::get<OffloadedMoeWeights>(data->weights.text.layers[i].ffn);
+            const auto& routed = bound.at(w.experts.index);
+            try {
+                std::vector<float> words = read_scale_tail(reader, bank_objects[i], routed.view);
+                banks.push_back(runtime::expert_offload::a16_nvfp4_streamed_bank(
+                    routed.view, words.data(), moe.num_experts, data->config.text.hidden_size,
+                    moe.moe_intermediate_size, routed.name));
+                bank_strides.push_back(banks.back().planes.record_stride);
+                if (streamed) {
+                    multipliers.push_back(std::move(words));
+                } else {
+                    shared_multipliers.push_back(std::move(words));
+                }
+                if (w.shared_expert) {
+                    const auto& shared              = bound.at(w.shared_expert->index);
+                    std::vector<float> shared_words =
+                        read_scale_tail(reader, shared_objects[shared_banks.size()], shared.view);
+                    shared_banks.push_back(runtime::expert_offload::a16_nvfp4_device_bank(
+                        shared.view, shared_words.data(), 1, data->config.text.hidden_size,
+                        moe.shared_expert_intermediate_size, shared.name));
+                    shared_multipliers.push_back(std::move(shared_words));
                 }
             } catch (const std::invalid_argument& error) {
                 throw artifact::ArtifactError(error.what());

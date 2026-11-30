@@ -33,8 +33,22 @@ std::size_t SequencePlan::device_reservation_bytes() const noexcept {
     return impl_ != nullptr ? impl_->device_reservation_bytes : 0;
 }
 
+std::size_t SequencePlan::kv_payload_bytes() const noexcept {
+    return impl_ != nullptr ? impl_->persistent.kv_payload_bytes : 0;
+}
+
+std::size_t SequencePlan::persistent_other_bytes() const noexcept {
+    if (impl_ == nullptr) { return 0; }
+    const std::size_t total = impl_->persistent.bytes + impl_->persistent.text_kv_region_bytes;
+    return total > impl_->persistent.kv_payload_bytes ? total - impl_->persistent.kv_payload_bytes : 0;
+}
+
 std::size_t SequencePlan::workspace_capacity_bytes() const noexcept {
     return impl_ != nullptr ? impl_->workspace.capacity : 0;
+}
+
+std::size_t SequencePlan::graph_allowance_bytes() const noexcept {
+    return impl_ != nullptr ? impl_->graph_allowance_bytes : 0;
 }
 
 std::size_t SequencePlan::host_capacity_bytes() const noexcept {
