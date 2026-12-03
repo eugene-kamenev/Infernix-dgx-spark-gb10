@@ -46,6 +46,24 @@ int main() {
     linux_vram.has_budget   = false;
     failures += check(runtime::inkling2_kv_fit_bytes(linux_vram, true, headroom, 0, 0) == linux_vram.device_free,
                       "without a budget the automatic fit is not free device memory");
+    // A unified-memory GPU (GB10): the allocatable pool is free device memory plus the OS's reclaimable file cache.
+    // After loading the weights only a few GiB of MemFree may be left while tens of GiB of file cache sit in the
+    // LPDDR5X; an allocation there succeeds by evicting it, so the fit counts it.
+    VramSnapshot uma;
+    uma.integrated  = true;
+    uma.device_free = static_cast<std::size_t>(4 * gib);
+    uma.reclaimable = 40 * gib;
+    failures += check(runtime::inkling2_kv_fit_bytes(uma, false, headroom, 0, 0) == 44 * gib,
+                      "an integrated GPU's explicit fit does not count the reclaimable cache");
+    failures += check(runtime::inkling2_kv_fit_bytes(uma, true, headroom, 0, 0) == 44 * gib,
+                      "an integrated GPU's automatic fit does not count the reclaimable cache");
+    // The reclaimable term is a unified-memory fact: a discrete device's fit is free device memory.
+    VramSnapshot discrete = vram;
+    discrete.integrated   = false;
+    discrete.reclaimable  = 40 * gib;
+    failures += check(runtime::inkling2_kv_fit_bytes(discrete, false, headroom, 0, 0) ==
+                          runtime::free_device_bytes(discrete),
+                      "a discrete GPU's fit counted a reclaimable pool that is not device memory");
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

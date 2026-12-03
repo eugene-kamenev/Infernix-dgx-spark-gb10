@@ -224,8 +224,17 @@ std::string read_text(const std::filesystem::path& path) {
 
 std::uint64_t inkling2_kv_fit_bytes(const VramSnapshot& vram, bool automatic, std::uint64_t headroom, std::uint64_t retry,
                                     std::uint64_t adapter_bytes) {
-    const std::uint64_t bytes =
-        kv_sizing_bytes(vram, automatic, static_cast<std::size_t>(headroom + retry), static_cast<std::size_t>(retry));
+    // A unified-memory GPU's device memory is system memory: cudaMemGetInfo reports only MemFree, while the
+    // allocatable pool also holds the OS's reclaimable file cache (measured on GB10: tens of GiB of cache sit in the
+    // LPDDR5X and an allocation past MemFree succeeds by evicting it). Sizing counts it, as the Qwen4Exp start does;
+    // the startup ledger keeps reporting the driver's free figure.
+    VramSnapshot reachable = vram;
+    if (reachable.integrated) {
+        reachable.device_free = static_cast<std::size_t>(
+            static_cast<std::uint64_t>(reachable.device_free) + reachable.reclaimable);
+    }
+    const std::uint64_t bytes = kv_sizing_bytes(reachable, automatic, static_cast<std::size_t>(headroom + retry),
+                                                static_cast<std::size_t>(retry));
     return bytes > adapter_bytes ? bytes - adapter_bytes : 0U;
 }
 
@@ -713,7 +722,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         if (used > free_now) {
             plan_refuse(*planned, "the weights, KV cache and workspaces need " + std::to_string(used >> 20U) +
                                       " MiB with the display headroom, and " + std::to_string(free_now >> 20U) +
-                                      " MiB of VRAM is free");
+                                      " MiB of VRAM is allocatable (free plus reclaimable cache)");
         }
         planned->ram.planned_bytes      = pinned + host_tier;
         const std::uint64_t spare       = host.available_physical > options.ram_free_bytes
@@ -792,8 +801,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                 "Inkling 2: the KV pool (" + std::to_string(pool_tokens(sized.kv_pages)) + " tokens, " +
                 std::to_string(sized.kv / mib) + " MiB), the lanes' state and the workspaces need " +
                 std::to_string((sized.fixed_bytes() + effective_headroom) / mib) + " MiB with the display headroom beside the " +
-                "weights, and " + std::to_string(free_now / mib) + " MiB of VRAM is free: lower --max-context or " +
-                "--kv-capacity (--max-context auto takes the largest that fits)");
+                "weights, and " + std::to_string(free_now / mib) +
+                " MiB of VRAM is allocatable (free plus reclaimable cache): lower --max-context or --kv-capacity " +
+                "(--max-context auto takes the largest that fits)");
         }
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         const std::uint64_t cached = sized.kv_pages - 1U > models::inkling2::pages_per_lane(options.max_context)
