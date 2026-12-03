@@ -1,5 +1,7 @@
 #include "artifact/binder.h"
 #include "artifact/reader.h"
+#include "artifact/safetensors.h"
+#include "artifact/safetensors_writer.h"
 #include "artifact/fixture.h"
 #include "core/weight_view.h"
 
@@ -7,6 +9,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <string>
 
@@ -226,6 +229,37 @@ void invalid_directories() {
     rejects([&] { (void)shortened.read_range(499, 1); }, "premature EOF accepted");
 }
 
+// Ill-typed safetensors headers are refused naming the tensor, and a fractional or negative extent is not truncated
+// to a shape the bytes happen to match (the writer's `edit` builds the malformed headers).
+void safetensors_header_validation() {
+    namespace sw = infernix::test::safetensors_writer;
+    sw::TempDir dir("safetensors_validation");
+    const std::filesystem::path file = dir.path / "bad.safetensors";
+    const std::vector<sw::TensorSpec> two = {
+        {"a", "F32", {2, 2}, {1.0F, 2.0F, 3.0F, 4.0F}},
+        {"b", "F32", {2, 2}, {5.0F, 6.0F, 7.0F, 8.0F}},
+    };
+    const auto refused = [&](const std::function<void(Json&)>& edit, const char* reason) {
+        sw::write(file, two, edit);
+        try {
+            (void)SafetensorsFile(file);
+        } catch (const std::exception& error) {
+            const std::string what = error.what();
+            require(what.find("tensor 'a'") != std::string::npos || what.find("tensor 'b'") != std::string::npos,
+                    "malformed safetensors header refused without naming the tensor");
+            require(what.find(reason) != std::string::npos, "malformed safetensors header refused for another reason");
+            return;
+        }
+        require(false, "malformed safetensors header accepted");
+    };
+    refused([](Json& h) { h["a"]["dtype"] = 7; }, "dtype is not a string");
+    refused([](Json& h) { h["a"]["shape"] = "2,2"; }, "shape is not a list");
+    refused([](Json& h) { h["a"]["shape"] = Json::array({2.5, 2}); }, "shape is not a list");
+    refused([](Json& h) { h["a"]["shape"] = Json::array({-2, -2}); }, "shape is not a list");
+    refused([](Json& h) { h["b"]["data_offsets"] = Json::array({"16", "24"}); },
+            "data_offsets is not a [begin, end] pair");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -233,6 +267,7 @@ int main(int argc, char** argv) {
         file_set_and_bindings();
         geometry_and_views();
         invalid_directories();
+        safetensors_header_validation();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);
