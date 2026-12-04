@@ -469,9 +469,8 @@ void rg16_rows_a8(CpuIsa isa, const std::uint8_t* matrix, int blocks, int partia
 #    undef INFERNIX_CALL
         }
         return;
-#else
-    default: break;
 #endif
+    default: break;
     }
     throw std::invalid_argument("offloaded_moe: unsupported CPU ISA");
 }
