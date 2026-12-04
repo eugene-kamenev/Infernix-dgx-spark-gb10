@@ -166,6 +166,28 @@ int test_multiple_calls() {
         check(first.at("payload").at("ok") == true && first.at("payload").at("items").at(1) == 2,
               "legacy object value changed");
     failures += check(second.at("value") == "plain text", "legacy plain text value changed");
+
+    // Qwen4 emits consecutive calls with no newline (`</tool_call><tool_call>`). Test both parse()
+    // and streaming ConstrainedToolStream via ToolCallOutputDecoder under a typed contract.
+    const std::string adjacent = tool_call("first", {{"payload", "{\"ok\":true}"}}) +
+                                 tool_call("second", {{"value", "adjacent"}});
+    const auto adjacent_contract = contract_from_definitions(
+        {tool_definition("first", Json{{"payload", Json{{"type", "string"}}}}, Json::array({"payload"})),
+         tool_definition("second", Json{{"value", Json{{"type", "string"}}}}, Json::array({"value"}))});
+    const auto parsed_adjacent = parse(adjacent, 64, *adjacent_contract);
+    failures += check(parsed_adjacent.is_tool_call_response && parsed_adjacent.tool_calls.size() == 2 &&
+                          Json::parse(parsed_adjacent.tool_calls[0].arguments_json).at("payload") == "{\"ok\":true}" &&
+                          Json::parse(parsed_adjacent.tool_calls[1].arguments_json).at("value") == "adjacent",
+                      "adjacent </tool_call><tool_call> parallel calls failed parse");
+    fi::ToolCallOutputDecoder decoder(adjacent_contract, 64);
+    for (std::size_t pos = 0; pos < adjacent.size(); pos += 3) {
+        (void)feed(decoder, adjacent, pos, std::min<std::size_t>(3, adjacent.size() - pos));
+    }
+    const auto decoded_adjacent = decoder.finish(infernix::FinishReason::StopToken);
+    failures += check(decoded_adjacent.tool_calls.size() == 2 &&
+                          decoded_adjacent.tool_calls[0].name == "first" &&
+                          decoded_adjacent.tool_calls[1].name == "second",
+                      "adjacent </tool_call><tool_call> parallel calls failed streaming decoder");
     return failures;
 }
 

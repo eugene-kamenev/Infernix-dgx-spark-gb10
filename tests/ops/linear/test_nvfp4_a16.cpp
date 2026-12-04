@@ -63,6 +63,19 @@ int run_nvfp4_a16() {
                           {1280, 2560, 751U, Comparison::Sampled, true, decode_invocations});
     failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
                           {2560, 640, 757U, Comparison::Sampled, true, decode_invocations});
+    // Qwen4-35B-A3B dense shapes (H=2048).
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {12288, 2048, 758U, Comparison::Sampled, true, decode_invocations});
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {2048, 4096, 759U, Comparison::Sampled, true, decode_invocations});
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {9856, 2048, 760U, Comparison::Sampled, true, decode_invocations});
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {1024, 2048, 762U, Comparison::Sampled, true, decode_invocations});
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {2048, 512, 763U, Comparison::Sampled, true, decode_invocations});
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {10240, 2048, 764U, Comparison::Sampled, true, decode_invocations});
     const std::vector<Invocation> rht16_a16_invocations{
         {1, CallForm::Policy, ops::LinearPolicy::A16Only},
         {2, CallForm::Policy, ops::LinearPolicy::A16Only},
@@ -77,12 +90,16 @@ int run_nvfp4_a16() {
                           {16384, 2560, 761U, Comparison::Sampled, true, rht16_a16_invocations});
     failures += run_shape("NVFP4_RHT16_A16", ActivationCompute::A16, make_nvfp4_rht16_weight,
                           {2560, 6144, 769U, Comparison::Sampled, true, rht16_a16_invocations});
+    failures += run_shape("NVFP4_RHT16_A16", ActivationCompute::A16, make_nvfp4_rht16_weight,
+                          {12288, 2048, 771U, Comparison::Sampled, true, rht16_a16_invocations});
     for (auto [n, k] : {std::pair{14336, 5120}, std::pair{16384, 5120}, std::pair{34816, 5120},
                         std::pair{5120, 6144}, std::pair{5120, 17408}, std::pair{16384, 2560},
                         std::pair{13952, 2560}, std::pair{12800, 2560}, std::pair{2560, 6144},
                         std::pair{2048, 2560}, std::pair{6144, 2560}, std::pair{512, 2560},
                         std::pair{128, 2560}, std::pair{10240, 2560}, std::pair{2560, 2560},
-                        std::pair{1280, 2560}, std::pair{2560, 640}}) {
+                        std::pair{1280, 2560}, std::pair{2560, 640}, std::pair{12288, 2048},
+                        std::pair{2048, 4096}, std::pair{9856, 2048}, std::pair{1024, 2048},
+                        std::pair{2048, 512}, std::pair{10240, 2048}}) {
         failures += verify_workspace_envelopes(QType::NVFP4, n, k);
     }
     return failures;

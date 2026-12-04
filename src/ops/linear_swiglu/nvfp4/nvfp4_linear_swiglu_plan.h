@@ -18,6 +18,9 @@ namespace infernix::ops::detail {
 
 void nvfp4_linear_swiglu_decode_launch(const Tensor& x, const Weight& weight, Tensor& out,
                                        cudaStream_t stream);
+void nvfp4_linear_swiglu_shared_launch(const Tensor& x, const Weight& weight, Tensor& out,
+                                       LinearPolicy policy, WorkspaceArena& workspace,
+                                       cudaStream_t stream);
 void nvfp4_linear_swiglu_small_t_launch(const Tensor& x, const Weight& weight, Tensor& out,
                                         cudaStream_t stream);
 // A16ColumnInvariant: the sliced-K arithmetic of 8 K-warps for every T, so a column's arithmetic

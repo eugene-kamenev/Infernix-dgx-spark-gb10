@@ -28,7 +28,7 @@ constexpr std::array kGeometries{
     Geometry{2048, 4608, 271U},  Geometry{2048, 16384, 283U}, Geometry{4608, 4608, 277U},
     Geometry{5120, 4608, 281U},  Geometry{5120, 6144, 239U},  Geometry{5120, 10240, 211U},
     Geometry{5120, 17408, 241U}, Geometry{5120, 25600, 293U}, Geometry{6144, 5120, 227U},
-    Geometry{9216, 2048, 263U},  Geometry{12288, 2048, 269U}, Geometry{14336, 5120, 229U},
+    Geometry{9216, 2048, 263U},  Geometry{9856, 2048, 401U}, Geometry{12288, 2048, 269U}, Geometry{14336, 5120, 229U},
     Geometry{17408, 5120, 243U}, Geometry{34816, 5120, 233U}, Geometry{248320, 5120, 197U},
     // Qwen3.8-Flash-Next's dense Q8 classes on the register-streamed route: hyper-connection
     // down (+inject), final mixer down, hyper-connection up (K 320, padded to 384), GDN projection,

@@ -59,8 +59,10 @@ struct ExpertGeometry {
 };
 using FlashNextExperts   = ExpertGeometry<kHidden, kIntermediate>;
 using Qwen3_5_122BExperts = ExpertGeometry<3072, 1024>;
+using Qwen4_35BExperts   = ExpertGeometry<2048, 512>;
 static_assert(FlashNextExperts::kRecordBytes == kRecordBytes);
 static_assert(Qwen3_5_122BExperts::kRecordBytes == 5308416);
+static_assert(Qwen4_35BExperts::kRecordBytes == 1769472);
 
 // A bank's expert geometry at run time (MoeExpertSource::shape, the CPU engine's options).
 struct ExpertShape {
@@ -86,11 +88,12 @@ template <class Geometry>
 inline constexpr ExpertShape kShapeOf{Geometry::kHidden, Geometry::kIntermediate};
 inline constexpr ExpertShape kFlashNextShape    = kShapeOf<FlashNextExperts>;
 inline constexpr ExpertShape kQwen3_5_122BShape = kShapeOf<Qwen3_5_122BExperts>;
+inline constexpr ExpertShape kQwen4_35BShape    = kShapeOf<Qwen4_35BExperts>;
 // The largest registered hidden size (host buffers sized for any bank).
 inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 
 [[nodiscard]] constexpr bool registered_shape(const ExpertShape& shape) {
-    return shape == kFlashNextShape || shape == kQwen3_5_122BShape;
+    return shape == kFlashNextShape || shape == kQwen3_5_122BShape || shape == kQwen4_35BShape;
 }
 
 // Calls f.template operator()<Geometry>() with the geometry of `shape`, which the caller has checked
@@ -98,6 +101,7 @@ inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 template <class F>
 decltype(auto) with_expert_geometry(const ExpertShape& shape, F&& f) {
     if (shape == kQwen3_5_122BShape) { return f.template operator()<Qwen3_5_122BExperts>(); }
+    if (shape == kQwen4_35BShape) { return f.template operator()<Qwen4_35BExperts>(); }
     return f.template operator()<FlashNextExperts>();
 }
 

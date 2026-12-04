@@ -45,22 +45,27 @@ namespace {
 
 using bf16 = __nv_bfloat16;
 
-constexpr int kStreams      = 4;
-constexpr int kHidden       = 2560;
-constexpr int kChunks       = kHidden / 256; // a lane's 8-weight chunks per stream slice
-constexpr int kMaxRank      = 512;
-constexpr int kDownRows     = 8; // rows of W_down per CTA (a row per warp)
-constexpr int kDownThreads  = kDownRows * 32;
+constexpr int kStreams       = 4;
+constexpr int kMaxRank       = 512;
+constexpr int kDownRows      = 8; // rows of W_down per CTA (a row per warp)
+constexpr int kDownThreads   = kDownRows * 32;
 // Columns per pass. Decode verifies at most 4 columns (draft-tokens 3 + 1), so 8 wasted half the
 // dot-product/norm iterations behind `if (c < pass)` guards and kept acc[] large. Halving it drops
 // the Q8 kernel from 124 to 96 registers/thread (zero spills), letting more blocks/SM fit at narrow
 // widths without changing the grid (no extra weight streams contending the unified fabric). Bit-exact
 // by the fixed-order guarantee above. Model A/B (interleaved, best config): +0.655% mean, 3/4 rounds.
-constexpr int kPassColumns  = 4;
+constexpr int kPassColumns   = 4;
 constexpr int kSimtMaxColumns = 4;
-constexpr int kUpFeatures   = 16; // features d per CTA (a d per warp)
-constexpr int kUpThreads    = kUpFeatures * 32;
+constexpr int kUpFeatures    = 16; // features d per CTA (a d per warp)
+constexpr int kUpThreads     = kUpFeatures * 32;
+
+template <int kHidden>
+constexpr int kChunks = kHidden / 256; // a lane's 8-weight chunks per stream slice
+
+template <int kHidden>
 constexpr std::size_t kDownSharedBytes = static_cast<std::size_t>(kPassColumns) * kHidden * sizeof(float);
+
+constexpr bool supported_hidden(std::int32_t hidden) noexcept { return hidden == 2560 || hidden == 2048; }
 
 void check_launch(cudaError_t error, const char* what) {
     if (error != cudaSuccess) {
@@ -196,7 +201,7 @@ struct Bf16Codec {
 
 // Pending: the attention half's inject folds into the residual reads (hyper_connection_inject_mix):
 // every value read is hc_injected(R, pending_inject[t][s], pending_y[t][d]).
-template <class Codec, class Norm, bool Pending, int PassColumns = 1, int MinBlocks = 2>
+template <int kHidden, class Codec, class Norm, bool Pending, int PassColumns = 1, int MinBlocks = 2>
 __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kernel(
     const bf16* residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
     int columns, float eps, float* __restrict__ partial, float* __restrict__ inv_out,
@@ -208,17 +213,18 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
     const int s    = static_cast<int>(blockIdx.y);
     const int row  = static_cast<int>(blockIdx.x) * kDownRows + warp;
     const bool live = row < rows;
-    constexpr int width = kStreams * kHidden;
+    constexpr int width  = kStreams * kHidden;
     constexpr int kOwned = kHidden / kDownThreads; // features d = threadIdx.x + kDownThreads * j a thread scales
+    constexpr int chunks = kChunks<kHidden>;
     static_assert(kHidden % kDownThreads == 0);
 
     // 1. Weights first: this warp's row of the stream's K slice and the thread's norm weights (1 + w),
     // before any activation.
     const std::uint64_t weight_policy = l2_evict_first_policy();
     const std::int64_t source = live ? row : 0;
-    typename Codec::Chunk chunk[kChunks];
+    typename Codec::Chunk chunk[chunks];
 #pragma unroll
-    for (int m = 0; m < kChunks; ++m) { chunk[m] = Codec::load(down, source, s * kHidden + m * 256 + lane * 8, weight_policy); }
+    for (int m = 0; m < chunks; ++m) { chunk[m] = Codec::load(down, source, s * kHidden + m * 256 + lane * 8, weight_policy); }
     const Norm* w = norm_weight + static_cast<std::int64_t>(s) * kHidden;
     float w_bias[kOwned];
 #pragma unroll
@@ -290,7 +296,7 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
         __syncthreads();
         float acc = 0.0F;
 #pragma unroll
-        for (int m = 0; m < kChunks; ++m) {
+        for (int m = 0; m < chunks; ++m) {
             const int kk = m * 256 + lane * 8;
             float wv[8];
             Codec::decode(chunk[m], wv);
@@ -397,7 +403,7 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
 #pragma unroll
             for (int c = 0; c < PassColumns; ++c) { acc[c] = 0.0F; }
 #pragma unroll
-            for (int m = 0; m < kChunks; ++m) {
+            for (int m = 0; m < chunks; ++m) {
                 const int kk = m * 256 + lane * 8;
                 float wv[8];
                 Codec::decode(chunk[m], wv);
@@ -436,7 +442,7 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
 
 // Pending: as K1a's, and each residual value it reads (every one of the call, once) is written back with
 // the inject applied, as hyper_connection_inject would have left it. The residual is written only then.
-template <class Codec, class Norm, bool Pending, int Columns = 0, int MinBlocks = 1>
+template <int kHidden, class Codec, class Norm, bool Pending, int Columns = 0, int MinBlocks = 1>
 __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
     const float* partial, const float* inv_in, bf16* __restrict__ residual,
     const Norm* __restrict__ norm_weight, typename Codec::Params up, int rank, int down_rows, int columns,
@@ -753,7 +759,7 @@ __device__ __forceinline__ float warp_sum8_transposed(const float (&v)[8], int l
 // [pass column][plane][kHidden / 2]. A per-column CTA grid (one CTA per row group, stream and
 // column, GB10 candidate 2026-10-30) measured 3..8 % slower at the widths this branch now serves
 // (T = 2..3) and neutral at 4..8, so the pass loop stays.
-template <class Codec, class Norm, bool Pending, int ExactColumns = 0>
+template <int kHidden, class Codec, class Norm, bool Pending, int ExactColumns = 0>
 __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <= 4) ? 2 : 1) void hc_down_partials_v4_kernel(
     const bf16* residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
     int columns, float eps, float* __restrict__ partial, float* __restrict__ inv_out,
@@ -767,13 +773,14 @@ __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <=
     const int s    = static_cast<int>(blockIdx.y);
     const int row0 = (static_cast<int>(blockIdx.x) * (kDownThreads / 32) + warp) * RowsPerWarp;
     constexpr int width   = kStreams * kHidden;
+    constexpr int chunks  = kChunks<kHidden>;
     constexpr int kSlices = (kHidden + kDownThreads * 8 - 1) / (kDownThreads * 8);
     constexpr int kPlane  = kHidden / 8; // float4s per plane of one column
     static_assert(kHidden % 8 == 0);
 
     // 1. Weights first: the warp's rows of the stream's K slice, and the norm weights of the 8-element
     // groups this thread stages (i = 8 tid + 8 kDownThreads h, the same elements K1a's thread sums).
-    constexpr int kPreloadChunks = ExactColumns == 4 ? 1 : (ExactColumns == 3 ? 2 : (kChunks / 2));
+    constexpr int kPreloadChunks = ExactColumns == 4 ? 1 : (ExactColumns == 3 ? 2 : (chunks / 2));
     const std::uint64_t weight_policy = l2_evict_first_policy();
     typename Codec::Chunk chunk0[kPreloadChunks];
     {
@@ -889,7 +896,7 @@ __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <=
             for (int c = 0; c < kColumns; ++c) { acc[r][c] = 0.0F; }
         }
 #pragma unroll
-        for (int m = 0; m < kChunks; ++m) {
+        for (int m = 0; m < chunks; ++m) {
             const int g = m * 32 + lane;
             float wv[RowsPerWarp][8];
             if (m < kPreloadChunks) {
@@ -957,7 +964,7 @@ constexpr int kUpV4MaxSmem = static_cast<int>(
      static_cast<std::size_t>(kStreams) * kSimtMaxColumns) *
     sizeof(float));
 
-template <class Codec, class Norm, bool Pending, int ExactColumns = 0>
+template <int kHidden, class Codec, class Norm, bool Pending, int ExactColumns = 0>
 __global__ __launch_bounds__(
     kUpV4Threads,
     (std::is_same_v<Codec, Q8Codec> || std::is_same_v<Codec, Q4Codec>) && (ExactColumns >= 2 && ExactColumns <= 4) ? 2 : 1) void hc_up_collapse_v4_kernel(
@@ -1174,23 +1181,23 @@ struct PendingInject {
 };
 
 // Launches hc_down_partials_v4_kernel in K1a's place.
-template <class Codec, class Norm, bool Fold>
+template <int kHidden, class Codec, class Norm, bool Fold>
 void launch_down_v4(const Tensor& residual, const Tensor& norm_weight, typename Codec::Params down, int down_rows,
                     int streams, float eps, float* partial, float* inv, std::size_t rn_bytes, const PendingInject& pending,
                     cudaStream_t stream) {
     static const bool configured = [] {
-        const cudaError_t e0 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<Codec, Norm, Fold, 0>,
+        const cudaError_t e0 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<kHidden, Codec, Norm, Fold, 0>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                    static_cast<int>(kDownSharedBytes));
-        const cudaError_t e2 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<Codec, Norm, Fold, 2>,
+                                                    static_cast<int>(kDownSharedBytes<kHidden>));
+        const cudaError_t e2 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<kHidden, Codec, Norm, Fold, 2>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                     static_cast<int>(2 * kHidden * sizeof(float)));
-        const cudaError_t e3 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<Codec, Norm, Fold, 3>,
+        const cudaError_t e3 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<kHidden, Codec, Norm, Fold, 3>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                     static_cast<int>(3 * kHidden * sizeof(float)));
-        const cudaError_t e4 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<Codec, Norm, Fold, 4>,
+        const cudaError_t e4 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<kHidden, Codec, Norm, Fold, 4>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                    static_cast<int>(kDownSharedBytes));
+                                                    static_cast<int>(kDownSharedBytes<kHidden>));
         const cudaError_t error = e0 != cudaSuccess ? e0 : (e2 != cudaSuccess ? e2 : (e3 != cudaSuccess ? e3 : e4));
         if (error != cudaSuccess) {
             throw std::runtime_error(std::string("hyper_connection_mix: shared memory: ") + cudaGetErrorString(error));
@@ -1203,7 +1210,7 @@ void launch_down_v4(const Tensor& residual, const Tensor& norm_weight, typename 
         constexpr int kDownV4Rows = kDownRows * 2;
         check_launch(pdl::launch_consumer({dim3((down_rows + kDownV4Rows - 1) / kDownV4Rows, streams), dim3(kDownThreads),
                                            rn_bytes, stream},
-                                          hc_down_partials_v4_kernel<Codec, Norm, Fold, ExactCols>,
+                                          hc_down_partials_v4_kernel<kHidden, Codec, Norm, Fold, ExactCols>,
                                           static_cast<const bf16*>(residual.data), static_cast<const Norm*>(norm_weight.data),
                                           down, down_rows, columns, eps, partial, inv, pending.y, pending.inject),
                      "down partials v4");
@@ -1223,8 +1230,10 @@ void launch_down_v4(const Tensor& residual, const Tensor& norm_weight, typename 
 
 constexpr int kDownMmaRows     = 16;
 constexpr int kDownMmaThreads  = 128; // 4 K-warps per 16-row CTA
-constexpr int kDownMmaGroups   = kHidden / 64; // 40 groups per stream
-constexpr int kDownMmaTiles    = kDownMmaGroups / 4; // 10 tiles across 4 K-warps
+template <int kHidden>
+constexpr int kDownMmaGroups   = kHidden / 64;
+template <int kHidden>
+constexpr int kDownMmaTiles    = kDownMmaGroups<kHidden> / 4;
 constexpr int kUpMmaFeatures   = 16;
 constexpr int kUpMmaThreads    = 128; // 4 warps = 4 streams x 16 features
 constexpr int kUpMmaMaxGroups  = kMaxRank / 64; // 8 groups max (rank <= 512)
@@ -1259,10 +1268,10 @@ __device__ __forceinline__ uint4 pack_bf16x8(const float (&v)[8]) {
                       *reinterpret_cast<const unsigned*>(&p2), *reinterpret_cast<const unsigned*>(&p3));
 }
 
-template <int TCap>
+template <int kHidden, int TCap>
 struct DownMmaShared {
     static constexpr int kNT = TCap / 8;
-    alignas(16) bf16 rn[kDownMmaGroups][TCap][64];
+    alignas(16) bf16 rn[kDownMmaGroups<kHidden>][TCap][64];
     union {
         struct {
             alignas(16) std::uint8_t codes[2][kDownMmaRows][4][32];
@@ -1278,19 +1287,21 @@ struct DownMmaShared {
 // K1a (HMMA.16816 + Cluster DSMEM): stages BF16 Rn once into swizzled SMEM, multiplies against
 // Q4_G64_FP16 down weights via mma_bf16 across 4 K-warps (scaling FP32 per 64-K group), reduces
 // across the 4 streams in DSMEM on cluster rank 0, and writes BF16 m = SiLU(z / 4) and FP32 inject.
-template <class Norm, bool Pending, int TCap>
+template <int kHidden, class Norm, bool Pending, int TCap>
 __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_partials_q4_mma_kernel(
     const bf16* residual, const Norm* __restrict__ norm_weight, Q4Codec::Params down, int rows, int rank,
     int columns, float eps, bf16* __restrict__ m_out, float* __restrict__ inject, float* __restrict__ inv_out,
     const bf16* pending_y, const float* pending_inject) {
     static_assert(TCap == 8 || TCap == 16);
-    static_assert(kDownMmaGroups * 64 == kHidden && kDownMmaTiles * 4 == kDownMmaGroups);
+    constexpr int kGroups    = kDownMmaGroups<kHidden>;
+    constexpr int kTiles     = kDownMmaTiles<kHidden>;
+    static_assert(kGroups * 64 == kHidden && kTiles * 4 == kGroups);
     constexpr int kNT        = TCap / 8;
-    constexpr int kNormOwned = 3; // (2560 / 8) = 320 chunks covered by 128 * 3 = 384 threads
+    constexpr int kNormOwned = (kHidden / 8 + kDownMmaThreads - 1) / kDownMmaThreads;
     constexpr int width      = kStreams * kHidden;
 
     extern __shared__ __align__(16) unsigned char mma_down_smem[];
-    auto* shared = reinterpret_cast<DownMmaShared<TCap>*>(mma_down_smem);
+    auto* shared = reinterpret_cast<DownMmaShared<kHidden, TCap>*>(mma_down_smem);
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1303,7 +1314,7 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
     const std::uint64_t weight_policy = l2_evict_first_policy();
 
     const auto stage_weights = [&](int slot, int tile) {
-        const int first_group = s * kDownMmaGroups + tile * 4;
+        const int first_group = s * kGroups + tile * 4;
         const int local_row   = tid >> 3; // 0..15
         const int chunk       = tid & 7;  // 0..7 -> 4 groups x 2 16B halves
         const int g_row       = row0 + local_row;
@@ -1433,7 +1444,7 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
     float acc[kNT][4];
 #pragma unroll
     for (int ni = 0; ni < kNT; ++ni) { acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0F; }
-    for (int tile = 0; tile < kDownMmaTiles; ++tile) {
+    for (int tile = 0; tile < kTiles; ++tile) {
         const int slot = tile & 1;
         cp_wait<1>();
         __syncthreads();
@@ -1466,7 +1477,7 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
             acc[ni][2] = fmaf(group_acc[ni][2], bot, acc[ni][2]);
             acc[ni][3] = fmaf(group_acc[ni][3], bot, acc[ni][3]);
         }
-        if (tile + 2 < kDownMmaTiles) {
+        if (tile + 2 < kTiles) {
             __syncthreads();
             stage_weights(slot, tile + 2);
             cp_commit();
@@ -1534,7 +1545,7 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
 
 // K1b (HMMA.16816): each of 160 CTAs covers 16 features x 4 streams (1 stream per warp), reads
 // W_up Q4 weights once into SMEM, computes u = W_up m_bf16 via mma_bf16, and collapses residual.
-template <class Norm, bool Pending, int TCap>
+template <int kHidden, class Norm, bool Pending, int TCap>
 __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel(
     const bf16* m_in, const float* inv_in, bf16* __restrict__ residual,
     const Norm* __restrict__ norm_weight, Q4Codec::Params up, int rank, int columns, bf16* __restrict__ x,
@@ -1695,15 +1706,15 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
     }
 }
 
-template <class Norm, bool Fold, int TCap>
+template <int kHidden, class Norm, bool Fold, int TCap>
 void launch_q4_mma_slice(const bf16* residual_ptr, const Norm* norm_ptr, Q4Codec::Params down, Q4Codec::Params up,
                          int down_rows, int rank, int streams, float eps, int slice_cols, bf16* x_ptr,
                          float* inject_ptr, void* slice_partials, const bf16* pending_y_ptr,
                          const float* pending_inject_ptr, cudaStream_t stream) {
     static const bool configured = [] {
         const cudaError_t error = cudaFuncSetAttribute(
-            hc_down_partials_q4_mma_kernel<Norm, Fold, TCap>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(DownMmaShared<TCap>)));
+            hc_down_partials_q4_mma_kernel<kHidden, Norm, Fold, TCap>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(DownMmaShared<kHidden, TCap>)));
         if (error != cudaSuccess) {
             throw std::runtime_error(std::string("hyper_connection_mix: q4 mma shared memory: ") +
                                      cudaGetErrorString(error));
@@ -1730,13 +1741,13 @@ void launch_q4_mma_slice(const bf16* residual_ptr, const Norm* norm_ptr, Q4Codec
     cudaLaunchConfig_t config{};
     config.gridDim          = dim3((down_rows + kDownMmaRows - 1) / kDownMmaRows, streams);
     config.blockDim         = dim3(kDownMmaThreads);
-    config.dynamicSmemBytes = sizeof(DownMmaShared<TCap>);
+    config.dynamicSmemBytes = sizeof(DownMmaShared<kHidden, TCap>);
     config.stream           = stream;
     config.attrs            = attributes;
     config.numAttrs         = attr_count;
-    check_launch(cudaLaunchKernelEx(&config, hc_down_partials_q4_mma_kernel<Norm, Fold, TCap>, residual_ptr, norm_ptr,
-                                    down, down_rows, rank, slice_cols, eps, m_buf, inject_ptr, inv, pending_y_ptr,
-                                    pending_inject_ptr),
+    check_launch(cudaLaunchKernelEx(&config, hc_down_partials_q4_mma_kernel<kHidden, Norm, Fold, TCap>, residual_ptr,
+                                    norm_ptr, down, down_rows, rank, slice_cols, eps, m_buf, inject_ptr, inv,
+                                    pending_y_ptr, pending_inject_ptr),
                  "down partials q4 mma");
 
     const int groups                = rank >> 6;
@@ -1747,13 +1758,14 @@ void launch_q4_mma_slice(const bf16* residual_ptr, const Norm* norm_ptr, Q4Codec
         static_cast<std::size_t>(groups) * static_cast<std::size_t>(TCap) * 64U * sizeof(bf16);
     const std::size_t up_smem_bytes = codes_bytes + m_bytes;
     check_launch(pdl::launch_consumer({dim3(kHidden / kUpMmaFeatures), dim3(kUpMmaThreads), up_smem_bytes, stream},
-                                      hc_up_collapse_q4_mma_kernel<Norm, Fold, TCap>, static_cast<const bf16*>(m_buf),
-                                      static_cast<const float*>(inv), const_cast<bf16*>(residual_ptr), norm_ptr, up,
-                                      rank, slice_cols, x_ptr, pending_y_ptr, pending_inject_ptr),
+                                      hc_up_collapse_q4_mma_kernel<kHidden, Norm, Fold, TCap>,
+                                      static_cast<const bf16*>(m_buf), static_cast<const float*>(inv),
+                                      const_cast<bf16*>(residual_ptr), norm_ptr, up, rank, slice_cols, x_ptr,
+                                      pending_y_ptr, pending_inject_ptr),
                  "up collapse q4 mma");
 }
 
-template <class Codec, class Norm, bool Fold>
+template <int kHidden, class Codec, class Norm, bool Fold>
 void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::Params down,
             typename Codec::Params up, int down_rows, int rank, int streams, float eps, Tensor& x, Tensor* inject,
             void* partials, const PendingInject& pending, cudaStream_t stream) {
@@ -1765,24 +1777,25 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
             auto* x_ptr          = static_cast<bf16*>(x.data);
             float* inject_ptr    = inject != nullptr ? static_cast<float*>(inject->data) : nullptr;
             if (columns <= 8) {
-                launch_q4_mma_slice<Norm, Fold, 8>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
-                                                   columns, x_ptr, inject_ptr, partials, pending.y, pending.inject,
-                                                   stream);
+                launch_q4_mma_slice<kHidden, Norm, Fold, 8>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
+                                                            columns, x_ptr, inject_ptr, partials, pending.y,
+                                                            pending.inject, stream);
             } else {
-                launch_q4_mma_slice<Norm, Fold, 16>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
-                                                    columns, x_ptr, inject_ptr, partials, pending.y, pending.inject,
-                                                    stream);
+                launch_q4_mma_slice<kHidden, Norm, Fold, 16>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
+                                                             columns, x_ptr, inject_ptr, partials, pending.y,
+                                                             pending.inject, stream);
             }
             return;
         }
     }
     static const bool configured = [] {
-        const cudaError_t e1 = cudaFuncSetAttribute(hc_down_partials_kernel<Codec, Norm, Fold, 1, 2>,
+        const cudaError_t e1 = cudaFuncSetAttribute(hc_down_partials_kernel<kHidden, Codec, Norm, Fold, 1, 2>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                     static_cast<int>(kHidden * sizeof(float)));
-        const cudaError_t e1_wide = cudaFuncSetAttribute(hc_down_partials_kernel<Codec, Norm, Fold, kPassColumns, 1>,
-                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                         static_cast<int>(kDownSharedBytes));
+        const cudaError_t e1_wide =
+            cudaFuncSetAttribute(hc_down_partials_kernel<kHidden, Codec, Norm, Fold, kPassColumns, 1>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(kDownSharedBytes<kHidden>));
         // The up collapse's arrays shrink to the call's own rank x columns; the attribute states the
         // worst case it may ever be given, not what a decode call allocates.
         constexpr int kUpMaxSmem = static_cast<int>(
@@ -1790,17 +1803,17 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
              static_cast<std::size_t>(kStreams) * kSimtMaxColumns) *
             sizeof(float));
         constexpr int kUp1Smem = static_cast<int>((kMaxRank + kStreams) * sizeof(float));
-        const cudaError_t e2_1 = cudaFuncSetAttribute(hc_up_collapse_kernel<Codec, Norm, Fold, 1, 2>,
+        const cudaError_t e2_1 = cudaFuncSetAttribute(hc_up_collapse_kernel<kHidden, Codec, Norm, Fold, 1, 2>,
                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kUp1Smem);
-        const cudaError_t e2 = cudaFuncSetAttribute(hc_up_collapse_kernel<Codec, Norm, Fold>,
+        const cudaError_t e2 = cudaFuncSetAttribute(hc_up_collapse_kernel<kHidden, Codec, Norm, Fold>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, kUpMaxSmem);
-        const cudaError_t e3_0 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<Codec, Norm, Fold, 0>,
+        const cudaError_t e3_0 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<kHidden, Codec, Norm, Fold, 0>,
                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kUpV4MaxSmem);
-        const cudaError_t e3_2 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<Codec, Norm, Fold, 2>,
+        const cudaError_t e3_2 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<kHidden, Codec, Norm, Fold, 2>,
                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kUpV4MaxSmem);
-        const cudaError_t e3_3 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<Codec, Norm, Fold, 3>,
+        const cudaError_t e3_3 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<kHidden, Codec, Norm, Fold, 3>,
                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kUpV4MaxSmem);
-        const cudaError_t e3_4 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<Codec, Norm, Fold, 4>,
+        const cudaError_t e3_4 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<kHidden, Codec, Norm, Fold, 4>,
                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kUpV4MaxSmem);
         const cudaError_t e3 =
             e3_0 != cudaSuccess ? e3_0 : (e3_2 != cudaSuccess ? e3_2 : (e3_3 != cudaSuccess ? e3_3 : e3_4));
@@ -1834,12 +1847,12 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     // 16-byte vectors.
     const bool v4 = columns >= 2 && reinterpret_cast<std::uintptr_t>(norm_weight.data) % 16 == 0;
     if (v4) {
-        launch_down_v4<Codec, Norm, Fold>(residual, norm_weight, down, down_rows, streams, eps, partial, inv, rn_bytes,
-                                          pending, stream);
+        launch_down_v4<kHidden, Codec, Norm, Fold>(residual, norm_weight, down, down_rows, streams, eps, partial, inv,
+                                                   rn_bytes, pending, stream);
     } else if (columns == 1) {
         check_launch(pdl::launch_consumer({dim3((down_rows + kDownRows - 1) / kDownRows, streams), dim3(kDownThreads),
                                            rn_bytes, stream},
-                                          hc_down_partials_kernel<Codec, Norm, Fold, 1, 2>,
+                                          hc_down_partials_kernel<kHidden, Codec, Norm, Fold, 1, 2>,
                                           static_cast<const bf16*>(residual.data),
                                           static_cast<const Norm*>(norm_weight.data), down, down_rows, columns, eps,
                                           partial, inv, pending.y, pending.inject),
@@ -1847,7 +1860,7 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     } else {
         check_launch(pdl::launch_consumer({dim3((down_rows + kDownRows - 1) / kDownRows, streams), dim3(kDownThreads),
                                            rn_bytes, stream},
-                                          hc_down_partials_kernel<Codec, Norm, Fold, kPassColumns, 1>,
+                                          hc_down_partials_kernel<kHidden, Codec, Norm, Fold, kPassColumns, 1>,
                                           static_cast<const bf16*>(residual.data),
                                           static_cast<const Norm*>(norm_weight.data), down, down_rows, columns, eps,
                                           partial, inv, pending.y, pending.inject),
@@ -1862,7 +1875,7 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
         const auto launch_up_v4 = [&]<int ExactCols>() {
             check_launch(pdl::launch_consumer({dim3((kHidden + kUpFeatures - 1) / kUpFeatures), dim3(kUpV4Threads),
                                                up_v4_smem, stream},
-                                              hc_up_collapse_v4_kernel<Codec, Norm, Fold, ExactCols>,
+                                              hc_up_collapse_v4_kernel<kHidden, Codec, Norm, Fold, ExactCols>,
                                               static_cast<const float*>(partial),
                                               static_cast<const float*>(inv), residual_data,
                                               static_cast<const Norm*>(norm_weight.data), up, rank, down_rows, columns,
@@ -1890,34 +1903,36 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
         sizeof(float);
     if (columns == 1) {
         check_launch(pdl::launch_consumer({dim3((kHidden + kUpFeatures * 2 - 1) / (kUpFeatures * 2)), dim3(kUpThreads), up_smem, stream},
-                                          hc_up_collapse_kernel<Codec, Norm, Fold, 1, 2>, static_cast<const float*>(partial),
-                                          static_cast<const float*>(inv), residual_data,
-                                          static_cast<const Norm*>(norm_weight.data), up, rank, down_rows, columns,
+                                          hc_up_collapse_kernel<kHidden, Codec, Norm, Fold, 1, 2>,
+                                          static_cast<const float*>(partial), static_cast<const float*>(inv),
+                                          residual_data, static_cast<const Norm*>(norm_weight.data), up, rank,
+                                          down_rows, columns,
                                           inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
                                           static_cast<bf16*>(x.data), pending.y, pending.inject),
                      "up collapse");
     } else {
         check_launch(pdl::launch_consumer({dim3((kHidden + kUpFeatures - 1) / kUpFeatures), dim3(kUpThreads), up_smem, stream},
-                                          hc_up_collapse_kernel<Codec, Norm, Fold>, static_cast<const float*>(partial),
-                                          static_cast<const float*>(inv), residual_data,
-                                          static_cast<const Norm*>(norm_weight.data), up, rank, down_rows, columns,
+                                          hc_up_collapse_kernel<kHidden, Codec, Norm, Fold>,
+                                          static_cast<const float*>(partial), static_cast<const float*>(inv),
+                                          residual_data, static_cast<const Norm*>(norm_weight.data), up, rank,
+                                          down_rows, columns,
                                           inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
                                           static_cast<bf16*>(x.data), pending.y, pending.inject),
                      "up collapse");
     }
 }
 
-template <class Codec>
+template <int kHidden, class Codec>
 void launch_norm(const Tensor& residual, const Tensor& norm_weight, typename Codec::Params down,
                  typename Codec::Params up, int down_rows, int rank, int streams, float eps, Tensor& x, Tensor* inject,
                  void* partials, const PendingInject& pending, cudaStream_t stream) {
     const auto with = [&]<class Norm>() {
         if (pending.y != nullptr) {
-            launch<Codec, Norm, true>(residual, norm_weight, down, up, down_rows, rank, streams, eps, x, inject, partials,
-                                      pending, stream);
+            launch<kHidden, Codec, Norm, true>(residual, norm_weight, down, up, down_rows, rank, streams, eps, x, inject,
+                                               partials, pending, stream);
         } else {
-            launch<Codec, Norm, false>(residual, norm_weight, down, up, down_rows, rank, streams, eps, x, inject,
-                                       partials, pending, stream);
+            launch<kHidden, Codec, Norm, false>(residual, norm_weight, down, up, down_rows, rank, streams, eps, x,
+                                                inject, partials, pending, stream);
         }
     };
     if (norm_weight.dtype == DType::FP32) {
@@ -1936,15 +1951,23 @@ void mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weight& 
     if (inject != nullptr && down.n != rank + streams) {
         throw std::invalid_argument("hyper_connection_mix: injects need the down projection's injection rows");
     }
-    if (down.qtype == QType::Q8_G32_FP16) {
-        launch_norm<Q8Codec>(residual, norm_weight, q8_params(down), q8_params(up), down.n, rank, streams, eps, x,
-                             inject, partials, pending, stream);
-    } else if (down.qtype == QType::Q4_G64_FP16) {
-        launch_norm<Q4Codec>(residual, norm_weight, q4_params(down), q4_params(up), down.n, rank, streams, eps, x,
-                             inject, partials, pending, stream);
+    const auto with_hidden = [&](auto tag) {
+        constexpr int kHidden = decltype(tag)::value;
+        if (down.qtype == QType::Q8_G32_FP16) {
+            launch_norm<kHidden, Q8Codec>(residual, norm_weight, q8_params(down), q8_params(up), down.n, rank, streams,
+                                          eps, x, inject, partials, pending, stream);
+        } else if (down.qtype == QType::Q4_G64_FP16) {
+            launch_norm<kHidden, Q4Codec>(residual, norm_weight, q4_params(down), q4_params(up), down.n, rank, streams,
+                                          eps, x, inject, partials, pending, stream);
+        } else {
+            launch_norm<kHidden, Bf16Codec>(residual, norm_weight, bf16_params(down), bf16_params(up), down.n, rank,
+                                            streams, eps, x, inject, partials, pending, stream);
+        }
+    };
+    if (x.ne[0] == 2560) {
+        with_hidden(std::integral_constant<int, 2560>{});
     } else {
-        launch_norm<Bf16Codec>(residual, norm_weight, bf16_params(down), bf16_params(up), down.n, rank, streams, eps,
-                               x, inject, partials, pending, stream);
+        with_hidden(std::integral_constant<int, 2048>{});
     }
 }
 
@@ -1963,9 +1986,9 @@ bool hc_mix_fused_supported(const Weight& down, const Weight& up, std::int32_t h
     const std::int32_t max_columns =
         q4 ? (q4_mma_aligned ? kHcMixFusedMaxColumnsQ4 : kSimtMaxColumns)
            : (q8 ? kHcMixFusedMaxColumnsQ8 : kHcMixFusedMaxColumnsBf16);
-    return (q8 || q4 || bf16) && columns >= 1 && columns <= max_columns && hidden == kHidden && streams == kStreams &&
-           rank > 0 && rank % 8 == 0 && rank <= kMaxRank && down.k == kStreams * kHidden &&
-           (down.n == rank || down.n == rank + kStreams) && up.n == kStreams * kHidden && up.k == rank;
+    return (q8 || q4 || bf16) && columns >= 1 && columns <= max_columns && supported_hidden(hidden) &&
+           streams == kStreams && rank > 0 && rank % 8 == 0 && rank <= kMaxRank && down.k == kStreams * hidden &&
+           (down.n == rank || down.n == rank + kStreams) && up.n == kStreams * hidden && up.k == rank;
 }
 
 std::size_t hc_mix_fused_workspace_bytes(std::int32_t down_rows, std::int32_t streams, std::int32_t columns) noexcept {
@@ -1984,7 +2007,7 @@ void hc_inject_mix_fused(const Tensor& y, const Tensor& pending_inject, Tensor& 
                          const Weight& down, const Weight& up, std::int32_t streams, std::int32_t rank, float eps,
                          Tensor& x, Tensor* inject, void* partials, cudaStream_t stream) {
     const std::int32_t T = residual.ne[1];
-    if (y.data == nullptr || y.dtype != DType::BF16 || !y.is_contiguous() || y.ne[0] != kHidden || y.ne[1] != T ||
+    if (y.data == nullptr || y.dtype != DType::BF16 || !y.is_contiguous() || y.ne[0] != x.ne[0] || y.ne[1] != T ||
         pending_inject.data == nullptr || pending_inject.dtype != DType::FP32 || !pending_inject.is_contiguous() ||
         pending_inject.ne[0] != streams || pending_inject.ne[1] != T) {
         throw std::invalid_argument("hyper_connection_inject_mix: y or the pending inject disagree with the residual");

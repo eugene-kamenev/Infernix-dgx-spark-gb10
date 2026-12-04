@@ -255,15 +255,19 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, LinearPolicy policy) noexcept {
     const bool q8    = w.qtype == QType::Q8_G32_FP16;
     const bool mxfp8 = w.qtype == QType::FP8_E4M3FN_G32_E8M0;
+    const bool flash_next = w.n == 13952 && w.k == 2560 && (q8 || mxfp8);
+    const bool qwen4_35b  = w.n == 9856 && w.k == 2048 && q8;
     // Q8 under A16ColumnInvariant takes its own SIMT route in linear(), which has no segmented form.
-    if (w.n != 13952 || w.k != 2560 || !(q8 || mxfp8) || (q8 && column_invariant(policy)) ||
+    if ((!flash_next && !qwen4_35b) || (q8 && column_invariant(policy)) ||
         !valid_linear_policy(policy) || parts == nullptr) {
         return false;
     }
+    const std::int32_t* expected_rows =
+        qwen4_35b ? detail::kQsaGroupRows35B : detail::kQsaGroupRows;
     for (std::int32_t i = 0; i < kQsaGroupSegments; ++i) {
         const Tensor* part = parts[i];
         if (part == nullptr || part->dtype != DType::BF16 || part->data == nullptr || !part->is_contiguous() ||
-            part->ne[0] != detail::kQsaGroupRows[i] || part->ne[1] != parts[0]->ne[1] || part->ne[2] != 1 ||
+            part->ne[0] != expected_rows[i] || part->ne[1] != parts[0]->ne[1] || part->ne[2] != 1 ||
             part->ne[3] != 1 ||
             reinterpret_cast<std::uintptr_t>(part->data) % 16 != 0) {
             return false;
@@ -281,7 +285,11 @@ void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, Li
     detail::QsaGroupParts out{};
     for (std::int32_t i = 0; i < kQsaGroupSegments; ++i) { out.data[i] = static_cast<__nv_bfloat16*>(parts[i]->data); }
     if (w.qtype == QType::Q8_G32_FP16) {
-        detail::q8_qsa_group(x, w, out, routes, &workspace, stream);
+        if (w.n == 9856 && w.k == 2048) {
+            detail::q8_qsa_group_n9856_k2048(x, w, out, routes, &workspace, stream);
+        } else {
+            detail::q8_qsa_group(x, w, out, routes, &workspace, stream);
+        }
     } else {
         (void)detail::validate_mxfp8_weight(w, "linear_qsa_group");
         // MXFP8's routes give a column the same bits at every T; column invariance masks the others.

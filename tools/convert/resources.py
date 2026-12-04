@@ -219,12 +219,58 @@ def _drop_embedded_chat_template(config: dict) -> bool:
     return changed
 
 
+NON_SPECIAL_OUTPUT_MARKERS = (
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<think>",
+    "</think>",
+)
+
+
+def _normalize_qwen_tokenizer_pipeline(tokenizer: dict) -> bool:
+    """Ensure tokenizer.json carries the NFC normalizer and merge behavior expected by QwenTokenizer."""
+    changed = False
+    if tokenizer.get("normalizer") is None:
+        tokenizer["normalizer"] = {"type": "NFC"}
+        changed = True
+    model = tokenizer.get("model")
+    if isinstance(model, dict) and model.get("ignore_merges") is True:
+        model["ignore_merges"] = False
+        changed = True
+    return changed
+
+
+def _normalize_output_marker_tokens(tokenizer: dict, config: dict) -> tuple[bool, bool]:
+    """Ensure tool/thinking marker tags are non-special added tokens (as required by frontend.cpp)."""
+    tok_changed = False
+    cfg_changed = False
+    markers = set(NON_SPECIAL_OUTPUT_MARKERS)
+    for token in tokenizer.get("added_tokens", []):
+        if isinstance(token, dict) and token.get("content") in markers and token.get("special") is not False:
+            token["special"] = False
+            tok_changed = True
+    decoder = config.get("added_tokens_decoder")
+    if isinstance(decoder, dict):
+        for token in decoder.values():
+            if isinstance(token, dict) and token.get("content") in markers and token.get("special") is not False:
+                token["special"] = False
+                cfg_changed = True
+    additional = config.get("additional_special_tokens")
+    if isinstance(additional, list) and any(t in markers for t in additional):
+        config["additional_special_tokens"] = [t for t in additional if t not in markers]
+        cfg_changed = True
+    return tok_changed, cfg_changed
+
+
 def load_resources(
     model_dir: Path,
     *,
     vocab_size: int,
     vision_config: Mapping[str, int] | None = None,
     overrides: Mapping[str, str | Path] | None = None,
+    model_family: str | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, bytes], int, tuple[int, ...]]:
     overrides = {} if overrides is None else dict(overrides)
     roles = {"text": TEXT_RESOURCES + tuple(r for r in OPTIONAL_TEXT_RESOURCES if r in overrides)}
@@ -271,13 +317,33 @@ def load_resources(
             payloads[object_id] = data
     tokenizer_json = parsed["tokenizer.json"]
     tokenizer_config = parsed["tokenizer_config.json"]
+    tok_changed = False
     if _normalize_qwen_split(tokenizer_json):
-        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
+        tok_changed = True
         print(
             "normalized tokenizer.json split pattern to the standard Qwen pattern",
             flush=True,
         )
-    config_changed = False
+    marker_cfg_changed = False
+    if model_family == "qwen4_exp":
+        if _normalize_qwen_tokenizer_pipeline(tokenizer_json):
+            tok_changed = True
+            print(
+                "normalized tokenizer.json pipeline (normalizer=NFC, ignore_merges=false)",
+                flush=True,
+            )
+        marker_tok_changed, marker_cfg_changed = _normalize_output_marker_tokens(
+            tokenizer_json, tokenizer_config
+        )
+        if marker_tok_changed:
+            tok_changed = True
+            print(
+                "normalized tokenizer.json output marker tokens to special=false",
+                flush=True,
+            )
+    if tok_changed:
+        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
+    config_changed = marker_cfg_changed
     if _normalize_added_decoder(tokenizer_json, tokenizer_config):
         print(
             "built tokenizer_config.json added_tokens_decoder "

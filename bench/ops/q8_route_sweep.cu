@@ -166,6 +166,10 @@ const Route kRoutes[] = {
     {"stream_k10240_m8c1", stream_route<StreamSched<10240, 2, 8, 8, 8, 1, Q8StreamX::Global, 2>>},
     {"stream_k640_m8c8", stream_route<StreamSched<640, 4, 1, 8, 8, 8, Q8StreamX::Global, 2>>},
     {"stream_k2560_m8c8", stream_route<StreamSched<2560, 4, 1, 8, 8, 8, Q8StreamX::Global, 2>>},
+    {"stream_k2048_r2m4c4_s1", stream_route<StreamSched<2048, 2, 1, 8, 4, 4, Q8StreamX::Global, 1>>},
+    {"stream_k2048_r2m8c8_s1", stream_route<StreamSched<2048, 2, 1, 8, 8, 8, Q8StreamX::Global, 1>>},
+    {"stream_k2048_r4m4c4_s2", stream_route<StreamSched<2048, 4, 1, 8, 4, 4, Q8StreamX::Global, 2>>},
+    {"stream_k2048_r4m8c8_s2", stream_route<StreamSched<2048, 4, 1, 8, 8, 8, Q8StreamX::Global, 2>>},
     // Full schedule-grid permutations (MMA / sliced-K / grouped), each constraint-checked by the
     // generating script so they cannot violate a schedule static_assert.
 #include "q8_permutation_routes.inc"

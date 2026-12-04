@@ -99,19 +99,28 @@ void launch_gemv_static(const Tensor& x, const Weight& w, Tensor& out, cudaStrea
 
 // The schedule is variadic so its template-argument commas survive macro expansion.
 #define INFER_NX_SLICED_STATIC(name, tmin, tmax, ...)                                             \
-    {"sk_" name "_k2560", launch_sliced_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},             \
+    {"sk_" name "_k512", launch_sliced_static<__VA_ARGS__, 512>, tmin, tmax, 512},                \
+        {"sk_" name "_k2048", launch_sliced_static<__VA_ARGS__, 2048>, tmin, tmax, 2048},         \
+        {"sk_" name "_k2560", launch_sliced_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},         \
+        {"sk_" name "_k4096", launch_sliced_static<__VA_ARGS__, 4096>, tmin, tmax, 4096},         \
         {"sk_" name "_k5120", launch_sliced_static<__VA_ARGS__, 5120>, tmin, tmax, 5120},         \
         {"sk_" name "_k6144", launch_sliced_static<__VA_ARGS__, 6144>, tmin, tmax, 6144},         \
         {"sk_" name "_k17408", launch_sliced_static<__VA_ARGS__, 17408>, tmin, tmax, 17408},
 
 #define INFER_NX_MMA_STATIC(name, tmin, tmax, ...)                                                \
-    {"mk_" name "_k2560", launch_mma_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},                \
+    {"mk_" name "_k512", launch_mma_static<__VA_ARGS__, 512>, tmin, tmax, 512},                   \
+        {"mk_" name "_k2048", launch_mma_static<__VA_ARGS__, 2048>, tmin, tmax, 2048},            \
+        {"mk_" name "_k2560", launch_mma_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},            \
+        {"mk_" name "_k4096", launch_mma_static<__VA_ARGS__, 4096>, tmin, tmax, 4096},            \
         {"mk_" name "_k5120", launch_mma_static<__VA_ARGS__, 5120>, tmin, tmax, 5120},            \
         {"mk_" name "_k6144", launch_mma_static<__VA_ARGS__, 6144>, tmin, tmax, 6144},            \
         {"mk_" name "_k17408", launch_mma_static<__VA_ARGS__, 17408>, tmin, tmax, 17408},
 
 #define INFER_NX_GEMV_STATIC(name, tmin, tmax, ...)                                               \
-    {"gk_" name "_k2560", launch_gemv_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},               \
+    {"gk_" name "_k512", launch_gemv_static<__VA_ARGS__, 512>, tmin, tmax, 512},                  \
+        {"gk_" name "_k2048", launch_gemv_static<__VA_ARGS__, 2048>, tmin, tmax, 2048},           \
+        {"gk_" name "_k2560", launch_gemv_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},           \
+        {"gk_" name "_k4096", launch_gemv_static<__VA_ARGS__, 4096>, tmin, tmax, 4096},           \
         {"gk_" name "_k5120", launch_gemv_static<__VA_ARGS__, 5120>, tmin, tmax, 5120},           \
         {"gk_" name "_k6144", launch_gemv_static<__VA_ARGS__, 6144>, tmin, tmax, 6144},           \
         {"gk_" name "_k17408", launch_gemv_static<__VA_ARGS__, 17408>, tmin, tmax, 17408},
@@ -146,17 +155,26 @@ const RouteCandidate kCandidates[] = {
     {"production", launch_production, 1, 0, 0},
 
     // T=1 GEMV (specialized by K)
+    {"gemv_w8_k512", launch_gemv_w8<512>, 1, 1, 512},
+    {"gemv_w8_k2048", launch_gemv_w8<2048>, 1, 1, 2048},
     {"gemv_w8_k2560", launch_gemv_w8<2560>, 1, 1, 2560},
+    {"gemv_w8_k4096", launch_gemv_w8<4096>, 1, 1, 4096},
     {"gemv_w8_k5120", launch_gemv_w8<5120>, 1, 1, 5120},
     {"gemv_w8_k6144", launch_gemv_w8<6144>, 1, 1, 6144},
     {"gemv_w8_k17408", launch_gemv_w8<17408>, 1, 1, 17408},
 
     // SIMT (T=2..4)
+    {"simt_c2_t2_k512", launch_simt_c2<512, 2>, 1, 2, 512},
+    {"simt_c2_t2_k2048", launch_simt_c2<2048, 2>, 1, 2, 2048},
     {"simt_c2_t2_k2560", launch_simt_c2<2560, 2>, 1, 2, 2560},
+    {"simt_c2_t2_k4096", launch_simt_c2<4096, 2>, 1, 2, 4096},
     {"simt_c2_t2_k5120", launch_simt_c2<5120, 2>, 1, 2, 5120},
     {"simt_c2_t2_k6144", launch_simt_c2<6144, 2>, 1, 2, 6144},
     {"simt_c2_t2_k17408", launch_simt_c2<17408, 2>, 1, 2, 17408},
+    {"simt_c2_t4_k512", launch_simt_c2<512, 4>, 1, 4, 512},
+    {"simt_c2_t4_k2048", launch_simt_c2<2048, 4>, 1, 4, 2048},
     {"simt_c2_t4_k2560", launch_simt_c2<2560, 4>, 1, 4, 2560},
+    {"simt_c2_t4_k4096", launch_simt_c2<4096, 4>, 1, 4, 4096},
     {"simt_c2_t4_k5120", launch_simt_c2<5120, 4>, 1, 4, 5120},
     {"simt_c2_t4_k6144", launch_simt_c2<6144, 4>, 1, 4, 6144},
     {"simt_c2_t4_k17408", launch_simt_c2<17408, 4>, 1, 4, 17408},

@@ -942,6 +942,230 @@ int run_fp8() {
     return failures;
 }
 
+// Qwen4-35B-A3B [12288,2048] NVFP4 & FastQ-RHT16 GDN input projection (split and fused conv_snapshot).
+int run_nvfp4_qwen4_35b() {
+    constexpr std::int32_t kHidden    = 2048;
+    constexpr std::int32_t kQueryRows = 2048;
+    constexpr std::int32_t kKeyRows   = 2048;
+    constexpr std::int32_t kValueRows = 4096;
+    constexpr std::int32_t kZRows     = 4096;
+    constexpr std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
+    constexpr std::int32_t kRows      = kChannels + kZRows;
+    int failures                      = 0;
+
+    for (const bool rht16 : {false, true}) {
+        quantized_weight::PatternedWeightOptions opts;
+        opts.weight_scale_divisor = 0.125F;
+        opts.input_scale_divisor  = 3.5F;
+        auto packed               = quantized_weight::make_patterned_weight(
+            QType::NVFP4, kRows, kHidden, rht16 ? 541U : 533U, opts);
+        if (rht16) { packed.weight.layout = QuantLayout::BlockScaleK16M128x4Rht16; }
+        DevicePackedWeight parent(std::move(packed));
+
+        for (const std::int32_t tokens : {1, 2, 8, 16, 17, 32, 65, 129}) {
+            const std::vector<float> activation =
+                make_bf16_activation(kHidden, tokens, 557U + tokens + (rht16 ? 100U : 0U));
+            const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+            DeviceBuffer device_activation                   = to_device(activation_bits);
+            GuardedBf16Tensor qkv(kChannels, tokens), z(kZRows, tokens), linear_packed(kRows, tokens);
+            Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+            Tensor qkv_out = qkv.tensor(), z_out = z.tensor(), packed_out = linear_packed.tensor();
+            const std::size_t capacity = ops::gdn_input_proj_workspace_capacity_bytes(
+                QType::NVFP4, kRows, kHidden, ops::LinearPolicy::A16Only, tokens, tokens);
+            WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+            ops::gdn_input_proj(x, parent.view(), qkv_out, z_out, ops::LinearPolicy::A16Only,
+                                workspace, nullptr, ops::LinearRoutes::Exact);
+            ops::linear(x, parent.view(), packed_out, ops::LinearPolicy::A16Only, workspace, nullptr,
+                        ops::LinearRoutes::Exact);
+            cuda_synchronize();
+
+            const std::string suffix = std::string(" 35B NVFP4") + (rht16 ? " RHT16" : "") +
+                                       " [12288,2048] T=" + std::to_string(tokens);
+            failures += qkv.verify_guards("gdn qkv" + suffix);
+            failures += z.verify_guards("gdn z" + suffix);
+            constexpr ReductionCriterion kLinearA16{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
+            auto verify_range_fp64 = [&](std::string_view tag, const GuardedBf16Tensor& tensor,
+                                         std::int32_t out_rows, std::int32_t weight_row_offset) {
+                const std::vector<double> vals        = tensor.values();
+                const std::vector<std::int32_t> rows  = sampled_rows(out_rows);
+                std::vector<double> actual, expected;
+                for (const std::int32_t r : rows) {
+                    for (std::int32_t t = 0; t < tokens; ++t) {
+                        actual.push_back(vals[static_cast<std::size_t>(t) * out_rows + r]);
+                        expected.push_back(quantized_weight::dot_fp64(
+                            parent.host, weight_row_offset + r,
+                            activation.data() + static_cast<std::size_t>(t) * kHidden, kHidden));
+                    }
+                }
+                return compare(tag, actual, expected, kLinearA16);
+            };
+            failures += verify_range_fp64("gdn qkv" + suffix, qkv, kChannels, 0);
+            failures += verify_range_fp64("gdn z" + suffix, z, kZRows, kChannels);
+            const std::vector<std::uint16_t> linear_bits = linear_packed.bits(),
+                                             qkv_bits = qkv.bits(), z_bits = z.bits();
+            std::int64_t mismatches = 0;
+            for (std::int32_t t = 0; t < tokens; ++t) {
+                for (std::int32_t row = 0; row < kRows; ++row) {
+                    const std::uint16_t actual =
+                        row < kChannels ? qkv_bits[static_cast<std::size_t>(t) * kChannels + row]
+                                        : z_bits[static_cast<std::size_t>(t) * kZRows + row - kChannels];
+                    mismatches += actual != linear_bits[static_cast<std::size_t>(t) * kRows + row];
+                }
+            }
+            if (mismatches != 0) {
+                std::cerr << "gdn qkv/z" << suffix << ": " << mismatches << " values differ from linear\n";
+                ++failures;
+            }
+        }
+
+        // Fused conv_snapshot routes form for [12288, 2048]: B = 1, 4, 8 (in-place and distinct, + graph replay at B=1).
+        constexpr std::int32_t kSlots = 17;
+        std::vector<float> conv_weight_f(static_cast<std::size_t>(kChannels) * 4);
+        fill_uniform(conv_weight_f, 1937U, -0.5F, 0.5F);
+        round_to_bf16(conv_weight_f);
+        const std::vector<std::uint16_t> conv_weight_bits = bf16_bits(conv_weight_f);
+        DeviceBuffer device_conv_weight                   = to_device(conv_weight_bits);
+        for (const std::int32_t batch : {1, 4, 8}) {
+            const bool distinct = (batch == 4);
+            const bool replay   = (batch == 1);
+            DeviceContext context;
+            const cudaStream_t stream = context.stream;
+            std::vector<float> activation =
+                make_bf16_activation(kHidden, batch, 1601U + batch + (rht16 ? 50U : 0U));
+            std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+            DeviceBuffer device_activation             = to_device(activation_bits);
+            std::vector<std::int32_t> initial(batch), snapshot(batch);
+            for (std::int32_t b = 0; b < batch; ++b) {
+                initial[b]  = 2 * (batch - 1 - b) + 1;
+                snapshot[b] = distinct ? 2 * b : initial[b];
+            }
+            std::vector<float> state_vals(static_cast<std::size_t>(kSlots) * 3 * kChannels);
+            fill_uniform(state_vals, 1701U + batch, -24.0F, 24.0F);
+            const std::vector<std::uint16_t> states = bf16_bits(state_vals);
+            DeviceBuffer device_states   = to_device(states);
+            DeviceBuffer device_initial  = to_device(initial);
+            DeviceBuffer device_snapshot = to_device(snapshot);
+            GuardedBf16Tensor query(kQueryRows, batch), key(kKeyRows, batch), value(kValueRows, batch),
+                z(kZRows, batch), packed(kRows, batch);
+
+            const Tensor x(device_activation.p, DType::BF16, {kHidden, 1, batch});
+            const Tensor x_cols(device_activation.p, DType::BF16, {kHidden, batch});
+            const Tensor conv_w(device_conv_weight.p, DType::BF16, {kChannels, 4});
+            Tensor conv_s(device_states.p, DType::BF16, {kChannels, 3, kSlots});
+            const Tensor init_s(device_initial.p, DType::I32, {batch});
+            const Tensor snap_s(distinct ? device_snapshot.p : device_initial.p, DType::I32, {batch});
+            Tensor q_o(query.data(), DType::BF16, {kQueryRows, 1, batch});
+            Tensor k_o(key.data(), DType::BF16, {kKeyRows, 1, batch});
+            Tensor v_o(value.data(), DType::BF16, {kValueRows, 1, batch});
+            Tensor z_o(z.data(), DType::BF16, {kZRows, 1, batch});
+            Tensor packed_o = packed.tensor();
+            WorkspaceArena workspace(std::max<std::size_t>(batch * kHidden * 2, 256));
+            const auto launch = [&] {
+                ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv_w, conv_s, init_s, snap_s,
+                                                  q_o, k_o, v_o, z_o, ops::LinearRoutes::Exact,
+                                                  stream, &workspace);
+            };
+            const auto check_pass = [&](std::string_view tag, bool graph_launch, DecodeGraphExecutable* g) {
+                const auto before = from_device<std::uint16_t>(device_states, states.size());
+                query.repaint(stream);
+                key.repaint(stream);
+                value.repaint(stream);
+                z.repaint(stream);
+                if (graph_launch)
+                    g->launch(stream);
+                else
+                    launch();
+                ops::linear(x_cols, parent.view(), packed_o, ops::LinearPolicy::A16Only, workspace,
+                            stream, ops::LinearRoutes::Exact);
+                cuda_synchronize(stream);
+                const auto after       = from_device<std::uint16_t>(device_states, states.size());
+                const auto linear_bits = packed.bits(), z_bits = z.bits();
+                const auto q_vals = query.values(), k_vals = key.values(), v_vals = value.values();
+                std::vector<double> actual, expected;
+                constexpr std::size_t kSlotW = static_cast<std::size_t>(kChannels) * 3;
+                for (const std::int32_t row : sampled_rows(kQueryRows, 256)) {
+                    for (std::int32_t b = 0; b < batch; ++b) {
+                        const std::size_t win = static_cast<std::size_t>(initial[b]) * kSlotW;
+                        const double p = quantized_weight::dot_fp64(
+                            parent.host, row, activation.data() + static_cast<std::size_t>(b) * kHidden,
+                            kHidden);
+                        const double conv =
+                            conv_weight_f[row] * bf16_to_f32(before[win + row]) +
+                            conv_weight_f[kChannels + row] * bf16_to_f32(before[win + kChannels + row]) +
+                            conv_weight_f[2 * kChannels + row] * bf16_to_f32(before[win + 2 * kChannels + row]) +
+                            conv_weight_f[3 * kChannels + row] * p;
+                        expected.push_back(flash_next_conv::silu_fp64(conv));
+                        actual.push_back(q_vals[static_cast<std::size_t>(b) * kQueryRows + row]);
+                    }
+                }
+                for (const std::int32_t row : sampled_rows(kKeyRows, 256)) {
+                    const std::int32_t ch = kQueryRows + row;
+                    for (std::int32_t b = 0; b < batch; ++b) {
+                        const std::size_t win = static_cast<std::size_t>(initial[b]) * kSlotW;
+                        const double p = quantized_weight::dot_fp64(
+                            parent.host, ch, activation.data() + static_cast<std::size_t>(b) * kHidden,
+                            kHidden);
+                        const double conv =
+                            conv_weight_f[ch] * bf16_to_f32(before[win + ch]) +
+                            conv_weight_f[kChannels + ch] * bf16_to_f32(before[win + kChannels + ch]) +
+                            conv_weight_f[2 * kChannels + ch] * bf16_to_f32(before[win + 2 * kChannels + ch]) +
+                            conv_weight_f[3 * kChannels + ch] * p;
+                        expected.push_back(flash_next_conv::silu_fp64(conv));
+                        actual.push_back(k_vals[static_cast<std::size_t>(b) * kKeyRows + row]);
+                    }
+                }
+                for (const std::int32_t row : sampled_rows(kValueRows, 256)) {
+                    const std::int32_t ch = kQueryRows + kKeyRows + row;
+                    for (std::int32_t b = 0; b < batch; ++b) {
+                        const std::size_t win = static_cast<std::size_t>(initial[b]) * kSlotW;
+                        const double p = quantized_weight::dot_fp64(
+                            parent.host, ch, activation.data() + static_cast<std::size_t>(b) * kHidden,
+                            kHidden);
+                        const double conv =
+                            conv_weight_f[ch] * bf16_to_f32(before[win + ch]) +
+                            conv_weight_f[kChannels + ch] * bf16_to_f32(before[win + kChannels + ch]) +
+                            conv_weight_f[2 * kChannels + ch] * bf16_to_f32(before[win + 2 * kChannels + ch]) +
+                            conv_weight_f[3 * kChannels + ch] * p;
+                        expected.push_back(flash_next_conv::silu_fp64(conv));
+                        actual.push_back(v_vals[static_cast<std::size_t>(b) * kValueRows + row]);
+                    }
+                }
+                const std::string label = std::string("conv snapshot 35B") + (rht16 ? " RHT16" : "") +
+                                          " B=" + std::to_string(batch) + std::string(tag);
+                int f = compare(label, actual, expected, kFlashNextConvSnapshotA16Tolerance);
+                std::int64_t zm = 0, sm = 0;
+                for (std::int32_t b = 0; b < batch; ++b) {
+                    const std::size_t col = static_cast<std::size_t>(b) * kRows;
+                    for (std::int32_t r = 0; r < kZRows; ++r) {
+                        zm += z_bits[static_cast<std::size_t>(b) * kZRows + r] != linear_bits[col + kChannels + r];
+                    }
+                    const std::size_t src = static_cast<std::size_t>(initial[b]) * kSlotW;
+                    const std::size_t dst = static_cast<std::size_t>(snapshot[b]) * kSlotW;
+                    for (std::int32_t c = 0; c < kChannels; ++c) {
+                        sm += after[dst + c] != before[src + kChannels + c];
+                        sm += after[dst + kChannels + c] != before[src + 2 * kChannels + c];
+                        sm += after[dst + 2 * kChannels + c] != linear_bits[col + c];
+                    }
+                }
+                if (zm != 0 || sm != 0) {
+                    std::cerr << label << ": z/state mismatch zm=" << zm << " sm=" << sm << '\n';
+                    ++f;
+                }
+                return f;
+            };
+            failures += check_pass("", false, nullptr);
+            if (replay) {
+                DecodeGraphDefinition def;
+                DecodeGraphExecutable g;
+                def.capture(stream, launch);
+                g.instantiate(def);
+                failures += check_pass(" replay1", true, &g);
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gdn_input_proj) {
@@ -957,6 +1181,7 @@ INFERNIX_OP_TEST(gdn_input_proj) {
     failures += run_mxfp8_flash_next();
     failures += run_q8_flash_next_conv_snapshot();
     failures += run_nvfp4();
+    failures += run_nvfp4_qwen4_35b();
     failures += run_fp8();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj\n";
     return failures == 0 ? 0 : 1;

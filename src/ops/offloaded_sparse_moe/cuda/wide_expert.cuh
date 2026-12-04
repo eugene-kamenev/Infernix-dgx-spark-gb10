@@ -523,6 +523,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
 // with two shuffles each, and lane tig owns code bytes tig and 4 + tig of the plane layout.
 // Every epilogue takes a warp's T 16-column MMA tiles from the warp's column base (T = 2: Schedule's;
 // 4: WarpTile64's).
+template <class G = FlashNextExperts>
 struct GateUpEpilogue {
     const ExpertScales* scales;
     std::uint8_t* h_plane;
@@ -587,9 +588,9 @@ struct GateUpEpilogue {
                     high |= __shfl_xor_sync(mask, high, offset);
                 }
                 if (ctx.tig == 0) {
-                    std::uint8_t* row = h_plane + static_cast<std::size_t>(ctx.first + column) * kHRowStride;
+                    std::uint8_t* row = h_plane + static_cast<std::size_t>(ctx.first + column) * A4Planes<G>::kHTermStride;
                     *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(low, high);
-                    row[kHCodeBytes + position] = scale;
+                    row[A4Planes<G>::kHCodeBytes + position]      = scale;
                 }
             }
         }
@@ -597,6 +598,7 @@ struct GateUpEpilogue {
 };
 
 // y = bf16_rn(acc * alpha_down) into the entry's output column.
+template <class G = FlashNextExperts>
 struct DownEpilogue {
     const ExpertScales* scales;
     const std::int32_t* entries;
@@ -613,7 +615,7 @@ struct DownEpilogue {
             for (int half = 0; half < 2; ++half) {
                 const int column = ctx.col_base + m * 16 + ctx.group + 8 * half;
                 if (column >= ctx.columns) { continue; }
-                std::uint16_t* out = outputs + static_cast<std::size_t>(entries[ctx.first + column]) * kHidden +
+                std::uint16_t* out = outputs + static_cast<std::size_t>(entries[ctx.first + column]) * G::kHidden +
                                      ctx.row_block * S::kBlockRows;
 #pragma unroll
                 for (int r = 0; r < S::kMmaRows; ++r) {

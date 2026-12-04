@@ -578,7 +578,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     // near-best ones exactly (ops::screened_head_top: a row-split q4_g64_fp16 head at H 2560); its drafts are
     // the exact head's unless the screen misses the best row.
     const auto screenable_proposal = [&] {
-        if (out->config.text.hidden_size != 2560) { return false; }
+        if (out->config.text.hidden_size != 2560 && out->config.text.hidden_size != 2048) { return false; }
         for (const auto& part : bindings.weights.at(out->weights.proposal->head.index).reference.binding.parts) {
             const auto& tensor = reader.directory().tensor(part.object);
             if (artifact::parse_format(tensor.format) != QType::Q4_G64_FP16 ||

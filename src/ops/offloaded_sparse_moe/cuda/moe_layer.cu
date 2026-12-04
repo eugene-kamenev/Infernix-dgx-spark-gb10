@@ -2599,11 +2599,21 @@ void launch_expert_pass(const bf16* x, const MoeDispatch& dispatch, const MoeExp
                         canon::A4Block* h_blocks, int columns, const moe::wide::ExpertsWorkspace& layout,
                         int pass_index, bool use_xplane, bf16* outputs, cudaStream_t stream,
                         PassPhase phase = PassPhase::All, PassPart part = PassPart::Both) {
-    if (source.omma_narrow && columns >= 2 && source.activation == moe::ExpertActivation::kA4 && !ggml_bank(source) &&
-        source.shape == moe::kFlashNextShape) {
-        launch_expert_pass_a4_omma(x, dispatch, source, top_k, job_records, flags, base, jobs, h_blocks, layout,
-                                   pass_index, use_xplane, outputs, stream, phase, part);
-        return;
+    if (source.activation == moe::ExpertActivation::kA4 && !ggml_bank(source)) {
+        if (source.shape == moe::kQwen4_35BShape) {
+            require(source.omma_narrow,
+                    "Qwen4-35B W4A4 narrow pass requires omma_narrow "
+                    "(use W4A16 without --expert-a4-activations for --reproducible/--no-fast-paths)");
+            if (columns >= 1) {
+                launch_expert_pass_a4_omma(x, dispatch, source, top_k, job_records, flags, base, jobs, h_blocks,
+                                           layout, pass_index, use_xplane, outputs, stream, phase, part);
+                return;
+            }
+        } else if (source.omma_narrow && columns >= 2 && source.shape == moe::kFlashNextShape) {
+            launch_expert_pass_a4_omma(x, dispatch, source, top_k, job_records, flags, base, jobs, h_blocks, layout,
+                                       pass_index, use_xplane, outputs, stream, phase, part);
+            return;
+        }
     }
     static const bool configured = [] {
         cudaFuncSetAttribute(gate_up_kernel_one, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -4898,7 +4908,7 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     } else if (nvfp4_a8 || nvfp4_a8_wide) {
         launch_encode_x_nvfp4_a8(x, source, layout, stream);
     } else if (a16_nmma_call(source, columns, layout)) {
-        launch_prepare_a16_nmma(x, static_cast<int>(max_jobs), layout, stream);
+        launch_prepare_a16_nmma(x, source.shape, static_cast<int>(max_jobs), layout, stream);
     }
 }
 
@@ -4972,7 +4982,8 @@ void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const Mo
         const bool nvfp4_a8 = nvfp4_a8_call(source, static_cast<int>(x.ne[1]));
         if ((source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) && source.routing_weights == nullptr &&
             source.staging_slots == 0 && source.fetch.request == nullptr && source.omma_narrow && !ggml && !nvfp4_a8 &&
-            source.activation == moe::ExpertActivation::kA4 && source.shape == moe::kFlashNextShape && x.ne[1] >= 2 &&
+            source.activation == moe::ExpertActivation::kA4 &&
+            (source.shape == moe::kFlashNextShape || source.shape == moe::kQwen4_35BShape) && x.ne[1] >= 2 &&
             x.ne[1] <= moe::kMaxColumns) {
             const auto layout = moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], x.ne[1],
                                                                    source.activation, source.wide_a16);
@@ -5192,7 +5203,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     }
     const bool omma_xplane =
         !use_wide && source.omma_narrow && !ggml && !nvfp4_a8 && source.activation == moe::ExpertActivation::kA4 &&
-        source.shape == moe::kFlashNextShape && x.ne[1] >= 2 && x.ne[1] <= moe::kMaxColumns &&
+        (source.shape == moe::kFlashNextShape || source.shape == moe::kQwen4_35BShape) && x.ne[1] >= 2 && x.ne[1] <= moe::kMaxColumns &&
         outputs.ne[1] == static_cast<int>(x.ne[1]) * top_k && layout.entry_map != nullptr &&
         layout.narrow_jobs != nullptr && layout.pass_narrow != nullptr && layout.x_plane != nullptr;
     if (use_wide) { wide = moe::wide::prepare(x, dispatch, source, top_k, max_jobs, pass_jobs, layout, outputs, stream); }

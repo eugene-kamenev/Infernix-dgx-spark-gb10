@@ -154,7 +154,8 @@ INFERNIX_WIDE_HD constexpr std::uint64_t nvfp4_record_bytes(const ExpertShape& s
            kUnitBytes;
 }
 static_assert(nvfp4_record_bytes(kFlashNextShape) == kRecordBytes &&
-              nvfp4_record_bytes(kQwen3_5_122BShape) == Qwen3_5_122BExperts::kRecordBytes);
+              nvfp4_record_bytes(kQwen3_5_122BShape) == Qwen3_5_122BExperts::kRecordBytes &&
+              nvfp4_record_bytes(kQwen4_35BShape) == Qwen4_35BExperts::kRecordBytes);
 
 // The narrow ring (moe_layer.cu's narrow_ring_a16.cuh; Qwen3.5-122B-A10B design §8.6): calls of at most
 // kRingColumns columns of an NVFP4 W4A16 bank at Qwen3.5-122B-A10B's geometry on the exact route run
@@ -178,6 +179,7 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
 [[nodiscard]] inline bool shape_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
                                           bool ggml) {
     if (shape == kFlashNextShape) { return true; }
+    if (shape == kQwen4_35BShape && activation == ExpertActivation::kA4 && !ggml) { return true; }
     return registered_shape(shape) && activation == ExpertActivation::kA16 && !ggml &&
            (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3 ||
             wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8);
@@ -229,6 +231,7 @@ static_assert(A4Planes<FlashNextExperts>::kXRowBytes == kXRowBytes &&
               A4Planes<FlashNextExperts>::kHTermStride == kHRowStride &&
               A4Planes<FlashNextExperts>::kHScaleMapBytes == kHScaleMapBytes);
 static_assert(A4Planes<Qwen3_5_122BExperts>::kXRowBytes == 1728 && A4Planes<Qwen3_5_122BExperts>::kHTermStride == 576);
+static_assert(A4Planes<Qwen4_35BExperts>::kXRowBytes == 1152 && A4Planes<Qwen4_35BExperts>::kHTermStride == 288);
 
 // The term row bytes of a bank's geometry (registered_shape), for the workspace layout.
 [[nodiscard]] inline int x_terms_row_bytes(const ExpertShape& shape, int terms) {
@@ -310,7 +313,9 @@ INFERNIX_WIDE_HD constexpr int a8_x_row_bytes(const ExpertShape& shape) { return
 static_assert(a8_x_row_bytes(kFlashNextShape) <= A16Planes<FlashNextExperts>::kXRowBytes &&
                   a8_x_row_bytes(kFlashNextShape) == A4Planes<FlashNextExperts>::x_terms_row_bytes(2) &&
                   a8_x_row_bytes(kQwen3_5_122BShape) <= A16Planes<Qwen3_5_122BExperts>::kXRowBytes &&
-                  a8_x_row_bytes(kQwen3_5_122BShape) == A4Planes<Qwen3_5_122BExperts>::x_terms_row_bytes(2),
+                  a8_x_row_bytes(kQwen3_5_122BShape) == A4Planes<Qwen3_5_122BExperts>::x_terms_row_bytes(2) &&
+                  a8_x_row_bytes(kQwen4_35BShape) <= A16Planes<Qwen4_35BExperts>::kXRowBytes &&
+                  a8_x_row_bytes(kQwen4_35BShape) == A4Planes<Qwen4_35BExperts>::x_terms_row_bytes(2),
               "a call's A8 x rows fit the x region of either wide route's workspace");
 
 // kLossless's region: per-job counts, the tile plan, records and column maps of every tile, and one

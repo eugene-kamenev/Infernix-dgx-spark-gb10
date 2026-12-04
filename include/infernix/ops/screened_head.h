@@ -43,7 +43,8 @@ inline constexpr std::int32_t kScreenedHeadMaxRanks = 16;
  * The round-robin item-to-CTA assignment the candidate lists come from depends on this value, so so
  * does every output; it is fixed per device and column width. Invalid rows or columns throw.
  */
-[[nodiscard]] int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns);
+[[nodiscard]] int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns,
+                                            std::int32_t hidden = 2560);
 
 /**
  * Caller-owned transient capacity of screened_head_top and screened_head_logits for every column

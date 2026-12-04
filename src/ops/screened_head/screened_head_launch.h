@@ -10,7 +10,7 @@
 
 namespace infernix::ops::detail::screened_head {
 
-inline constexpr std::int32_t kHidden     = 2560; // the head width the screen kernel is built for
+inline constexpr std::int32_t kHidden     = 2560; // default / max head width the screen kernel is built for
 inline constexpr std::int32_t kListLength = 8;    // screen candidates kept per CTA and column
 inline constexpr std::int32_t kMaxGrid    = 256;  // screen CTAs at most (one per SM)
 
@@ -18,11 +18,11 @@ inline constexpr std::int32_t kMaxGrid    = 256;  // screen CTAs at most (one pe
 // mapping (the BF16 sliced-K MMA tile) over the listed rows. entries [columns][cap] hold each column's
 // rows, counts [columns] how many are live; logits [vocab_rows, columns] receives row entries[c][i] of
 // column c for i < counts[c]. Launched as a programmatic dependent of the selection.
-void bf16_rescore(const Tensor& x, const void* head_rows, std::int32_t vocab_rows, std::int32_t columns,
-                  const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap, float* logits,
-                  cudaStream_t stream);
+void bf16_rescore(const Tensor& x, const void* head_rows, std::int32_t vocab_rows, std::int32_t hidden,
+                  std::int32_t columns, const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap,
+                  float* logits, cudaStream_t stream);
 
-void bf16_rescore_compact(const Tensor& x, const void* head_rows, std::int32_t columns,
+void bf16_rescore_compact(const Tensor& x, const void* head_rows, std::int32_t hidden, std::int32_t columns,
                           const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap,
                           float* compact_logits, cudaStream_t stream);
 

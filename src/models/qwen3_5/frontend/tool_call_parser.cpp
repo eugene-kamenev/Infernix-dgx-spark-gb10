@@ -1013,7 +1013,6 @@ ParsedToolCallOutput parse_open_reasoning_calls(GeneratedText reasoning,
 }
 
 constexpr std::string_view kFirstOpener   = "<tool_call>\n<function=";
-constexpr std::string_view kNextOpener    = "\n<tool_call>\n<function=";
 constexpr std::string_view kParameterOpen = "<parameter=";
 constexpr std::string_view kValueEnd      = "\n</parameter>";
 constexpr std::string_view kJsonValueEnd  = "</parameter>\n";
@@ -1053,7 +1052,9 @@ public:
 
     [[nodiscard]] Status status() const noexcept {
         if (invalid_) { return Status::Invalid; }
-        return phase_ == Phase::Opener && matched_ == 0 && !calls_.empty() ? Status::Complete : Status::Incomplete;
+        return phase_ == Phase::Opener && matched_ == 0 && !sep_seen_ && !calls_.empty()
+                   ? Status::Complete
+                   : Status::Incomplete;
     }
 
     [[nodiscard]] std::vector<GeneratedToolCall>& calls() noexcept { return calls_; }
@@ -1091,7 +1092,10 @@ private:
         case Phase::Opener:
             if (!calls_.empty() && !contract_.parallel) {
                 invalid_ = true;
-            } else if (match(calls_.empty() ? kFirstOpener : kNextOpener, byte)) {
+            } else if (!calls_.empty() && matched_ == 0 && !sep_seen_ && byte == '\n') {
+                sep_seen_ = true;
+            } else if (match(kFirstOpener, byte)) {
+                sep_seen_ = false;
                 phase_ = Phase::FunctionName;
                 name_.clear();
             }
@@ -1181,7 +1185,8 @@ private:
         diagnostics_.empty_arguments_omitted += omitted_;
         diagnostics_.schema_mismatch_arguments += mismatched_;
         diagnostics_.structured_call_count = static_cast<std::uint32_t>(calls_.size());
-        phase_ = Phase::Opener;
+        sep_seen_ = false;
+        phase_    = Phase::Opener;
     }
 
     void end_parameter_name() {
@@ -1351,6 +1356,7 @@ private:
     const Contract& contract_;
     Phase phase_         = Phase::Opener;
     std::size_t matched_ = 0;
+    bool sep_seen_       = false;
     bool invalid_        = false;
     std::string name_; // the function or parameter name being read
     const Contract::Tool* tool_           = nullptr;

@@ -73,15 +73,17 @@ void ProgramImpl::measure_cpu_rate(std::uint64_t record_stride) {
         measured = !held[l].empty();
     }
     if (measured) {
+        const moe::ExpertShape shape = layers.front().moe.bank->shape();
         moe::CpuExpertTeam team({.workers    = static_cast<int>(cpu_workers()),
                                  .max_jobs   = kRateJobs,
                                  .activation = layers.front().moe.bank->activation,
                                  .ggml       = ggml_format(*layers.front().moe.bank).valid(),
                                  .ggml_a8    = cpu_ggml_a8(), // decode's misses take the 8-bit route
                                  .nvfp4_a8   = cpu_narrow_a16() == moe::NarrowA16::kA8, // likewise
+                                 .shape      = shape,
                                  .cpus       = moe::CpuExpertTeam::placement_cpus(static_cast<int>(cpu_workers()))});
-        std::vector<std::uint16_t> x(static_cast<std::size_t>(moe::kHidden) * kNarrowColumns);
-        std::vector<std::uint16_t> y(static_cast<std::size_t>(moe::kHidden) * kRateJobs * kNarrowColumns);
+        std::vector<std::uint16_t> x(static_cast<std::size_t>(shape.hidden) * kNarrowColumns);
+        std::vector<std::uint16_t> y(static_cast<std::size_t>(shape.hidden) * kRateJobs * kNarrowColumns);
         for (std::size_t i = 0; i < x.size(); ++i) { x[i] = static_cast<std::uint16_t>(0x3C00U + (i * 7919U) % 640U); }
         std::vector<moe::CpuExpertJob> jobs(kRateJobs);
         const auto fill = [&](int round, int columns) {
@@ -97,8 +99,8 @@ void ProgramImpl::measure_cpu_rate(std::uint64_t record_stride) {
                 job.scales = job.ggml.valid() ? moe::ExpertScales{} : bank.scales[expert];
                 job.ncols  = columns;
                 for (int c = 0; c < columns; ++c) {
-                    job.x[c] = x.data() + static_cast<std::size_t>(c) * moe::kHidden;
-                    job.y[c] = y.data() + (static_cast<std::size_t>(k) * kNarrowColumns + c) * moe::kHidden;
+                    job.x[c] = x.data() + static_cast<std::size_t>(c) * shape.hidden;
+                    job.y[c] = y.data() + (static_cast<std::size_t>(k) * kNarrowColumns + c) * shape.hidden;
                 }
             }
         };

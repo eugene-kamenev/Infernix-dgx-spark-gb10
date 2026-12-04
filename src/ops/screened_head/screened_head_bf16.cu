@@ -64,20 +64,20 @@ static_assert(HeadSchedule::kBlockRows == 32 && HeadSchedule::kBlockTokens == 16
 
 } // namespace
 
-void bf16_rescore(const Tensor& x, const void* head_rows, std::int32_t vocab_rows, std::int32_t columns,
-                  const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap, float* logits,
-                  cudaStream_t stream) {
+void bf16_rescore(const Tensor& x, const void* head_rows, std::int32_t vocab_rows, std::int32_t hidden,
+                  std::int32_t columns, const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap,
+                  float* logits, cudaStream_t stream) {
     const Bf16A16Operands p{static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(head_rows),
-                            columns * cap, kHidden, columns};
+                            columns * cap, hidden, columns};
     launch_bf16_a16_sliced_k_mma<HeadSchedule>(p, ListedRowsOutput{logits, vocab_rows, entries, counts, cap},
                                                LinearIdentityEpilogue{}, stream, pdl::Dependency::Programmatic);
 }
 
-void bf16_rescore_compact(const Tensor& x, const void* head_rows, std::int32_t columns,
+void bf16_rescore_compact(const Tensor& x, const void* head_rows, std::int32_t hidden, std::int32_t columns,
                           const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap,
                           float* compact_logits, cudaStream_t stream) {
     const Bf16A16Operands p{static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(head_rows),
-                            columns * cap, kHidden, columns};
+                            columns * cap, hidden, columns};
     launch_bf16_a16_sliced_k_mma<HeadSchedule>(p, ListedCompactOutput{compact_logits, entries, counts, cap},
                                                LinearIdentityEpilogue{}, stream, pdl::Dependency::Programmatic);
 }

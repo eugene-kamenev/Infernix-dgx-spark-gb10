@@ -259,8 +259,9 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
              builder.AddByteString("</function>\n</tool_call>")}));
     }
     const auto call_body = builder.AddRuleWithHint("call_body", builder.AddChoices(choices));
+    const auto call_sep  = builder.AddChoices({builder.AddByteString("\n"), builder.AddEmptyStr()});
     const auto next_call =
-        builder.AddSequence({builder.AddByteString("\n"), builder.AddTokenSet({tool_call}),
+        builder.AddSequence({call_sep, builder.AddTokenSet({tool_call}),
                              builder.AddRuleRef(call_body)});
     const auto tail  = contract.parallel ? builder.AddRepeatFromExpr("calls", next_call, 0, -1)
                                          : builder.AddEmptyStr();

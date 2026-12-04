@@ -513,6 +513,55 @@ int qsa_group_rows() {
             }
         }
     }
+    // Qwen4-35B-A3B [9856, 2048] Q8 QSA group projection into {4096, 4096, 512, 512, 512, 128}.
+    {
+        constexpr std::int32_t kRows35B[ops::kQsaGroupSegments] = {4096, 4096, 512, 512, 512, 128};
+        const Problem p{QType::Q8_G32_FP16, 9856, 2048};
+        const DeviceProblem problem(make_weight(p, 4903U));
+        for (const std::int32_t t : {1, 4, 8, 64, 97, 300}) {
+            const DeviceBuffer x = upload(transformer_activations(p.k, t, 4904U));
+            const auto linear    = run_linear(problem.view, x, t, ops::LinearPolicy::A16Only, kExact);
+            std::vector<DeviceBuffer> buffers;
+            std::vector<Tensor> tensors;
+            buffers.reserve(ops::kQsaGroupSegments);
+            tensors.reserve(ops::kQsaGroupSegments);
+            for (const std::int32_t rows : kRows35B) {
+                buffers.emplace_back(static_cast<std::size_t>(rows) * t * 2);
+                tensors.emplace_back(buffers.back().p, DType::BF16, std::initializer_list<std::int32_t>{rows, t});
+            }
+            Tensor* parts[ops::kQsaGroupSegments];
+            for (std::int32_t i = 0; i < ops::kQsaGroupSegments; ++i) { parts[i] = &tensors[i]; }
+            if (!ops::linear_qsa_group_supported(problem.view, parts, ops::LinearPolicy::A16Only)) {
+                std::cerr << label(p, t, "qsa group 35B") << ": the segmented route is not supported\n";
+                ++failures;
+                continue;
+            }
+            const std::size_t capacity = ops::linear_workspace_capacity_bytes(p.qtype, p.n, p.k,
+                                                                              ops::LinearPolicy::A16Only, t, t);
+            DeviceArena workspace(std::max<std::size_t>(capacity, 256));
+            Tensor input(x.p, DType::BF16, {p.k, t});
+            ops::linear_qsa_group(input, problem.view, parts, ops::LinearPolicy::A16Only, workspace, nullptr, kExact);
+            test::cuda_check(cudaDeviceSynchronize(), "qsa group 35B");
+            std::size_t differing = 0;
+            std::int32_t first    = 0;
+            for (std::int32_t i = 0; i < ops::kQsaGroupSegments; ++i) {
+                std::vector<std::uint16_t> got(static_cast<std::size_t>(kRows35B[i]) * t);
+                buffers[static_cast<std::size_t>(i)].copy_to_host(got.data(), got.size() * 2);
+                for (std::int32_t token = 0; token < t; ++token) {
+                    for (std::int32_t row = 0; row < kRows35B[i]; ++row) {
+                        differing += got[static_cast<std::size_t>(token) * kRows35B[i] + row] !=
+                                     linear[static_cast<std::size_t>(token) * p.n + first + row];
+                    }
+                }
+                first += kRows35B[i];
+            }
+            if (differing != 0 || workspace.peak_used() > capacity) {
+                std::cerr << label(p, t, "qsa group 35B") << ": " << differing
+                          << " values differ from linear's rows (or the workspace query is short)\n";
+                ++failures;
+            }
+        }
+    }
     return failures;
 }
 

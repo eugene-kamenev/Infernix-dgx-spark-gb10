@@ -19,15 +19,22 @@ namespace infernix::ops::detail {
 // stored as bf16(p). The convolution's FMA order is the snapshot kernels' (oldest tap first, from
 // zero), so the convolution differs from the composed projection + snapshot route only in that
 // the current tap is p rather than bf16(p); the published window and z are those routes' bits.
-struct GdnConvSnapshotColumnsOutput {
+template <int QueryRows, int KeyRows, int ValueRows, int ZRows>
+struct GdnConvSnapshotColumnsOutputT {
+    static constexpr std::int32_t kQueryRows = QueryRows;
+    static constexpr std::int32_t kKeyRows   = KeyRows;
+    static constexpr std::int32_t kValueRows = ValueRows;
+    static constexpr std::int32_t kZRows     = ZRows;
+    static constexpr std::int32_t kChannels  = QueryRows + KeyRows + ValueRows;
+
     const __nv_bfloat16* conv_weight;        // [C,4]: tap j of channel c at j*C+c, oldest first
     __nv_bfloat16* conv_states;              // [C,3,Slots]: history oldest first
     const std::int32_t* initial_state_slots; // [B]
     const std::int32_t* snapshot_base_slots; // [B]
-    __nv_bfloat16* query;                    // [2048,B]
-    __nv_bfloat16* key;                      // [2048,B]
-    __nv_bfloat16* value;                    // [6144,B]
-    __nv_bfloat16* z;                        // [6144,B]
+    __nv_bfloat16* query;                    // [QueryRows,B]
+    __nv_bfloat16* key;                      // [KeyRows,B]
+    __nv_bfloat16* value;                    // [ValueRows,B]
+    __nv_bfloat16* z;                        // [ZRows,B]
 
     // The row scratch a contraction may preload: the four convolution taps, then per contraction
     // column c its three history taps (each a BF16 pattern in the low half of its word) and that
@@ -45,24 +52,25 @@ struct GdnConvSnapshotColumnsOutput {
     // prefetch_row, which a contraction calls for each row of its tile before the contraction.
     __device__ __forceinline__ void prefetch_unit(std::uint32_t* words, int row, int unit,
                                                   int columns) const {
-        if (row >= kGdnChannels) { return; }
-        constexpr std::int64_t kChannels = kGdnChannels;
+        if (row >= kChannels) { return; }
+        constexpr std::int64_t kChannelStride = kChannels;
         if (unit == 0) {
 #pragma unroll
             for (int tap = 0; tap < 4; ++tap) {
                 words[tap] =
-                    bf16_word(conv_weight[static_cast<std::int64_t>(tap) * kChannels + row]);
+                    bf16_word(conv_weight[static_cast<std::int64_t>(tap) * kChannelStride + row]);
             }
             return;
         }
         const int column = unit - 1;
         if (column >= columns || column >= kPrefetchColumns) { return; }
         const __nv_bfloat16* initial = conv_states +
-            static_cast<std::int64_t>(initial_state_slots[column]) * (3 * kChannels);
+            static_cast<std::int64_t>(initial_state_slots[column]) * (3 * kChannelStride);
         std::uint32_t* window        = words + 4 + 4 * column;
 #pragma unroll
         for (int tap = 0; tap < 3; ++tap) {
-            window[tap] = bf16_word(initial[static_cast<std::int64_t>(tap) * kChannels + row]);
+            window[tap] =
+                bf16_word(initial[static_cast<std::int64_t>(tap) * kChannelStride + row]);
         }
         window[3] = static_cast<std::uint32_t>(snapshot_base_slots[column]);
     }
@@ -128,25 +136,26 @@ private:
     __device__ __forceinline__ void store_row(int row, int column_begin,
                                               const float (&projected)[Columns], int active,
                                               const std::uint32_t* words) const {
-        if (row >= kGdnChannels) {
+        if (row >= kChannels) {
 #pragma unroll
             for (int column = 0; column < Columns; ++column) {
                 if (column < active) {
-                    z[static_cast<std::int64_t>(column_begin + column) * kGdnZRows + row -
-                      kGdnChannels] = __float2bfloat16_rn(projected[column]);
+                    z[static_cast<std::int64_t>(column_begin + column) * kZRows + row - kChannels] =
+                        __float2bfloat16_rn(projected[column]);
                 }
             }
             return;
         }
 
-        constexpr std::int64_t kChannels  = kGdnChannels;
-        constexpr std::int64_t kSlotWidth = 3 * kChannels;
+        constexpr std::int64_t kChannelStride = kChannels;
+        constexpr std::int64_t kSlotWidth     = 3 * kChannelStride;
         float w[4];
 #pragma unroll
         for (int tap = 0; tap < 4; ++tap) {
             w[tap] = Prefetched ? __bfloat162float(bf16_pattern(words[tap]))
-                                : __bfloat162float(
-                                      conv_weight[static_cast<std::int64_t>(tap) * kChannels + row]);
+                                : __bfloat162float(conv_weight[static_cast<std::int64_t>(tap) *
+                                                                   kChannelStride +
+                                                               row]);
         }
 
         __nv_bfloat16 history[Columns][3];
@@ -166,8 +175,8 @@ private:
                     const __nv_bfloat16* initial = conv_states +
                         static_cast<std::int64_t>(initial_state_slots[sequence]) * kSlotWidth;
                     history[column][0]    = initial[row];
-                    history[column][1]    = initial[kChannels + row];
-                    history[column][2]    = initial[2 * kChannels + row];
+                    history[column][1]    = initial[kChannelStride + row];
+                    history[column][2]    = initial[2 * kChannelStride + row];
                     snapshot_slot[column] = snapshot_base_slots[sequence];
                 }
             }
@@ -176,18 +185,18 @@ private:
         __nv_bfloat16* destination;
         std::int32_t destination_rows;
         std::int32_t local_row;
-        if (row < kGdnQueryRows) {
+        if (row < kQueryRows) {
             destination      = query;
-            destination_rows = kGdnQueryRows;
+            destination_rows = kQueryRows;
             local_row        = row;
-        } else if (row < kGdnQueryRows + kGdnKeyRows) {
+        } else if (row < kQueryRows + kKeyRows) {
             destination      = key;
-            destination_rows = kGdnKeyRows;
-            local_row        = row - kGdnQueryRows;
+            destination_rows = kKeyRows;
+            local_row        = row - kQueryRows;
         } else {
             destination      = value;
-            destination_rows = kGdnValueRows;
-            local_row        = row - kGdnQueryRows - kGdnKeyRows;
+            destination_rows = kValueRows;
+            local_row        = row - kQueryRows - kKeyRows;
         }
 
 #pragma unroll
@@ -204,13 +213,15 @@ private:
 
                 __nv_bfloat16* snapshot =
                     conv_states + static_cast<std::int64_t>(snapshot_slot[column]) * kSlotWidth;
-                snapshot[row]                 = history[column][1];
-                snapshot[kChannels + row]     = history[column][2];
-                snapshot[2 * kChannels + row] = __float2bfloat16_rn(p);
+                snapshot[row]                      = history[column][1];
+                snapshot[kChannelStride + row]     = history[column][2];
+                snapshot[2 * kChannelStride + row] = __float2bfloat16_rn(p);
             }
         }
     }
 };
+
+using GdnConvSnapshotColumnsOutput = GdnConvSnapshotColumnsOutputT<2048, 2048, 6144, 6144>;
 
 // Hands each fully reduced row to its output map's row store (every Q8 decode contraction finishes
 // a row in one thread), so the convolution issues all of a row's history loads before its first

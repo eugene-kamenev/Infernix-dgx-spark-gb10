@@ -37,7 +37,12 @@ from .sources.modelopt import (
 )
 from .sources.safetensors import SafetensorsSource, tensor_source
 
-ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
 _LAYER_KINDS = {
     "full_attention": "full_attention",
     "qwen_sparse_attention": "full_attention",
@@ -725,6 +730,7 @@ def build_model(
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
         overrides=resource_overrides,
+        model_family="qwen4_exp",
     )
     for component, resource_refs in refs.items():
         records[component]["resources"] = resource_refs

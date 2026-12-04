@@ -59,4 +59,23 @@ extern const Nvfp4LinearShape kNvfp4N2560K640;
 // Inkling 2 Mini DFlash2 drafter (block_scale_k16_m128x4_v1, A16Only).
 extern const Nvfp4LinearShape kNvfp4N13824K2304;
 extern const Nvfp4LinearShape kNvfp4N2304K6912;
+// Qwen4-35B-A3B dense W4 shapes (A16Only).
+extern const Nvfp4LinearShape kNvfp4N12288K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K4096;
+extern const Nvfp4LinearShape kNvfp4N9856K2048;
+extern const Nvfp4LinearShape kNvfp4N1024K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K512;
+extern const Nvfp4LinearShape kNvfp4N10240K2048;
+// Qwen4-35B-A3B [12288,2048] GDN projection: split rows [0,8192) -> qkv [8192,T], [8192,12288) -> z [4096,T].
+void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                                     cudaStream_t stream,
+                                     WorkspaceArena* workspace = nullptr);
+// Qwen4-35B-A3B [12288,2048] GDN projection with causal conv snapshot in its epilogue.
+void launch_nvfp4_n12288_k2048_conv_snapshot(const Tensor& x, const Weight& weight,
+                                             const Tensor& conv_weight, Tensor& conv_states,
+                                             const Tensor& initial_state_slots,
+                                             const Tensor& snapshot_base_slots, Tensor& query,
+                                             Tensor& key, Tensor& value, Tensor& z,
+                                             cudaStream_t stream,
+                                             WorkspaceArena* workspace = nullptr);
 } // namespace infernix::ops::detail

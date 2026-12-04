@@ -72,6 +72,83 @@ int check_negative_gate() {
     }
     return failures;
 }
+
+int check_qwen4_35b_shared() {
+    using namespace infernix;
+    namespace qw = test::quantized_weight;
+    if (test::cuda_unavailable()) return 0;
+    constexpr int rows = 1024, k = 2048, half = 512, max_tokens = 32;
+    int failures = 0;
+    for (const bool rht16 : {false, true}) {
+        auto packed = qw::make_patterned_weight(
+            QType::NVFP4, rows, k, rht16 ? 1851U : 1849U,
+            {.weight_scale_divisor = 0.125f, .input_scale_divisor = 3.5f});
+        if (rht16) { packed.weight.layout = QuantLayout::BlockScaleK16M128x4Rht16; }
+        std::vector<float> activation(static_cast<std::size_t>(k) * max_tokens);
+        std::vector<std::uint16_t> activation_bits(activation.size());
+        for (int t = 0; t < max_tokens; ++t) {
+            for (int c = 0; c < k; ++c) {
+                const float v = ((c + t * 7) % 13 - 6) * 0.125F + ((c % 64 == 0) ? 0.5F : 0.0F);
+                const auto b  = test::f32_to_bf16(v);
+                activation_bits[static_cast<std::size_t>(t) * k + c] = b;
+                activation[static_cast<std::size_t>(t) * k + c]      = test::bf16_to_f32(b);
+            }
+        }
+        test::GuardedDeviceBuffer d_w(packed.payload.size()), d_x(activation_bits.size() * 2);
+        d_w.copy_from_host(packed.payload.data(), packed.payload.size());
+        d_x.copy_from_host(activation_bits.data(), activation_bits.size() * 2);
+        const Weight weight = packed.device_weight(d_w.data());
+
+        for (const ops::LinearPolicy policy :
+             {ops::LinearPolicy::A16Only, ops::LinearPolicy::A16ColumnInvariant}) {
+            const std::size_t cap = ops::linear_swiglu_workspace_capacity_bytes(
+                weight.qtype, rows, k, policy, 1, max_tokens);
+            WorkspaceArena ws(std::max<std::size_t>(cap, 256));
+            std::vector<std::uint16_t> alone_col0;
+            for (int tokens : {1, 2, 4, 8, 9, 16, 17, 24, 32}) {
+                test::GuardedDeviceBuffer d_y(static_cast<std::size_t>(half) * tokens * 2);
+                Tensor x(d_x.data(), DType::BF16, {k, tokens});
+                Tensor y(d_y.data(), DType::BF16, {half, tokens});
+                ws.reset();
+                ws.reset_peak();
+                ops::linear_swiglu(x, weight, y, policy, ws, nullptr);
+                test::cuda_synchronize();
+                if (ws.used() != 0 || ws.peak_used() > cap) {
+                    std::cerr << "NVFP4 SwiGLU 35B workspace mismatch\n";
+                    ++failures;
+                }
+                std::vector<std::uint16_t> bits(static_cast<std::size_t>(half) * tokens);
+                d_y.copy_to_host(bits.data(), bits.size() * 2);
+                if (policy == ops::LinearPolicy::A16ColumnInvariant) {
+                    if (tokens == 1) {
+                        alone_col0 = bits;
+                    } else if (!std::equal(alone_col0.begin(), alone_col0.end(), bits.begin())) {
+                        std::cerr << "NVFP4 SwiGLU 35B invariant column-0 mismatch T=" << tokens << '\n';
+                        ++failures;
+                    }
+                }
+                std::vector<double> got(bits.size()), ref(bits.size());
+                for (int t = 0; t < tokens; ++t) {
+                    const float* x_t = activation.data() + static_cast<std::size_t>(t) * k;
+                    for (int r = 0; r < half; ++r) {
+                        const double g = qw::dot_fp64(packed, r, x_t, k);
+                        const double u = qw::dot_fp64(packed, r + half, x_t, k);
+                        const std::size_t idx = static_cast<std::size_t>(t) * half + r;
+                        got[idx]              = test::bf16_to_f32(bits[idx]);
+                        ref[idx]              = g / (1.0 + std::exp(-g)) * u;
+                    }
+                }
+                const std::string tag =
+                    std::string("NVFP4 SwiGLU 35B") + (rht16 ? " RHT16" : "") +
+                    (policy == ops::LinearPolicy::A16ColumnInvariant ? " inv" : "") +
+                    " T=" + std::to_string(tokens);
+                failures += d_y.verify_guards(tag);
+                failures += test::verify_reduction(tag, got, ref, {3.3e-3, 5.0e-3, 6.3e-3});
+            }
+        }
+    }
+    return failures;
+}
 } // namespace
 
 INFERNIX_OP_TEST(linear_swiglu_nvfp4) {
@@ -86,6 +163,7 @@ INFERNIX_OP_TEST(linear_swiglu_nvfp4) {
                                                         33,  48,  56,  64,  65,  96,  97,  112,
                                                         128, 129, 255, 256, 257, 512, 1024};
         int failures = check_negative_gate();
+        failures += check_qwen4_35b_shared();
         failures += run_profile("LinearSwiGLU NVFP4_A16",
                                 {QType::NVFP4, 34816, 5120, 17408, 1801U, ActivationCompute::A16},
                                 kA16Cases);

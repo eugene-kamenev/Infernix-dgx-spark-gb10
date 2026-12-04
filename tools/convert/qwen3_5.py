@@ -1001,6 +1001,7 @@ def build_model(
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
         overrides=resource_overrides,
+        model_family="qwen3_5",
     )
     for component, resource_refs in refs.items():
         records[component]["resources"] = resource_refs

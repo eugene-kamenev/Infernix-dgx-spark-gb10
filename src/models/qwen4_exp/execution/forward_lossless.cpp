@@ -552,7 +552,7 @@ std::size_t Forward::lossless_workspace_bytes(const TextConfig& c, std::int32_t 
     }
     const std::size_t moe = h * t * bf + c.moe.experts * t * bf + t * bf + k * t * 8 + t * 4 +
                             ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * t)) + h * k * t * bf +
-                            ops::moe_experts_workspace_bytes(ops::offloaded_moe::kFlashNextShape,
+                            ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
                                                              std::min<std::int32_t>(dim(c.moe.experts), dim(k * t)), dim(k * t),
                                                              dim(t), ops::offloaded_moe::ExpertActivation::kA16,
                                                              ops::offloaded_moe::WideA16::kLossless) +

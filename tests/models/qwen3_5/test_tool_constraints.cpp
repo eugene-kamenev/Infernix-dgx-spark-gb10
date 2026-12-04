@@ -266,10 +266,13 @@ void run() {
     require(!accepts(compiled, *fixed, call("\"2\"")), "integer coerced from string");
     require(!accepts(compiled, *fixed, "ordinary answer"), "required choice admitted text");
     require(accepts(compiled, *fixed, call("2") + "\n" + call("3")), "parallel calls rejected");
+    require(accepts(compiled, *fixed, call("2") + call("3")), "adjacent no-newline parallel calls rejected");
     required.parallel = false;
     auto single       = contract(schema({{"type", "integer"}}), true, required);
     require(!accepts(compiled, *single, call("2") + "\n" + call("3")),
             "single choice admitted second call");
+    require(!accepts(compiled, *single, call("2") + call("3")),
+            "single choice admitted second adjacent no-newline call");
     auto automatic = contract(schema({{"type", "string"}}), true);
     require(accepts(compiled, *automatic, "ordinary answer"), "auto rejected plain text");
     require(accepts(compiled, *automatic, "Calling.\n\n" + call("你好")),

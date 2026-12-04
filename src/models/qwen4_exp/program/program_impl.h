@@ -1686,6 +1686,7 @@ public:
                     .narrow_a16  = cpu_narrow_a16(),
                     .ggml_a8     = cpu_ggml_a8(),
                     .nvfp4_a8    = cpu_narrow_a16() == ops::offloaded_moe::NarrowA16::kA8,
+                    .shape       = parameters_.layers.front().moe.bank->shape(),
                     .records     = tier_.get(), // tier mode: SSD-only jobs read through the tier
                     // Reported when it happens; check_expert_error then stops the Engine with it.
                     .on_failure  = [this](const std::string& why) {

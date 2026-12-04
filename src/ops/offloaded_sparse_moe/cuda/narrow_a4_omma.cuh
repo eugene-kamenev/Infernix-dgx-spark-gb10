@@ -24,9 +24,11 @@ struct OmmaShape {
     static constexpr int kDownChunks     = G::kDownBlocks / 8;      // 5 stages x 8 units
     static constexpr int kDownWarpStageB = 8 * static_cast<int>(moe::kUnitBytes);      // 1,152 B
     static constexpr int kDownRgBytes    = G::kDownBlocks * static_cast<int>(moe::kUnitBytes); // 5,760 B
-    static constexpr int kHRowBytes      = 368; // 320 code B + 40 scale B, odd x 16 B -> 0 bank conflicts
+    static constexpr int kHCodeBytes     = moe::wide::A4Planes<G>::kHCodeBytes;
+    static constexpr int kHRowStride     = moe::wide::A4Planes<G>::kHTermStride;
+    static constexpr int kHRowBytes      = ((kHCodeBytes + G::kDownBlocks + 15) / 16) * 16;
     static_assert(G::kGateUpBlocks % 16 == 0 && G::kDownBlocks % 8 == 0 && G::kDownRowGroups % 4 == 0);
-    static_assert(moe::wide::kHRowStride >= kHRowBytes && moe::wide::kHCodeBytes == 320);
+    static_assert(kHRowStride >= kHRowBytes && kHRowBytes % 16 == 0);
 };
 
 __device__ __forceinline__ std::uint32_t omma_lds32(const std::uint8_t* p) {
@@ -232,14 +234,16 @@ struct DownOmmaShared {
     alignas(8) std::uint64_t mbar[2];
 };
 
+template <class G>
 __device__ __forceinline__ void omma_stage_xplane_chunk(const std::uint8_t* x_plane, int first_entry, int n_cols,
                                                         int chunk, OmmaXChunk& dst) {
+    using P       = moe::wide::A4Planes<G>;
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < 8 * n_cols) {
         const int col = tid >> 3;
         const int v   = tid & 7;
         const auto* src = reinterpret_cast<const uint4*>(
-            x_plane + static_cast<std::size_t>(first_entry + col) * moe::wide::kXRowBytes + 128 * chunk + 16 * v);
+            x_plane + static_cast<std::size_t>(first_entry + col) * P::kXRowBytes + 128 * chunk + 16 * v);
         const uint4 q                = __ldg(src);
         dst.codes[2 * v][col][0]     = q.x;
         dst.codes[2 * v][col][1]     = q.y;
@@ -248,8 +252,8 @@ __device__ __forceinline__ void omma_stage_xplane_chunk(const std::uint8_t* x_pl
     } else if (tid >= 64 && tid < 64 + n_cols) {
         const int col = tid - 64;
         const auto* src = reinterpret_cast<const uint4*>(
-            x_plane + static_cast<std::size_t>(first_entry + col) * moe::wide::kXRowBytes +
-            moe::wide::kXCodeBytes + 16 * chunk);
+            x_plane + static_cast<std::size_t>(first_entry + col) * P::kXRowBytes +
+            P::kXCodeBytes + 16 * chunk);
         const uint4 sc      = __ldg(src);
         dst.scales4[0][col] = sc.x;
         dst.scales4[1][col] = sc.y;
@@ -309,7 +313,7 @@ __device__ __forceinline__ void gate_up_omma_slice(GateUpOmmaShared<G>& sm, cons
             for (int i = 0; i < 4; ++i) { acc[i] = 0.0F; }
             issue_w(0, 0);
             if constexpr (UseXPlane) {
-                omma_stage_xplane_chunk(x_plane, first + c_base, n_cols, 0, sm.pipe.x[0]);
+                omma_stage_xplane_chunk<G>(x_plane, first + c_base, n_cols, 0, sm.pipe.x[0]);
             } else {
                 omma_quantize_x_chunk<G>(x, tok, live_col, 0, scales.input_gate, sm.pipe.x[0]);
             }
@@ -335,7 +339,7 @@ __device__ __forceinline__ void gate_up_omma_slice(GateUpOmmaShared<G>& sm, cons
                 }
                 if (ch + 1 < S::kGateUpChunks) {
                     if constexpr (UseXPlane) {
-                        omma_stage_xplane_chunk(x_plane, first + c_base, n_cols, ch + 1, sm.pipe.x[(ch + 1) & 1]);
+                        omma_stage_xplane_chunk<G>(x_plane, first + c_base, n_cols, ch + 1, sm.pipe.x[(ch + 1) & 1]);
                     } else {
                         omma_quantize_x_chunk<G>(x, tok, live_col, ch + 1, scales.input_gate, sm.pipe.x[(ch + 1) & 1]);
                     }
@@ -452,9 +456,9 @@ __device__ __forceinline__ void gate_up_omma_slice(GateUpOmmaShared<G>& sm, cons
             std::uint8_t sw = 0U;
             omma_quantize_a4_plane_from_f32(hv, amax, scales.input_down, low, high, sw);
             const int pos       = (slice & ~3) + moe::wide::plane_block(slice & 3);
-            std::uint8_t* h_row = h_base + static_cast<std::size_t>(first + c_base + tid) * moe::wide::kHRowStride;
+            std::uint8_t* h_row = h_base + static_cast<std::size_t>(first + c_base + tid) * S::kHRowStride;
             *reinterpret_cast<uint2*>(h_row + 8 * pos) = make_uint2(low, high);
-            h_row[moe::wide::kHCodeBytes + pos]        = sw;
+            h_row[S::kHCodeBytes + pos]                = sw;
         }
         if (c_base + 8 < count) {
             fence_reads_before_async_refill();
@@ -502,7 +506,7 @@ __device__ __forceinline__ void down_omma_tile_compute(DownOmmaShared<G>& sm, co
             const int k = i % kHVecs;
             ggml::tile::cp_async16(
                 sm.h[c] + 16 * k,
-                h_base + static_cast<std::size_t>(first + c_base + c) * moe::wide::kHRowStride + 16 * k, 16);
+                h_base + static_cast<std::size_t>(first + c_base + c) * S::kHRowStride + 16 * k, 16);
         }
         ggml::tile::cp_async_commit();
         stage_w(1, 1);
@@ -522,7 +526,7 @@ __device__ __forceinline__ void down_omma_tile_compute(DownOmmaShared<G>& sm, co
                 rg16_a_fragments_seq(wu + half * 4 * moe::kUnitBytes, group, t, a0, a1, a2, a3, sfa);
                 const std::uint32_t b0  = omma_lds32(h_row + 32 * k64 + 4 * t);
                 const std::uint32_t b1  = omma_lds32(h_row + 32 * k64 + 16 + 4 * t);
-                const std::uint32_t sfb = omma_lds32(h_row + moe::wide::kHCodeBytes + 4 * k64);
+                const std::uint32_t sfb = omma_lds32(h_row + S::kHCodeBytes + 4 * k64);
                 mma_nvfp4_e4m3(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1, sfa, sfb);
             }
             fence_reads_before_async_refill();
@@ -772,37 +776,45 @@ void launch_expert_pass_a4_omma(const bf16* x, const MoeDispatch& dispatch, cons
                                 const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                                 canon::A4Block* h_blocks, const moe::wide::ExpertsWorkspace& layout, int pass_index,
                                 bool use_xplane, bf16* outputs, cudaStream_t stream, PassPhase phase, PassPart part) {
-    using G                    = moe::FlashNextExperts;
-    using S                    = OmmaShape<G>;
-    auto* h_base               = reinterpret_cast<std::uint8_t*>(h_blocks);
-    const bool unstaged_direct = source.staging_slots == 0 && source.fetch.request == nullptr && phase == PassPhase::All;
-    if (use_xplane) {
-        const int persistent = persistent_omma_ctas();
+    const auto dispatch_geom = [&]<class G>() {
+        using S                    = OmmaShape<G>;
+        auto* h_base               = reinterpret_cast<std::uint8_t*>(h_blocks);
+        const bool unstaged_direct =
+            source.staging_slots == 0 && source.fetch.request == nullptr && phase == PassPhase::All;
+        if (use_xplane) {
+            const int persistent = persistent_omma_ctas();
+            if (part != PassPart::Down) {
+                CUDA_CHECK(pdl::launch_with(
+                    unstaged_direct ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
+                    {dim3(persistent), dim3(S::kThreads), 0, stream}, gate_up_omma_persistent_kernel<G>, x, dispatch,
+                    source, top_k, job_records, layout.narrow_jobs, layout.pass_narrow, pass_index, layout.x_plane,
+                    h_base));
+                check_launch("A4 OMMA gate/up xplane");
+            }
+            if (part == PassPart::GateUp) { return; }
+            const auto dep = part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic;
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent), dim3(S::kThreads), 0, stream},
+                                        down_omma_persistent_kernel<G>, dispatch, source, job_records,
+                                        layout.narrow_jobs, layout.pass_narrow, pass_index, h_base, outputs));
+            check_launch("A4 OMMA down xplane");
+            return;
+        }
         if (part != PassPart::Down) {
-            CUDA_CHECK(pdl::launch_with(unstaged_direct ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
-                                        {dim3(persistent), dim3(S::kThreads), 0, stream},
-                                        gate_up_omma_persistent_kernel<G>, x, dispatch, source, top_k, job_records,
-                                        layout.narrow_jobs, layout.pass_narrow, pass_index, layout.x_plane, h_base));
-            check_launch("A4 OMMA gate/up xplane");
+            const auto gu_dep = unstaged_direct ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized;
+            CUDA_CHECK(pdl::launch_with(gu_dep, {dim3(S::kGateUpSlices, jobs), dim3(S::kThreads), 0, stream},
+                                        gate_up_omma_kernel<G>, x, dispatch, source, top_k, job_records, flags, base,
+                                        h_base, phase));
+            check_launch("A4 OMMA gate/up");
         }
         if (part == PassPart::GateUp) { return; }
         const auto dep = part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic;
-        CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent), dim3(S::kThreads), 0, stream},
-                                    down_omma_persistent_kernel<G>, dispatch, source, job_records, layout.narrow_jobs,
-                                    layout.pass_narrow, pass_index, h_base, outputs));
-        check_launch("A4 OMMA down xplane");
-        return;
+        CUDA_CHECK(pdl::launch_with(dep, {dim3(S::kDownTiles, jobs), dim3(S::kThreads), 0, stream}, down_omma_kernel<G>,
+                                    dispatch, source, job_records, flags, base, h_base, outputs, phase));
+        check_launch("A4 OMMA down");
+    };
+    if (source.shape == moe::kQwen4_35BShape) {
+        dispatch_geom.template operator()<moe::Qwen4_35BExperts>();
+    } else {
+        dispatch_geom.template operator()<moe::FlashNextExperts>();
     }
-    if (part != PassPart::Down) {
-        const auto gu_dep = unstaged_direct ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized;
-        CUDA_CHECK(pdl::launch_with(gu_dep, {dim3(S::kGateUpSlices, jobs), dim3(S::kThreads), 0, stream},
-                                    gate_up_omma_kernel<G>, x, dispatch, source, top_k, job_records, flags, base,
-                                    h_base, phase));
-        check_launch("A4 OMMA gate/up");
-    }
-    if (part == PassPart::GateUp) { return; }
-    const auto dep = part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic;
-    CUDA_CHECK(pdl::launch_with(dep, {dim3(S::kDownTiles, jobs), dim3(S::kThreads), 0, stream}, down_omma_kernel<G>,
-                                dispatch, source, job_records, flags, base, h_base, outputs, phase));
-    check_launch("A4 OMMA down");
 }

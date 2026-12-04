@@ -339,6 +339,23 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
 
+    if (weight.qtype == QType::NVFP4 && weight.k == 2048) {
+        constexpr std::int32_t kHidden  = 2048;
+        constexpr std::int32_t kQkvRows = 8192;
+        constexpr std::int32_t kZRows   = 4096;
+        constexpr std::int32_t kRows    = kQkvRows + kZRows;
+        require_matrix(x, kHidden, cols, "x");
+        require_matrix(qkv, kQkvRows, cols, "qkv");
+        require_matrix(z, kZRows, cols, "z");
+        require_single_parent_nonoverlap(x, qkv, z);
+        detail::validate_nvfp4_weight(weight, "nvfp4 gdn_input_proj");
+        if (weight.n != kRows || weight.k != kHidden) {
+            throw std::invalid_argument("nvfp4 gdn_input_proj: unsupported weight shape");
+        }
+        detail::launch_nvfp4_n12288_k2048_split(x, weight, qkv, z, stream, workspace);
+        return;
+    }
+
     if (weight.qtype == QType::NVFP4 && weight.k == 2560) {
         constexpr std::int32_t kHidden  = 2560;
         constexpr std::int32_t kQkvRows = 10240;
@@ -893,6 +910,9 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
     }
     if (parent_qtype == QType::NVFP4) {
+        if (parent_rows == 12288 && input_rows == 2048) {
+            return static_cast<std::size_t>(max_tokens) * 2048U * sizeof(std::uint16_t);
+        }
         if (parent_rows == 16384 && input_rows == 2560 && !column_invariant(policy)) {
             const std::size_t pair =
                 max_tokens >= 52
@@ -1271,19 +1291,22 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   Tensor& value, Tensor& z, LinearRoutes routes,
                                   cudaStream_t stream, WorkspaceArena* workspace) {
     static constexpr char kOperation[] = "gdn_input_proj_conv_snapshot";
-    constexpr std::int32_t kHidden     = 2560;
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
     constexpr std::int32_t kMaxBatch   = 8;
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot: unsupported route set");
     }
+    const bool qwen4_35b = query_key_value_z_weight.qtype == QType::NVFP4 &&
+                           query_key_value_z_weight.k == 2048;
+    const std::int32_t kHidden    = qwen4_35b ? 2048 : 2560;
+    const std::int32_t kValueRows = qwen4_35b ? 4096 : 6144;
+    const std::int32_t kZRows     = qwen4_35b ? 4096 : 6144;
+    const std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
+    const std::int32_t kParentRows = kChannels + kZRows;
     if (query_key_value_z_weight.qtype == QType::NVFP4) {
         detail::validate_nvfp4_weight(query_key_value_z_weight, kOperation);
-        if (query_key_value_z_weight.n != 16384 || query_key_value_z_weight.k != kHidden) {
+        if (query_key_value_z_weight.n != kParentRows || query_key_value_z_weight.k != kHidden) {
             throw std::invalid_argument(std::string(kOperation) +
                                         ": invalid query/key/value/z weight");
         }
@@ -1327,6 +1350,12 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
     }
 
     const Tensor x_columns(x.data, x.dtype, {kHidden, batch});
+    if (qwen4_35b) {
+        detail::launch_nvfp4_n12288_k2048_conv_snapshot(
+            x_columns, parent, conv_weight, conv_states, initial_state_slots, snapshot_base_slots,
+            query, key, value, z, stream, workspace);
+        return;
+    }
     if (parent.qtype == QType::NVFP4) {
         detail::launch_nvfp4_n16384_k2560_conv_snapshot(
             x_columns, parent, conv_weight, conv_states, initial_state_slots, snapshot_base_slots,

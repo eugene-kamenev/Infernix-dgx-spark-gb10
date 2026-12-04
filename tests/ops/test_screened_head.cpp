@@ -1114,6 +1114,66 @@ INFERNIX_OP_TEST(screened_head) {
             logits_case(head, 505);
             compact_case(head, 509);
         }
+        {
+            // Qwen4-35B-A3B H = 2048 logits + compact verification against projection_fp32.
+            constexpr int kH2048 = 2048, kRows2048 = 4096, kValid2048 = 4000;
+            const auto q8_p = infernix::test::quantized_weight::make_patterned_weight(
+                QType::Q8_G32_FP16, kRows2048, kH2048, 601U);
+            const auto q2_p = infernix::test::quantized_weight::make_patterned_weight(
+                QType::Q2_G64_FP16, kRows2048, kH2048, 607U);
+            DeviceArray<std::uint8_t> d_q8(q8_p.payload), d_q2(q2_p.payload);
+            const Weight w_q8 = q8_p.device_weight(d_q8.p);
+            const Weight w_q2 = q2_p.device_weight(d_q2.p);
+            const infernix::ops::ScreenedHeadPolicy policy{.margin = 1000.0F, .rescored = 64};
+            WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(kRows2048, 4));
+            std::vector<std::uint16_t> hx(static_cast<std::size_t>(kH2048) * 4);
+            for (std::size_t i = 0; i < hx.size(); ++i) {
+                hx[i] = bf16_bits(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.1F);
+            }
+            DeviceArray<std::uint16_t> dx(hx);
+            const Tensor x(dx.p, DType::BF16, {kH2048, 4});
+            const auto exact = exact_logits(x, &w_q8, nullptr, kRows2048);
+
+            DeviceArray<float> d_logits(static_cast<std::size_t>(kRows2048) * 4);
+            Tensor logits(d_logits.p, DType::FP32, {kRows2048, 4});
+            infernix::ops::screened_head_logits(x, Tensor{}, w_q8, w_q2, kValid2048, policy, logits, work, nullptr);
+
+            DeviceArray<std::int32_t> d_ids(static_cast<std::size_t>(policy.rescored) * 4), d_cnt(4);
+            DeviceArray<float> d_clog(static_cast<std::size_t>(policy.rescored) * 4);
+            Tensor t_ids(d_ids.p, DType::I32, {policy.rescored, 4});
+            Tensor t_clog(d_clog.p, DType::FP32, {policy.rescored, 4});
+            Tensor t_cnt(d_cnt.p, DType::I32, {4});
+            infernix::ops::screened_head_compact(x, Tensor{}, w_q8, w_q2, kValid2048, policy, t_ids, t_clog, t_cnt,
+                                                 work, nullptr);
+            cuda(cudaDeviceSynchronize(), "screened_head H=2048");
+            const auto got_l = d_logits.host(), got_c = d_clog.host();
+            const auto got_id = d_ids.host(), got_cnt = d_cnt.host();
+            for (int c = 0; c < 4; ++c) {
+                long rescored = 0;
+                for (int r = 0; r < kRows2048; ++r) {
+                    rescored += std::memcmp(&got_l[static_cast<std::size_t>(c) * kRows2048 + r],
+                                            &exact[static_cast<std::size_t>(c) * kRows2048 + r], 4) == 0;
+                }
+                check(rescored == policy.rescored, "H=2048 logits rescored exactly 64 rows");
+                check(got_cnt[c] == policy.rescored, "H=2048 compact count equals rescored");
+                for (int i = 0; i < got_cnt[c]; ++i) {
+                    const std::size_t off = static_cast<std::size_t>(c) * policy.rescored + i;
+                    const float a = got_c[off];
+                    const float b = exact[static_cast<std::size_t>(c) * kRows2048 + got_id[off]];
+                    check(std::memcmp(&a, &b, 4) == 0, "H=2048 compact rescored logit equals exact head");
+                }
+            }
+            // Verify screened_head_screen_grid supports hidden=2048 across column buckets and rejects unsupported hidden.
+            for (const int col : {1, 8, 16, 24, 32}) {
+                const int g = infernix::ops::screened_head_screen_grid(kRows2048, col, kH2048);
+                check(g > 0 && g <= kRows2048 / 16, "screened_head_screen_grid(H=2048) positive and bounded");
+            }
+            bool bad_hidden_threw = false;
+            try {
+                (void)infernix::ops::screened_head_screen_grid(kRows2048, 1, 1024);
+            } catch (const std::invalid_argument&) { bad_hidden_threw = true; }
+            check(bad_hidden_threw, "screened_head_screen_grid rejects unsupported hidden");
+        }
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

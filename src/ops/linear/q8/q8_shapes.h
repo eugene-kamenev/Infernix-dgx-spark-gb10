@@ -51,6 +51,7 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n10240_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n10240_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n9856_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n14336_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n16384_k2560(std::int32_t tokens);

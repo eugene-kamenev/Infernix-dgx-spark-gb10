@@ -493,9 +493,9 @@ int main() {
                                   KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                   KvCacheStorage::Q4KeyVq2Value}) {
                 const bool measured = (dense == DenseKernels::Mxfp8 && !a4 && kv == KvCacheStorage::Int8Group64) ||
-                                      (dense == DenseKernels::Nvfp4 && a4);
+                                      dense == DenseKernels::Nvfp4;
                 failures += check(q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}) == measured,
-                                  "screened-lm-head is qualified on FP4-Local (INT8 KV) and W4Dense");
+                                  "screened-lm-head is qualified on FP4-Local (INT8 KV) and NVFP4 dense");
             }
         }
     }

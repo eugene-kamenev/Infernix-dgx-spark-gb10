@@ -50,7 +50,7 @@ struct Nmma16Shape {
 inline bool a16_nmma_call(const MoeExpertSource& source, int columns, const moe::wide::ExpertsWorkspace& layout) {
     return source.activation == moe::ExpertActivation::kA16 && !ggml_bank(source) &&
            source.narrow_a16 == moe::NarrowA16::kExact && source.wide_a16 != moe::WideA16::kLossless &&
-           source.wide_a16 != moe::WideA16::kA8 && source.shape == moe::kFlashNextShape &&
+           source.wide_a16 != moe::WideA16::kA8 && moe::registered_shape(source.shape) &&
            moe::wide::a16_nmma_columns(columns) && layout.x_limbs != nullptr && layout.job_ctas != nullptr &&
            layout.x_acts == nullptr;
 }
@@ -368,12 +368,14 @@ __global__ void __launch_bounds__(kNmma16Threads) down_nmma16_kernel(Nmma16Args 
 }
 
 // Encodes the call's x and clears its jobs' gate/up CTA counts (once per call, before its passes).
-void launch_prepare_a16_nmma(const Tensor& x, int max_jobs, const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
-    using G = moe::FlashNextExperts;
+void launch_prepare_a16_nmma(const Tensor& x, moe::ExpertShape shape, int max_jobs,
+                             const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
     const int columns = static_cast<int>(x.ne[1]);
-    a16_nmma_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), G::kHidden / 16, 0, stream>>>(
-        static_cast<const std::uint16_t*>(x.data), columns, layout.x_limbs, layout.x_emax, layout.job_ctas, max_jobs);
-    check_launch("A16 tensor-core prepare");
+    moe::with_expert_geometry(shape, [&]<class G>() {
+        a16_nmma_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), G::kHidden / 16, 0, stream>>>(
+            static_cast<const std::uint16_t*>(x.data), columns, layout.x_limbs, layout.x_emax, layout.job_ctas, max_jobs);
+        check_launch("A16 tensor-core prepare");
+    });
 }
 
 // One pass of the tensor-core narrow kernels: a gate/up CTA per kNmma16Warps row groups and a down CTA per
@@ -382,21 +384,22 @@ void launch_expert_pass_a16_nmma(int columns, const MoeDispatch& dispatch, const
                                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                                  const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
                                  PassPhase phase, PassPart part) {
-    using G = moe::FlashNextExperts;
-    using S = Nmma16Shape<G>;
-    const Nmma16Args args{layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, flags, base,
-                          layout.h_rows, layout.h_emax, layout.job_ctas, outputs, phase};
-    if (part != PassPart::Down) {
-        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(S::kGateUpCtas, jobs), dim3(kNmma16Threads), 0, stream},
-                                    gate_up_nmma16_kernel<G>, args));
-        check_launch("A16 tensor-core gate/up");
-    }
-    if (part == PassPart::GateUp) { return; }
-    // A job has at most min(columns, kMaxColumns) columns, so the down CTAs' h rows are sized by the call.
-    const std::size_t down_bytes = nmma16_down_shared_bytes<G>(std::min(columns, moe::kMaxColumns));
-    // A programmatic dependent of the gate/up pass in captured graphs (down_kernel's PDL contract).
-    CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
-                                {dim3(S::kDownCtas, jobs), dim3(kNmma16Threads), down_bytes, stream},
-                                down_nmma16_kernel<G>, args));
-    check_launch("A16 tensor-core down");
+    moe::with_expert_geometry(source.shape, [&]<class G>() {
+        using S = Nmma16Shape<G>;
+        const Nmma16Args args{layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, flags, base,
+                              layout.h_rows, layout.h_emax, layout.job_ctas, outputs, phase};
+        if (part != PassPart::Down) {
+            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(S::kGateUpCtas, jobs), dim3(kNmma16Threads), 0, stream},
+                                        gate_up_nmma16_kernel<G>, args));
+            check_launch("A16 tensor-core gate/up");
+        }
+        if (part == PassPart::GateUp) { return; }
+        // A job has at most min(columns, kMaxColumns) columns, so the down CTAs' h rows are sized by the call.
+        const std::size_t down_bytes = nmma16_down_shared_bytes<G>(std::min(columns, moe::kMaxColumns));
+        // A programmatic dependent of the gate/up pass in captured graphs (down_kernel's PDL contract).
+        CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
+                                    {dim3(S::kDownCtas, jobs), dim3(kNmma16Threads), down_bytes, stream},
+                                    down_nmma16_kernel<G>, args));
+        check_launch("A16 tensor-core down");
+    });
 }

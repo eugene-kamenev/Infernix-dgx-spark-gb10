@@ -169,9 +169,11 @@ void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
 void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out, WorkspaceArena& work,
                    cudaStream_t s, ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
     // Q8 (Dense8) / Q4 (W4Dense) at every width; BF16 (the bit-exact artifact) on its register-streamed route at decode
-    // and verification widths, the tuned GEMM then SwiGLU beyond.
-    if (gate_up.weight.qtype == QType::Q8_G32_FP16 || gate_up.weight.qtype == QType::Q4_G64_FP16 ||
-        (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16)) {
+    // and verification widths, the tuned GEMM then SwiGLU beyond; NVFP4 on Qwen4-35B's [1024, 2048] at <= 32 tokens.
+    if ((x.ne[0] == 2560 && out.ne[0] == 640 &&
+         (gate_up.weight.qtype == QType::Q8_G32_FP16 || gate_up.weight.qtype == QType::Q4_G64_FP16 ||
+          (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) ||
+        (x.ne[0] == 2048 && out.ne[0] == 512 && gate_up.weight.qtype == QType::NVFP4 && x.ne[1] <= 32)) {
         ops::linear_swiglu(x, gate_up.weight, out, gate_up.policy, work, s, routes);
         return;
     }
@@ -273,7 +275,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
-    bytes += h * k * t * bf + ops::moe_experts_workspace_bytes(ops::offloaded_moe::kFlashNextShape, dim(c.moe.experts), dim(k * t), std::max(columns, 1),
+    bytes += h * k * t * bf + ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)}, dim(c.moe.experts), dim(k * t), std::max(columns, 1),
                                                                expert_activation(c), wide_a16);
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
     // Linear and GDN scratch (chunked recurrence), plus alignment slack per allocation.
@@ -559,7 +561,7 @@ std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t colum
     const std::size_t h = c.hidden_size, k = c.moe.top_k;
     std::size_t bytes = (c.moe.experts + 1) * t * 4 + k * t * 8 + t * 4; // router logits, routing
     bytes += ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * t));
-    bytes += h * k * t * 2 + ops::moe_experts_workspace_bytes(ops::offloaded_moe::kFlashNextShape, dim(c.moe.experts), dim(k * t), std::max(columns, 1),
+    bytes += h * k * t * 2 + ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)}, dim(c.moe.experts), dim(k * t), std::max(columns, 1),
                                                              expert_activation(c), wide_a16);
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * 2 * 3 + h * t * 2 * 2; // shared expert, y
     if (c.ggml_weights) { // the shared expert's projections encode their inputs
@@ -833,7 +835,9 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     const bool decode     = batch.verify == nullptr && batch.width <= 1;
     const bool fused_conv =
         fast_.gdn_conv_fused && decode &&
-        (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4);
+        ((H == 2560 && C + VW == 16384 &&
+          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4)) ||
+         (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4));
     Tensor qkv;
     if (!fused_conv) { qkv = batch.verify != nullptr ? records.conv.view({C, T}) : work_.alloc(DType::BF16, {C, T}); }
     Tensor z  = work_.alloc(DType::BF16, {VW, T});
@@ -868,9 +872,11 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
             const std::int32_t bounds[] = {0, C, C + VW};
             Tensor* parts[]             = {&qkv, &z};
             project_ggml_split(x, p.projection.ggml, bounds, parts, work_, s, dense_routes());
-        } else if (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
-                   p.projection.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 ||
-                   p.projection.weight.qtype == QType::NVFP4) {
+        } else if ((H == 2560 && C + VW == 16384 &&
+                    (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
+                     p.projection.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 ||
+                     p.projection.weight.qtype == QType::NVFP4)) ||
+                   (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4)) {
             // Q8 (Dense8), MXFP8 (FP4-Local) and NVFP4 (W4Dense): the projection writes q/k/v and z
             // to their destinations itself.
             ops::gdn_input_proj(x, p.projection.weight, qkv, z, p.projection.policy, work_, s, dense_routes());
@@ -1540,6 +1546,7 @@ ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,
                                 .cpu           = experts_.cpu.empty() ? ops::MoeCpuChannel{} : experts_.cpu.at(layer)};
+    source.shape = p.bank->shape();
     if (!experts_.host_tables.empty()) {
         source.host_records = nullptr; // the banks hold no records in tier mode
         source.host_table   = experts_.host_tables.at(layer);

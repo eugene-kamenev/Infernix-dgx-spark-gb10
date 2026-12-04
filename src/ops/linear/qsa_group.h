@@ -16,7 +16,8 @@
 namespace infernix::ops::detail {
 
 // The segments' rows: query, gate, key, value, index query, index key.
-inline constexpr std::int32_t kQsaGroupRows[kQsaGroupSegments] = {6144, 6144, 512, 512, 512, 128};
+inline constexpr std::int32_t kQsaGroupRows[kQsaGroupSegments]        = {6144, 6144, 512, 512, 512, 128};
+inline constexpr std::int32_t kQsaGroupRows35B[kQsaGroupSegments]     = {4096, 4096, 512, 512, 512, 128};
 
 struct QsaGroupParts {
     __nv_bfloat16* data[kQsaGroupSegments];
@@ -26,6 +27,9 @@ struct QsaGroupParts {
 // (needs `workspace`).
 void q8_qsa_group(const Tensor& x, const Weight& w, const QsaGroupParts& parts, LinearRoutes routes,
                   WorkspaceArena* workspace, cudaStream_t stream);
+// Q8 (Dense8 / FastQ-RHT16 Qwen4-35B-A3B): the tuned Q8 routes of [9856,2048].
+void q8_qsa_group_n9856_k2048(const Tensor& x, const Weight& w, const QsaGroupParts& parts,
+                              LinearRoutes routes, WorkspaceArena* workspace, cudaStream_t stream);
 // The f16-accumulate route of q8_qsa_group (ops/linear/q8/q8_f16acc.cu).
 void q8_qsa_group_f16acc(const Tensor& x, const Weight& w, const QsaGroupParts& parts, WorkspaceArena& workspace,
                          cudaStream_t stream);
