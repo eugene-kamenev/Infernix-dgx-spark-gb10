@@ -15,6 +15,7 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | Model | Architecture | Artifact / Download | Notes |
 |---|---|---|---|
 | **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
+| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
 
@@ -52,10 +53,11 @@ Start the server with any `.infernix` artifact:
   --host 0.0.0.0 --port 8000
 ```
 
-Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) preset via [`tools/run_server.sh`](tools/run_server.sh):
+Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`) preset via [`tools/run_server.sh`](tools/run_server.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
 
 ```bash
 ./tools/run_server.sh fastq
+./tools/run_qwen4_35b.sh
 ```
 
 See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`, `--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and `INFERNIX_DRAFT_EXPERT_PRUNE`.
