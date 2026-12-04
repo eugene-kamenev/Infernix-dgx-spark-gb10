@@ -240,7 +240,7 @@ std::vector<std::uint16_t> run(moe::CpuIsa isa, const Expert& e, const std::vect
 
 void test_isa_equality() {
     std::mt19937 rng(42);
-    for (moe::CpuIsa isa : {moe::CpuIsa::kNeon}) {
+    for (moe::CpuIsa isa : {moe::CpuIsa::kNeon, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
         std::printf("CPU ISA %-12s %s\n", moe::cpu_isa_name(isa), moe::cpu_isa_supported(isa) ? "tested" : "not supported on this host (skipped)");
     }
     for (int trial = 0; trial < 4; ++trial) {
@@ -248,7 +248,7 @@ void test_isa_equality() {
         for (int ncols = 1; ncols <= moe::kMaxColumns; ++ncols) {
             const auto x   = random_activations(rng, ncols);
             const auto ref = run(moe::CpuIsa::kScalar, e, x, ncols);
-            for (moe::CpuIsa isa : {moe::CpuIsa::kNeon}) {
+            for (moe::CpuIsa isa : {moe::CpuIsa::kNeon, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
                 if (!moe::cpu_isa_supported(isa)) { continue; }
                 check(run(isa, e, x, ncols) == ref, "ISA output bit-identical to the scalar reference");
             }
@@ -388,7 +388,7 @@ std::uint64_t golden_hash(moe::CpuIsa isa, int ncols) {
 void test_golden() {
     using fixtures::kGolden1;
     using fixtures::kGolden4;
-    for (moe::CpuIsa isa : {moe::CpuIsa::kScalar, moe::CpuIsa::kNeon}) {
+    for (moe::CpuIsa isa : {moe::CpuIsa::kScalar, moe::CpuIsa::kNeon, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
         if (!moe::cpu_isa_supported(isa)) { continue; }
         const std::uint64_t h1 = golden_hash(isa, 1), h4 = golden_hash(isa, 4);
         if (h1 != kGolden1 || h4 != kGolden4) {

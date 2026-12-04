@@ -159,7 +159,8 @@ enum class NarrowA16 : std::uint8_t { kExact, kA4Residual, kA8 };
 // the gate and up rows when every expert's two scales are equal, else one per scale (kA4SeparateUp).
 enum class LosslessExpertDesign : std::uint8_t { kNone, kA4, kA4SeparateUp };
 
-enum class CpuIsa { kScalar, kNeon };
+// kNeon runs on AArch64 (GB10); the AVX levels on x86-64 (e.g. an RTX 5090 host).
+enum class CpuIsa { kScalar, kNeon, kAvx2, kAvxVnni, kAvx512Vnni };
 
 const char* cpu_isa_name(CpuIsa isa);
 bool cpu_isa_supported(CpuIsa isa);

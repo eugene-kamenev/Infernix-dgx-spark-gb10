@@ -170,7 +170,7 @@ void run(QType gu, QType down, std::mt19937& rng) {
     x[static_cast<std::size_t>(7) * H + 123] = 0x7F80; // +inf: column 7's outputs are NaN
     std::vector<std::vector<std::uint16_t>> expected;
     for (int c = 0; c < moe::kMaxColumns; ++c) { expected.push_back(oracle(record.data(), f, x.data() + static_cast<std::size_t>(c) * H)); }
-    const moe::CpuIsa isas[] = {moe::CpuIsa::kScalar, moe::CpuIsa::kNeon};
+    const moe::CpuIsa isas[] = {moe::CpuIsa::kScalar, moe::CpuIsa::kNeon, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni};
     for (const auto isa : isas) {
         if (!moe::cpu_isa_supported(isa) || (!g_only_isa.empty() && g_only_isa != moe::cpu_isa_name(isa))) { continue; }
         for (const int ncols : {1, 2, 3, 5, 8}) {
@@ -383,7 +383,7 @@ void columns() {
         std::normal_distribution<float> normal(0.0F, 1.0F);
         for (auto& v : x) { v = bf16(normal(rng)); }
         std::vector<std::uint16_t> y(static_cast<std::size_t>(H) * moe::kMaxColumns);
-        for (const auto isa : {moe::CpuIsa::kNeon}) {
+        for (const auto isa : {moe::CpuIsa::kNeon, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
             if (!moe::cpu_isa_supported(isa)) { continue; }
             for (int ncols = 1; ncols <= moe::kMaxColumns; ++ncols) {
                 const std::uint16_t* xp[moe::kMaxColumns];

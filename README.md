@@ -65,7 +65,9 @@ See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](do
 ### RTX 5090 (`sm_120a`, x86-64)
 
 The same sources build and run on a single GeForce RTX 5090 (32 GB). Kernels and route tables are
-tuned on GB10; nothing 5090-specific is retuned. Ubuntu 26.04 `x86_64`, CUDA 13.4:
+the GB10 ones: a cold-cache sweep found faster bit-exact 5090 routes for a few Qwen4 projections, but
+they lost 3.5% in end-to-end decode, so they are not used. CPU experts take the AVX2 / AVX-VNNI /
+AVX-512 VNNI routes on x86-64 hosts. Ubuntu 26.04 `x86_64`, CUDA 13.4:
 
 ```bash
 sudo apt-get install -y libjpeg-turbo8-dev   # the repository pins the aarch64 libjpeg-turbo only

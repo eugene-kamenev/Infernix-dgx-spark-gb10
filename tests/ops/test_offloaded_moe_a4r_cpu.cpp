@@ -52,7 +52,7 @@ void check(bool ok, const char* what) {
 }
 
 constexpr int kTerms = canon::kA4ResidualTerms;
-constexpr moe::CpuIsa kIsas[] = {moe::CpuIsa::kScalar, moe::CpuIsa::kNeon};
+constexpr moe::CpuIsa kIsas[] = {moe::CpuIsa::kScalar, moe::CpuIsa::kNeon, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni};
 
 // ---------------------------------------------------------------------------- E1 encoding
 
