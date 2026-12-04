@@ -3892,6 +3892,9 @@ private:
                         break;
                     }
                 }
+                if (failure == runtime::PendingRowFailure::None && runtime::testing::take_nonfinite_fault()) {
+                    failure = runtime::PendingRowFailure::NonFiniteLogits;
+                }
             }
             const std::int32_t kept = std::min(a, licensed - 1);
             if (failure == runtime::PendingRowFailure::None && (dead[r] & ((std::uint64_t{2} << kept) - 1U)) != 0) {
@@ -4120,7 +4123,6 @@ private:
     void run_sparse_accept(std::int32_t k, bool block_ver) { run_sparse_accept_row(0, 0, 0, k, block_ver); }
 
     void finish_sparse_verify(std::int32_t columns) {
-        (void)columns;
         const auto wait = Clock::now();
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         wait_ns_ += elapsed_ns(wait);
@@ -4128,8 +4130,10 @@ private:
         if (unpackable_.p != nullptr) {
             CUDA_CHECK(cudaMemcpy(unpackable_seen_.data(), unpackable_.p, 4 * kMaximumConcurrency, cudaMemcpyDeviceToHost));
         }
-        const bool nonfinite = nonfinite_[0] != 0 || runtime::testing::take_nonfinite_fault();
-        failures_[0]         = nonfinite ? runtime::PendingRowFailure::NonFiniteLogits : runtime::PendingRowFailure::None;
+        if (columns > 0) {
+            const bool nonfinite = nonfinite_[0] != 0 || runtime::testing::take_nonfinite_fault();
+            failures_[0]         = nonfinite ? runtime::PendingRowFailure::NonFiniteLogits : runtime::PendingRowFailure::None;
+        }
     }
 
     DecodeGraphExecutable& sparse_verify_graph(std::uint32_t lane, std::int32_t k, bool block_ver) {
