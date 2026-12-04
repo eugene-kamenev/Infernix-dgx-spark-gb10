@@ -682,7 +682,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
             vram.integrated ? std::max<std::uint64_t>(headroom, options.ram_free_bytes) + host_tier : headroom;
         // Engine::plan: the memory a start reads after its weights, so the largest context and the pool are the start's.
         const std::uint64_t sizing_after =
-            planned_free_after_weights(kv_sizing_bytes(vram, automatic, static_cast<std::size_t>(effective_headroom), 0),
+            planned_free_after_weights(inkling2_kv_fit_bytes(vram, automatic, effective_headroom, 0, 0),
                                        plan.device_bytes(), adapter_bytes);
         const auto* vision_host        = plan.vision_host() ? &*plan.vision_host() : nullptr;
         planned->max_context =
@@ -722,7 +722,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         if (used > free_now) {
             plan_refuse(*planned, "the weights, KV cache and workspaces need " + std::to_string(used >> 20U) +
                                       " MiB with the display headroom, and " + std::to_string(free_now >> 20U) +
-                                      " MiB of VRAM is allocatable (free plus reclaimable cache)");
+                                      (vram.integrated ? " MiB of VRAM is allocatable (free plus reclaimable cache)"
+                                                       : " MiB of VRAM is free"));
         }
         planned->ram.planned_bytes      = pinned + host_tier;
         const std::uint64_t spare       = host.available_physical > options.ram_free_bytes
@@ -802,8 +803,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                 std::to_string(sized.kv / mib) + " MiB), the lanes' state and the workspaces need " +
                 std::to_string((sized.fixed_bytes() + effective_headroom) / mib) + " MiB with the display headroom beside the " +
                 "weights, and " + std::to_string(free_now / mib) +
-                " MiB of VRAM is allocatable (free plus reclaimable cache): lower --max-context or --kv-capacity " +
-                "(--max-context auto takes the largest that fits)");
+                (now.integrated ? " MiB of VRAM is allocatable (free plus reclaimable cache)" : " MiB of VRAM is free") +
+                ": lower --max-context or --kv-capacity (--max-context auto takes the largest that fits)");
         }
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         const std::uint64_t cached = sized.kv_pages - 1U > models::inkling2::pages_per_lane(options.max_context)

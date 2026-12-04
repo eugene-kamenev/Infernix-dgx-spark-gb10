@@ -57,6 +57,13 @@ int main() {
                       "an integrated GPU's explicit fit does not count the reclaimable cache");
     failures += check(runtime::inkling2_kv_fit_bytes(uma, true, headroom, 0, 0) == 44 * gib,
                       "an integrated GPU's automatic fit does not count the reclaimable cache");
+    // Engine::plan sizing_after on unified memory (where MemFree < weights while MemFree + reclaimable > weights):
+    // sizing via inkling2_kv_fit_bytes retains the reclaimable pool, matching actual startup.
+    const std::uint64_t uma_weights = 20 * gib;
+    failures += check(runtime::planned_free_after_weights(
+                          runtime::inkling2_kv_fit_bytes(uma, true, headroom, 0, 0), uma_weights, adapters) ==
+                          44 * gib - uma_weights - adapters,
+                      "Engine::plan sizing_after on integrated GPU did not count the reclaimable cache");
     // The reclaimable term is a unified-memory fact: a discrete device's fit is free device memory.
     VramSnapshot discrete = vram;
     discrete.integrated   = false;
