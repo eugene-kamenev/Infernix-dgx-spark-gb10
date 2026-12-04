@@ -166,18 +166,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // staged, and the kernels read records straight from their final home.
     const bool integrated = open_vram_budget_source(device.device)->query().integrated;
     bool device_experts   = integrated; // the default: on-device experts exactly where they pay
-    if (const char* env = std::getenv("INFERNIX_EXPERTS_ON_GPU")) {
-        if (std::atoi(env) == 0) { // explicit opt-out -> the legacy pinned-host path
+    const char* experts_env = std::getenv("INFERNIX_EXPERTS_ON_GPU");
+    if (experts_env != nullptr) {
+        if (std::atoi(experts_env) == 0) { // explicit opt-out -> the legacy pinned-host path
             device_experts = false;
             report(options, DiagnosticLevel::Info,
                    "INFERNIX_EXPERTS_ON_GPU=0: using the pinned-host expert path");
-        } else if (!integrated) { // forced on where it cannot apply
-            throw std::runtime_error("INFERNIX_EXPERTS_ON_GPU=1 needs an integrated (unified-memory) GPU");
+        } else { // explicit opt-in, honoured on a discrete GPU too (the load fails if VRAM is short)
+            device_experts = true;
         }
-    }
-    if (device_experts && options.enable_vision && options.vision_offload == VisionOffload::On) {
-        report(options, DiagnosticLevel::Info,
-               "experts-on-GPU keeps vision weights on device instead of offloading them");
     }
     const auto qwen4_load = [&](bool stream_experts) {
         auto load           = models::load_options(options, models::Architecture::Qwen4Exp);
@@ -190,6 +187,31 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         return load;
     };
+    // A discrete GPU (RTX 5090, 32 GiB) with no explicit choice: when every routed expert fits in
+    // VRAM beside the dense weights with kDiscreteExpertReserve left for the KV cache, activations and
+    // CUDA graphs, upload them like GB10 does (Qwen4-35B-A3B: 4.2 + 16.9 GiB). Otherwise keep the
+    // pinned-host banks with their VRAM expert cache, which models larger than VRAM need.
+    if (!integrated && experts_env == nullptr) {
+        constexpr std::uint64_t kDiscreteExpertReserve = 4ULL << 30;
+        const auto probe              = models::qwen4_exp::plan_load(reader, qwen4_load(false));
+        const std::uint64_t resident  = probe.device_bytes() + probe.pinned_expert_bytes();
+        const std::uint64_t free_vram = open_vram_budget_source(device.device)->query().device_free;
+        const auto gib = [](std::uint64_t bytes) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%.1f GiB", static_cast<double>(bytes) / double(1ULL << 30));
+            return std::string(text);
+        };
+        if (resident + kDiscreteExpertReserve <= free_vram) {
+            device_experts = true;
+            report(options, DiagnosticLevel::Info,
+                   "experts-on-GPU: dense weights and every routed expert (" + gib(resident) + ") fit in " +
+                       gib(free_vram) + " of free VRAM (INFERNIX_EXPERTS_ON_GPU=0 keeps them in host memory)");
+        }
+    }
+    if (device_experts && options.enable_vision && options.vision_offload == VisionOffload::On) {
+        report(options, DiagnosticLevel::Info,
+               "experts-on-GPU keeps vision weights on device instead of offloading them");
+    }
     auto plan = models::qwen4_exp::plan_load(reader, qwen4_load(false));
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.

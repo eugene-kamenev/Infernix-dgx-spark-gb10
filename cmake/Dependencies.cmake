@@ -20,19 +20,21 @@ set(INFERNIX_FFMPEG_TARGET PkgConfig::FFMPEG)
 # with a host libjpeg. FFmpeg still needs the system libjpeg.so.8 at runtime, which stays separate.
 set(INFERNIX_LIBJPEG_ROOT "${PROJECT_SOURCE_DIR}/third_party/libjpeg-turbo/usr")
 set(INFERNIX_LIBJPEG_LIBDIR "${INFERNIX_LIBJPEG_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
-if(NOT EXISTS "${INFERNIX_LIBJPEG_LIBDIR}/libjpeg.a")
-  message(FATAL_ERROR
-    "Repository-pinned libjpeg-turbo is incomplete: expected "
-    "'${INFERNIX_LIBJPEG_ROOT}/include/jpeglib.h' and "
-    "'${INFERNIX_LIBJPEG_LIBDIR}/libjpeg.a' (host library architecture "
-    "'${CMAKE_LIBRARY_ARCHITECTURE}'). Restore third_party/libjpeg-turbo from git; "
-    "it is version-controlled, not a generated or installed dependency.")
+if(EXISTS "${INFERNIX_LIBJPEG_LIBDIR}/libjpeg.a")
+  # Seeded before find_package so FindJPEG adopts the pinned copy instead of searching the host,
+  # and forced so a stale or host-derived cache entry from an earlier configure cannot win.
+  set(JPEG_INCLUDE_DIR "${INFERNIX_LIBJPEG_ROOT}/include" CACHE PATH "" FORCE)
+  set(JPEG_LIBRARY_RELEASE "${INFERNIX_LIBJPEG_LIBDIR}/libjpeg.a" CACHE FILEPATH "" FORCE)
+  find_package(JPEG REQUIRED)
+else()
+  # The repository pins the aarch64 archive only. On other hosts (x86-64 with an RTX 5090) the
+  # distribution's libjpeg-turbo is used: install libjpeg-turbo8-dev (2.1.5 on Ubuntu matches the pin).
+  message(STATUS "No pinned libjpeg-turbo for '${CMAKE_LIBRARY_ARCHITECTURE}'; using the host libjpeg")
+  find_package(JPEG REQUIRED)
+  if(JPEG_VERSION AND NOT JPEG_VERSION VERSION_EQUAL 80)
+    message(WARNING "Host libjpeg reports API version ${JPEG_VERSION}; the pinned copy is libjpeg-turbo 2.1.5 (API 80)")
+  endif()
 endif()
-# Seeded before find_package so FindJPEG adopts the pinned copy instead of searching the host,
-# and forced so a stale or host-derived cache entry from an earlier configure cannot win.
-set(JPEG_INCLUDE_DIR "${INFERNIX_LIBJPEG_ROOT}/include" CACHE PATH "" FORCE)
-set(JPEG_LIBRARY_RELEASE "${INFERNIX_LIBJPEG_LIBDIR}/libjpeg.a" CACHE FILEPATH "" FORCE)
-find_package(JPEG REQUIRED)
 
 # Repository-pinned header dependencies. No configure-time downloads.
 add_library(infernix::json INTERFACE IMPORTED GLOBAL)

@@ -9,7 +9,9 @@
 
 #include <sys/auxv.h>
 
-#define INFERNIX_MOE_NEON 1
+#if defined(INFERNIX_CPU_NEON)
+#    define INFERNIX_MOE_NEON 1
+#endif
 
 namespace infernix::ops::offloaded_moe {
 namespace {

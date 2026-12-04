@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.28)
 
 # Architecture configuration:
-# DGX Spark (NVIDIA GB10, compute capability 12.1): target sm_121a.
+# DGX Spark (NVIDIA GB10, compute capability 12.1): target sm_121a (the default).
+# GeForce RTX 5090 (GB202, compute capability 12.0): configure with -DCMAKE_CUDA_ARCHITECTURES=120a.
+# The kernels are tuned on GB10; sm_120a builds the same sources and is verified on an RTX 5090.
 # Warp-specialized kernels use setmaxnreg, so the family-specific 'a' suffix is required.
 # Plain 121 / 121-real (recommended by the DGX Spark porting guide) is normalized to 121a so
 # PTXAS enables setmaxnreg.
@@ -15,10 +17,15 @@ if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(121|121-real)$")
   set(CMAKE_CUDA_ARCHITECTURES 121a CACHE STRING "CUDA architectures to build" FORCE)
 endif()
 
-# Validate that the requested architecture is DGX Spark (121a)
-if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^121a$")
+if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(120|120-real)$")
+  message(STATUS "Normalizing CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} to 120a (RTX 5090)")
+  set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build" FORCE)
+endif()
+
+# Validate that the requested architecture is DGX Spark (121a) or RTX 5090 (120a)
+if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^12[01]a$")
   message(FATAL_ERROR
-    "Infernix supports CMAKE_CUDA_ARCHITECTURES=121a (GB10 / DGX Spark); got "
+    "Infernix supports CMAKE_CUDA_ARCHITECTURES=121a (GB10 / DGX Spark) or 120a (RTX 5090); got "
     "'${CMAKE_CUDA_ARCHITECTURES}'")
 endif()
 

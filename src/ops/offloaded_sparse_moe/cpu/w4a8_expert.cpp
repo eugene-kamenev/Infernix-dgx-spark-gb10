@@ -13,10 +13,9 @@
 
 #include <sys/auxv.h>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#    include <immintrin.h>
-#    define INFERNIX_MOE_X86 1
-#elif defined(__aarch64__) || defined(_M_ARM64)
+// INFERNIX_MOE_X86 stays undefined: the AVX routes below predate the {kScalar, kNeon} CpuIsa, so
+// x86-64 hosts take the exact scalar route like the other CPU experts.
+#if defined(__aarch64__) || defined(_M_ARM64)
 #    define INFERNIX_MOE_NEON 1
 #endif
 
