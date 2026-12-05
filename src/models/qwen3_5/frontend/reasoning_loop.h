@@ -5,8 +5,10 @@
 // verification pass, a recap, a list of cases, over and over. Token penalties do not see it (each
 // pass varies a little), so the measure works on words and long passages: the share of the most
 // recent words that sit inside a 12-word passage seen at least three times in the recent history.
-// That is Strata's measure (its #728 recovery), which also fixes the thresholds below; the
-// literature's looping criterion (a 30-gram repeated 20 times) only fires far later.
+// That is Strata's measure (its #728 recovery), tightened from 12 words / 25% / 512-token checks to
+// 8 words / 15% / 256-token checks (2026-12-05): a Qwen4 reasoning stream that recaps shorter passages
+// fires earlier, while varied prose stays well below the coverage. The literature's looping criterion
+// (a 30-gram repeated 20 times) only fires far later.
 // A loop can also be written as a single long word, which no word measure can see: Strata's #1753
 // reads a periodic tail as full coverage, and periodic_tail below does the same.
 
@@ -19,12 +21,12 @@
 
 namespace infernix::models::qwen3_5 {
 
-inline constexpr std::uint32_t kLoopCheckTokens   = 512;   // reasoning tokens between two checks
-inline constexpr std::size_t kLoopPassageWords    = 12;    // words in one passage
+inline constexpr std::uint32_t kLoopCheckTokens   = 256;   // reasoning tokens between two checks
+inline constexpr std::size_t kLoopPassageWords    = 8;     // words in one passage
 inline constexpr std::uint32_t kLoopRepeats       = 3;     // occurrences that make a passage repeated
 inline constexpr std::size_t kLoopWindowWords     = 2000;  // the recent words whose coverage is measured
 inline constexpr std::size_t kLoopHistoryWords    = 30000; // how far back passages are counted
-inline constexpr double kLoopCoverage             = 0.25;  // coverage at which the guard fires
+inline constexpr double kLoopCoverage             = 0.15;  // coverage at which the guard fires
 inline constexpr std::size_t kLoopTailChars       = 2048;  // reasoning characters read at the end
 inline constexpr std::size_t kLoopTailPeriod      = 64;    // a period at most this long repeats
 
