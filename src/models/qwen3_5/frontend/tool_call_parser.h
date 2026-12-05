@@ -117,6 +117,9 @@ private:
     bool tolerant_                           = false;
     bool saw_tool_marker_                    = false;
     bool fed_content_                        = false;
+    // Whether non-whitespace content was published before the current candidate marker, so a
+    // spelled `<tool_call>` after prose stays a quotation instead of opening a tolerant call.
+    bool published_non_whitespace_           = false;
     bool finished_                           = false;
     std::size_t continuation_withheld_bytes_ = 0;
 };

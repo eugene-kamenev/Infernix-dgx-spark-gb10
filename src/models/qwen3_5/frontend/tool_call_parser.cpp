@@ -195,14 +195,16 @@ static constexpr std::string_view kBareToolMarkers[] = {
     "<invoke=\'",
 };
 
-bool is_prefix_of_bare_marker(std::string_view prefix) {
+bool is_prefix_of_bare_marker(std::string_view prefix, bool spelled = false) {
+    if (spelled && kToolCallOpen.starts_with(prefix)) { return true; }
     for (const auto& marker : kBareToolMarkers) {
         if (marker.starts_with(prefix)) { return true; }
     }
     return false;
 }
 
-bool matches_bare_marker(std::string_view text) {
+bool matches_bare_marker(std::string_view text, bool spelled = false) {
+    if (spelled && text.starts_with(kToolCallOpen)) { return true; }
     for (const auto& marker : kBareToolMarkers) {
         if (text.starts_with(marker)) { return true; }
     }
@@ -512,6 +514,13 @@ public:
                 RawToolCall call;
                 const FallbackReason terminal = finish_call(calls, call, parse_tool_call(pos, call));
                 if (terminal != FallbackReason::None) { return terminal; }
+            } else if (tolerant_ && starts_with_at(text_, pos, kToolCallOpen)) {
+                // A complete `<tool_call>…</tool_call>` spelled with ordinary tokens (the model drifted
+                // off the token). Strict mode keeps it as text; tolerant recovers it.
+                RawToolCall call;
+                const FallbackReason terminal =
+                    finish_call(calls, call, parse_spelled_tool_call(pos, call));
+                if (terminal != FallbackReason::None) { return terminal; }
             } else if (starts_with_at(text_, pos, "<function_calls>")) {
                 pos += 16;
                 bool had_calls = false;
@@ -595,6 +604,19 @@ private:
         // stopped at the end of its budget before the closing tag. parse() resolves the terminal
         // flag; the strict parser keeps the hard structural failure.
         return tolerant_ ? FallbackReason::TruncatedTail : FallbackReason::MalformedStructure;
+    }
+
+    // Tolerant: the same wrapper spelled with ordinary tokens. Requires the closing tag, so a cut
+    // spelled call stays text (the token path keeps its truncated-tail recovery).
+    FallbackReason parse_spelled_tool_call(std::size_t& pos, RawToolCall& call) {
+        if (!starts_with_at(text_, pos, kToolCallOpen)) { return FallbackReason::MalformedStructure; }
+        pos += kToolCallOpen.size();
+        skip_format_whitespace(text_, pos);
+        const FallbackReason failure = parse_function(pos, call);
+        if (failure != FallbackReason::None) { return failure; }
+        skip_format_whitespace(text_, pos);
+        if (consume(pos, "</tool_call>")) { return FallbackReason::None; }
+        return FallbackReason::MalformedStructure;
     }
 
     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) {
@@ -966,12 +988,19 @@ bool after_spelled_wrapper(GeneratedText output, std::size_t at) {
 
 // The first call opener at or after `from`: a `<tool_call>` token, or for free output a bare
 // marker spelled in the text.
-std::size_t next_call_marker(GeneratedText output, const Contract& contract, std::size_t from) {
+std::size_t next_call_marker(GeneratedText output, const Contract& contract, std::size_t from,
+                             bool spelled = false) {
     const std::size_t token = next_tool_call_token(output.tool_call_tokens, from);
     if (contract.constrained) { return token; }
     std::size_t bare = find_bare_marker(output.text, from);
     while (bare < token && after_spelled_wrapper(output, bare)) {
         bare = find_bare_marker(output.text, bare + 1);
+    }
+    if (spelled) {
+        // Tolerant free output also opens a call at a complete `<tool_call>…</tool_call>` spelled
+        // with ordinary tokens: the model drifted off the token, as the Qwen3-Coder harness recovers.
+        const std::size_t wrapper = output.text.find(kToolCallOpen, from);
+        if (wrapper < bare) { bare = wrapper; }
     }
     return std::min(token, bare);
 }
@@ -1429,9 +1458,10 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
         tracked = at;
         return code.in_code();
     };
-    std::size_t candidate = next_call_marker(output, contract, 0);
+    const bool spelled = tolerant && !contract.constrained;
+    std::size_t candidate = next_call_marker(output, contract, 0, spelled);
     while (candidate != std::string::npos && quoted(candidate)) {
-        candidate = next_call_marker(output, contract, candidate + 1);
+        candidate = next_call_marker(output, contract, candidate + 1, spelled);
     }
     if (candidate == std::string::npos) { return fallback(source); }
 
@@ -1449,6 +1479,21 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
     FallbackReason first_failure           = FallbackReason::MalformedStructure;
     bool first_failure_recorded            = false;
     while (candidate != std::string::npos) {
+        const bool spelled_candidate =
+            spelled && starts_with_at(source, candidate, kToolCallOpen) &&
+            !std::binary_search(output.tool_call_tokens.begin(), output.tool_call_tokens.end(),
+                                candidate);
+        if (spelled_candidate) {
+            // Only when the call is the whole answer: prose before it is a quotation, not a call.
+            bool blank = true;
+            for (std::size_t i = 0; i < candidate; ++i) {
+                if (!is_format_whitespace(source[i])) { blank = false; break; }
+            }
+            if (!blank) {
+                candidate = next_tool_call_token(output.tool_call_tokens, candidate + 1);
+                continue;
+            }
+        }
         std::vector<RawToolCall> calls;
         QwenToolRegionParser parser(source.substr(candidate), output.tool_call_tokens, candidate,
                                     max_tool_name_length, contract, tolerant);
@@ -1527,12 +1572,20 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
     // Constrained output opens calls only with the token its grammar emits; free output also
     // reads the bare agent-harness openers by their spelling.
     const bool bare_markers = !contract_->constrained;
+    // Tolerant free output also opens a call at a complete `<tool_call>` spelled with ordinary
+    // tokens, but only when no prose preceded it (a quotation is not a call).
+    const bool spelled      = tolerant_ && bare_markers;
     std::string visible;
     // Every published byte also feeds the code tracker; the held whitespace joins it when it is
     // published, so the tracker always describes the text before the held bytes.
     const auto publish = [&](std::string_view bytes) {
         visible.append(bytes);
         code_.feed(bytes);
+        if (!published_non_whitespace_) {
+            for (const char byte : bytes) {
+                if (!is_format_whitespace(byte)) { published_non_whitespace_ = true; break; }
+            }
+        }
         published_tail_.append(bytes);
         if (published_tail_.size() > kToolCallOpen.size()) {
             published_tail_.erase(0, published_tail_.size() - kToolCallOpen.size());
@@ -1580,8 +1633,13 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         const char byte = text[index];
         if (!pending_tag_.empty()) {
             pending_tag_.push_back(byte);
-            if (matches_bare_marker(pending_tag_)) {
-                // Quoted, or inside a `<tool_call>` spelled with ordinary tokens: text.
+            if (matches_bare_marker(pending_tag_, spelled)) {
+                // A spelled `<tool_call>` after prose, a quoted marker, or a bare opener inside a
+                // `<tool_call>` spelled with ordinary tokens: text.
+                if (pending_tag_ == kToolCallOpen && published_non_whitespace_) {
+                    publish_held();
+                    continue;
+                }
                 if (quoted() || published_tail_ == kToolCallOpen) {
                     publish_held();
                     continue;
@@ -1590,7 +1648,7 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
                 append_region(content, index + 1);
                 break;
             }
-            if (is_prefix_of_bare_marker(pending_tag_)) { continue; }
+            if (is_prefix_of_bare_marker(pending_tag_, spelled)) { continue; }
             // Publish the bytes before this one; the byte itself may start the next marker.
             pending_tag_.pop_back();
             publish_held();
