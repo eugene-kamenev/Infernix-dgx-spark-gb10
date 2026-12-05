@@ -443,11 +443,19 @@ constexpr std::array kQualified{
     Qualification{FastPath::DFlash2Pairs, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::DFlash2Pairs, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::DFlash2Pairs, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
-    // screened-lm-head is an unregistered candidate only (--fast-path screened-lm-head; no kQualified
-    // entries since 2026-12-05): measured +7.5 % plain decode (pp1024+tg256, 4 of 4 blocks, worst +7.2 %)
-    // and +3.7 % MTP 3 (4 of 4, worst +3.3 %) on the RTX 5090 (ABBA, 2026-10-25), but the 2-bit screen's
-    // argmax is exact only while the true top row lies in its candidate set, and a live Qwen4-35B session
-    // degenerated (a premature stop / whitespace run at the reasoning -> content boundary).
+    // Off by default since 2026-12-05: measured +7.5 % plain decode (pp1024+tg256, 4 of 4 blocks, worst
+    // +7.2 %) and +3.7 % MTP 3 (4 of 4, worst +3.3 %) on the RTX 5090 (ABBA, 2026-10-25), but the 2-bit
+    // screen's argmax is exact only while the true top row lies in its candidate set, and a live Qwen4-35B
+    // session degenerated (a premature stop / whitespace run at the reasoning -> content boundary). It stays
+    // an unregistered candidate (--fast-path screened-lm-head) until a quality gate approves it.
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, true, KvCacheStorage::Q4KeyVq2Value}},
     // f16-accumulate-prefill is off by default on GB10. It was qualified here on the 5090's 1:2
     // FP32-vs-FP16 HMMA rate (pp32768 +5.3 %, pp4096 neutral); sm_121a runs FP32-accumulating HMMA at 1:1
     // parity, so that advantage is absent, and timing the three MXFP8 routes through ops::linear on GB10
