@@ -36,6 +36,8 @@ struct MetricsJsonRequest {
     std::uint64_t cached_prompt_tokens    = 0;
     std::uint64_t computed_prefill_tokens = 0;
     std::int64_t output_tokens            = 0;
+    // The decode rate's tokens: output_token_intervals (each generation's first token comes from prefill).
+    std::uint64_t decode_tokens           = 0;
     double ttft_seconds                   = 0.0;
     double prefill_seconds                = 0.0;
     double decode_seconds                 = 0.0;

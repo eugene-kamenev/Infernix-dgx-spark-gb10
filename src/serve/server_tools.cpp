@@ -9,6 +9,9 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
                                          GenerationOutcome final_round) {
     if (rounds.empty()) { return final_round; }
     GenerationOutcome total = std::move(final_round);
+    // Each generation's wall spans only its own output tokens, so the summed walls cover each generation's
+    // intervals and none across a tool round.
+    std::uint32_t intervals = output_token_intervals(total);
     std::vector<infernix::TokenId> generated;
     for (const ServerToolRound& round : rounds) {
         const GenerationOutcome& earlier = round.outcome;
@@ -27,6 +30,7 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         total.timings.decode_share_seconds += earlier.timings.decode_share_seconds;
         total.timings.prompt_wall_seconds += earlier.timings.prompt_wall_seconds;
         total.timings.generation_wall_seconds += earlier.timings.generation_wall_seconds;
+        intervals += output_token_intervals(earlier);
         total.timings.total_seconds += earlier.timings.total_seconds;
         total.speculative.rounds += earlier.speculative.rounds;
         total.speculative.drafted_tokens += earlier.speculative.drafted_tokens;
@@ -41,6 +45,7 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
     generated.insert(generated.end(), total.generated_token_ids.begin(),
                      total.generated_token_ids.end());
     total.generated_token_ids = std::move(generated);
+    total.merged_output_intervals = intervals;
     return total;
 }
 

@@ -91,6 +91,16 @@ constexpr Registration kSwitches[] = {
     // Flash-Next dflash2: when set, draft stochastically and verify via sparse rejection sampling;
     // default (unset): draft argmax and verify via greedy speculative acceptance.
     {"INFERNIX_TMP_DFLASH_SAMPLED", Scope::Qwen4Exp, Kind::Flag},
+    // Flash-Next: the first generated token of a request and the first token after the chat template's
+    // reasoning close use the exact LM head, not the approximate screened one (models/qwen4_exp/program/
+    // program_impl.h screened_round; 2026-12-04). Default on; =0 restores the screened round at that
+    // boundary (A/B arm).
+    {"INFERNIX_TMP_SCREENED_TURN_BOUNDARY", Scope::Qwen4Exp, Kind::Value},
+    // Flash-Next: a verification round (a draft chain, columns > 1) uses the exact LM head, not the
+    // approximate screened one, whose logits can accept a draft the exact head would reject
+    // (models/qwen4_exp/program/program_impl.h screened_round; 2026-12-05). Default on; =0 restores the
+    // screened verification rounds (A/B arm).
+    {"INFERNIX_TMP_SCREENED_VERIFY", Scope::Qwen4Exp, Kind::Value},
     // Flash-Next univer-trees: when set, suppresses root-fork tree verification for A/B attribution.
     {"INFERNIX_TMP_NO_UNIVER_TREES", Scope::Qwen4Exp, Kind::Flag},
     {"INFERNIX_TMP_GRAPH_EDGES", Scope::Every, Kind::Value},

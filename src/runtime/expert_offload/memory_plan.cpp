@@ -116,6 +116,13 @@ std::string HostMemoryLedger::describe() const {
 
 std::string HostMemoryLedger::summary() const {
     char line[480];
+    // No expert bytes in RAM (a dense model, or the routed experts resident on the device): "every expert fits"
+    // would describe a zero.
+    if (demand.expert_banks == 0) {
+        std::snprintf(line, sizeof(line), "RAM: %.1f of %.1f GiB free; no expert bytes in RAM",
+                      gib(snapshot.available_physical), gib(snapshot.total_physical));
+        return line;
+    }
     if (placement == ExpertPlacement::Full) {
         std::snprintf(line, sizeof(line), "RAM: %.1f of %.1f GiB free; every expert fits in RAM (%.1f GiB)",
                       gib(snapshot.available_physical), gib(snapshot.total_physical), gib(demand.expert_banks));

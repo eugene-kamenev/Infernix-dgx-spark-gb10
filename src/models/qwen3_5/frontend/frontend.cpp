@@ -1346,4 +1346,6 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
 
+frontend::OutputMarkerTokens Frontend::output_markers() const noexcept { return impl_->markers; }
+
 } // namespace infernix::models::qwen3_5

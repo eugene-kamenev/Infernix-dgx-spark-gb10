@@ -50,6 +50,12 @@ struct GenerationOutcome {
     std::optional<std::uint32_t> cache_created_prompt_tokens;
     infernix::PrefixReusePath prefix_reuse_path = infernix::PrefixReusePath::Root;
     infernix::GenerationTimings timings;
+    // A response that continued after server-side tools (combine_round_outcomes): the intervals between
+    // successive output tokens inside its generations, each generation's tokens minus one, summed.
+    // timings.generation_wall_seconds is those generations' summed walls, so a tool round between two
+    // generations is neither in the wall nor an interval. Unset for one generation, whose intervals are
+    // its completion tokens minus one (output_token_intervals).
+    std::optional<std::uint32_t> merged_output_intervals;
     infernix::GenerationEngineTiming engine_timing;
     std::optional<infernix::GenerationFirstOutputTiming> first_output_timing;
     infernix::GenerationSchedulingStats scheduling;
@@ -65,6 +71,12 @@ struct GenerationOutcome {
     // With the request JSONL: why a large re-prefill missed the prefix cache (prefix_miss.h).
     std::optional<PrefixMiss> prefix_miss;
 };
+
+// The intervals between the outcome's successive output tokens that its generation wall
+// (GenerationTimings::generation_wall_seconds) spans: completion tokens minus one, or for a response that
+// continued after server-side tools the sum inside its generations
+// (GenerationOutcome::merged_output_intervals).
+[[nodiscard]] std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept;
 
 // A transport may report an interrupted stream through a callback or is_cancelled().
 // Generation still settles through Engine cancellation and returns its actual work statistics.

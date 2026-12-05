@@ -509,9 +509,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         char line[512];
         std::snprintf(line, sizeof(line),
-                      "RAM plan: experts %.1f GiB, n-gram table %s, prefix cache %s, other %.1f GiB; %.1f GiB left free "
-                      "for other programs",
-                      static_cast<double>(ram.ledger.expert_ram) / kGiB, table_text, prefix_text, other_gib, free_gib);
+                      "RAM plan: experts %.1f GiB%s, n-gram table %s, prefix cache %s, other %.1f GiB; %.1f GiB left "
+                      "free for other programs",
+                      static_cast<double>(device_experts ? 0ULL : ram.ledger.expert_ram) / kGiB,
+                      device_experts ? " (on device)" : "", table_text, prefix_text, other_gib, free_gib);
         report(options, DiagnosticLevel::Info, line);
         std::snprintf(line, sizeof(line),
                       "RAM plan: experts %.1f GiB (%s), n-gram table %.1f GiB (%s), prefix cache %.1f GiB (%s), other %.1f "
@@ -637,6 +638,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4ExpInstance>(std::move(model), options);
+    // The chat template's reasoning close marks the reasoning -> answer/tool-call boundary: the Program keeps
+    // the approximate screened head off the first token after it.
+    program_options.reasoning_close_token = instance->frontend.output_markers().reasoning_close;
+    if (options.fast_paths) {
+        report(options, DiagnosticLevel::Debug,
+               "screened head: the exact head serves a request's first token and the token after the reasoning close (" +
+                   (program_options.reasoning_close_token >= 0
+                        ? "#" + std::to_string(program_options.reasoning_close_token)
+                        : std::string("no close token in the template")) +
+                   ")");
+    }
     frontend.complete();
 
     // The applicability key of this exact configuration (the architecture dimensions and the bound

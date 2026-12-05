@@ -44,7 +44,8 @@ inline double tokens_per_second(std::uint32_t tokens, double milliseconds) {
 
 inline CompletionTimings
 make_completion_timings(std::uint32_t prompt_tokens, std::uint32_t cached_tokens,
-                        std::uint32_t generated_tokens, double prompt_ms, double generation_ms,
+                        std::uint32_t generated_tokens, std::uint32_t decode_intervals, double prompt_ms,
+                        double generation_ms,
                         std::uint64_t draft_tokens = 0, std::uint64_t accepted_draft_tokens = 0,
                         std::uint64_t expert_routed = 0, std::uint64_t expert_hits = 0) {
     CompletionTimings timings;
@@ -56,7 +57,6 @@ make_completion_timings(std::uint32_t prompt_tokens, std::uint32_t cached_tokens
 
     timings.predicted_n                  = generated_tokens;
     timings.predicted_ms                 = finite_nonnegative(generation_ms);
-    const std::uint32_t decode_intervals = generated_tokens > 0 ? generated_tokens - 1 : 0;
     timings.predicted_per_token_ms = milliseconds_per_token(decode_intervals, timings.predicted_ms);
     timings.predicted_per_second   = tokens_per_second(decode_intervals, timings.predicted_ms);
     timings.draft_n                = draft_tokens;
@@ -94,6 +94,7 @@ inline CompletionTimings outcome_timings(const GenerationOutcome& outcome) {
         static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens)),
         outcome.reused_prompt_tokens,
         static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens)),
+        output_token_intervals(outcome),
         outcome.timings.prompt_wall_seconds * 1000.0,
         outcome.timings.generation_wall_seconds * 1000.0, outcome.speculative.drafted_tokens,
         outcome.speculative.accepted_tokens, experts.routed, experts.hits);

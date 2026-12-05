@@ -49,6 +49,11 @@ std::string vision_overflow_note(const infernix::ContextLengthDetails& details) 
            std::to_string(details.max_context) + " tokens; drop or summarize earlier images.)";
 }
 
+std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept {
+    if (outcome.merged_output_intervals) { return *outcome.merged_output_intervals; }
+    return outcome.completion_tokens > 1 ? static_cast<std::uint32_t>(outcome.completion_tokens - 1) : 0;
+}
+
 ApiError request_error_to_api_error(const infernix::RequestError& exception,
                                     std::string_view constraint_param,
                                     std::span<const std::string> tool_schema_params,

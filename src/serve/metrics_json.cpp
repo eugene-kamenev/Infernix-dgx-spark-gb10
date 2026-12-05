@@ -49,6 +49,7 @@ MetricsJsonRequest make_metrics_json_request(std::uint64_t id, const RequestLogC
         outcome.reused_prompt_tokens, prompt_tokens);
     row.computed_prefill_tokens = outcome.computed_prefill_tokens;
     row.output_tokens           = outcome.completion_tokens;
+    row.decode_tokens           = output_token_intervals(outcome);
     row.ttft_seconds            = outcome.timings.first_token_seconds;
     row.prefill_seconds         = outcome.timings.prefill_seconds;
     row.decode_seconds          = outcome.timings.decode_share_seconds;
@@ -82,10 +83,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
                 ? static_cast<double>(r.computed_prefill_tokens) / r.prefill_seconds
                 : 0.0;
         const double decode_tps =
-            r.decode_seconds > 0.0
-                ? static_cast<double>(r.output_tokens > 0 ? r.output_tokens - 1 : 0) /
-                      r.decode_seconds
-                : 0.0;
+            r.decode_seconds > 0.0 ? static_cast<double>(r.decode_tokens) / r.decode_seconds : 0.0;
         const double hit_rate =
             r.prompt_tokens > 0
                 ? static_cast<double>(r.cached_prompt_tokens) /

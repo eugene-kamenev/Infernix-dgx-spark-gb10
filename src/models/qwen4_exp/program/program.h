@@ -351,6 +351,10 @@ struct ProgramOptions {
     KvCacheStorage kv_cache          = KvCacheStorage::Int8Group64;
     // The fast paths the Forward runs (fast_paths.h); all off on the exact route.
     execution::ForwardFastPaths fast_paths;
+    // The chat template's reasoning-close token (-1: the template has none). The approximate screened LM
+    // head never chooses the round that produces the first token after it, nor a request's first token:
+    // the reasoning -> content/tool-call boundary (program_impl.h screened_round; 2026-12-04).
+    std::int32_t reasoning_close_token = -1;
     std::filesystem::path ngram_volume;
     // The table that volume holds (resolve_ngram_volume): another volume, in any format, replaces the
     // artifact's table. Empty: the artifact's table.
@@ -562,6 +566,11 @@ struct ProgramOptions {
     // --no-cuda-graph). Previously dropped here, which made the switch label-only on this path.
     bool use_cuda_graph = true;
 };
+
+// Whether a decode round's first column starts an answer — a request's first generated token, or the token
+// after the chat template's reasoning close — where the approximate screened head must not choose.
+[[nodiscard]] bool screened_boundary_round(std::uint32_t state_tokens, std::uint32_t prompt_tokens,
+                                           std::int32_t previous_token, std::int32_t reasoning_close) noexcept;
 
 class Program {
 public:

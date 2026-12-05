@@ -12,6 +12,12 @@ ProgramImpl::~ProgramImpl() noexcept {
 
 } // namespace detail
 
+bool screened_boundary_round(std::uint32_t state_tokens, std::uint32_t prompt_tokens,
+                             std::int32_t previous_token, std::int32_t reasoning_close) noexcept {
+    if (state_tokens <= prompt_tokens) { return true; }
+    return reasoning_close >= 0 && previous_token == reasoning_close;
+}
+
 RequestBasePlan::RequestBasePlan(std::unique_ptr<detail::BasePlanImpl> impl) noexcept : impl_(std::move(impl)) {}
 RequestBasePlan::RequestBasePlan(RequestBasePlan&&) noexcept            = default;
 RequestBasePlan& RequestBasePlan::operator=(RequestBasePlan&&) noexcept = default;

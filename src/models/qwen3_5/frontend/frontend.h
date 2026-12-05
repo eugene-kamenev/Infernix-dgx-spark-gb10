@@ -106,6 +106,9 @@ public:
     void warm_constraints() const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
+    // The chat template's output marker tokens: the reasoning close and the tool-call opener the template
+    // defines (-1 where it has none). The Engine reads the close to know where an answer begins.
+    [[nodiscard]] frontend::OutputMarkerTokens output_markers() const noexcept;
     // Which instruction positions the active chat template renders. prepare() and count_tokens()
     // lower an instruction turn that arrived in an unsupported position to a role the template does
     // render, keeping text and position, instead of failing the request.
