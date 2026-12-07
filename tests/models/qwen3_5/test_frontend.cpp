@@ -2792,8 +2792,10 @@ int test_constrained_tool_disagreement_is_request_scoped(const Frontend& fronten
     choice.mode          = infernix::ToolChoiceMode::Required;
     choice.allowed_names = std::vector<std::string>{"save_doc"};
 
-    // Interrupted strict 2-param quoted_close before the second required parameter yields no
-    // premature call; attempting EOS there is request-scoped (RequestOutputError).
+    // Strict 2-param call missing required `footer` yields no premature call when interrupted
+    // before </tool_call>, and throws request-scoped RequestOutputError at grammar preview time
+    // if closed early at </tool_call> (decoder-level finish() disagreement is covered separately in
+    // test_tool_call_parser.cpp and infernix_engine_output_error_test).
     {
         infernix::PromptInput input;
         input.options.enable_thinking = false;
@@ -2804,69 +2806,106 @@ int test_constrained_tool_disagreement_is_request_scoped(const Frontend& fronten
         const auto prompt = frontend.prepare(std::move(input));
         auto session      = frontend.make_output_session(
             prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
-        const auto bad = fixture_tokenizer().encode(
-            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n</function>\n"
-            "</tool_call>");
-        (void)session.preview_model(bad, static_cast<std::uint32_t>(bad.size()),
+        const auto truncated = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n");
+        (void)session.preview_model(truncated, static_cast<std::uint32_t>(truncated.size()),
                                     infernix::FinishReason::OutputLimit);
         (void)session.commit_preview();
         failures += check(session.take_tool_calls().empty(),
-                          "interrupted 2-param quoted_close published a premature call");
+                          "interrupted 2-param call published a premature call");
 
         auto eos_session = frontend.make_output_session(
             prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
-        std::vector<infernix::TokenId> with_eos = bad;
-        with_eos.push_back(6);
+        const auto closed_early = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n</function>\n"
+            "</tool_call>");
         failures += check(throws_request_output_error([&] {
                               (void)eos_session.preview_model(
-                                  with_eos, static_cast<std::uint32_t>(with_eos.size() + 10),
+                                  closed_early, static_cast<std::uint32_t>(closed_early.size() + 10),
                                   infernix::FinishReason::OutputLimit);
                               (void)eos_session.commit_preview();
                           }),
-                          "constrained tool refusal did not throw RequestOutputError");
+                          "early close missing required parameter did not throw RequestOutputError");
     }
 
-    // Valid quoted closing tags inside `doc` before `footer` succeed and publish complete deltas.
+    // Overrun past `</tool_call>` on a strict single-parameter tool throws request-scoped
+    // RequestOutputError at grammar preview time, never emits `</parameter>` in streamed tool-call
+    // deltas, and recovers cleanly to a valid single call via discard_preview() + EOS.
     {
+        const std::string single_schema =
+            R"({"type":"function","function":{"name":"save_one","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}})";
+        infernix::ToolChoice single_choice;
+        single_choice.mode          = infernix::ToolChoiceMode::Required;
+        single_choice.parallel      = false;
+        single_choice.allowed_names = std::vector<std::string>{"save_one"};
+
         infernix::PromptInput input;
         input.options.enable_thinking = false;
-        input.options.tool_jsons.push_back(schema);
+        input.options.tool_jsons.push_back(single_schema);
         input.messages.push_back(
             {.role  = infernix::ChatRole::User,
              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
         const auto prompt = frontend.prepare(std::move(input));
-        auto session      = frontend.make_output_session(
-            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
-        const std::string doc_val = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
-        const std::string full =
-            "<tool_call>\n<function=save_doc>\n<parameter=doc>\n" + doc_val +
-            "\n</parameter>\n<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
-        const auto tokens = fixture_tokenizer().encode(full);
-        (void)session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 10),
-                                    infernix::FinishReason::OutputLimit);
-        const auto mid_out = session.commit_preview();
-        std::string streamed_args;
-        bool saw_complete = false;
-        for (const auto& delta : mid_out.tool_calls()) {
-            streamed_args += delta.arguments;
-            saw_complete |= delta.complete;
+
+        for (const std::string& overrun :
+             {std::string("<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n"
+                          "</function>\n</tool_call>\n{\"fake\": 1}"),
+              std::string("<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n"
+                          "</function>\n</tool_call>\n{\"fake\": 1}\n</parameter>\n</function>\n</tool_call>")}) {
+            auto session = frontend.make_output_session(
+                prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, single_choice);
+            auto tokens = fixture_tokenizer().encode(overrun);
+            tokens.push_back(6);
+            std::string streamed_args;
+            const bool threw = throws_request_output_error([&] {
+                for (std::size_t at = 0; at < tokens.size(); ++at) {
+                    (void)session.preview_model(std::span<const infernix::TokenId>(&tokens[at], 1),
+                                                static_cast<std::uint32_t>(tokens.size() + 10),
+                                                infernix::FinishReason::OutputLimit);
+                    const auto out = session.commit_preview();
+                    for (const auto& delta : out.tool_calls()) { streamed_args += delta.arguments; }
+                }
+            });
+            failures += check(threw, "OutputSession accepted overrun past </tool_call>");
+            failures += check(streamed_args.find("</parameter>") == std::string::npos,
+                              "OutputSession streamed </parameter> in tool-call delta");
         }
+
+        // Verify discard_preview() + clean EOS recovery after a rejected overrun token.
+        auto recovery = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, single_choice);
+        const auto clean_tokens = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n</function>\n</tool_call>");
+        (void)recovery.preview_model(clean_tokens, static_cast<std::uint32_t>(clean_tokens.size() + 10),
+                                     infernix::FinishReason::OutputLimit);
+        const auto mid = recovery.commit_preview();
+        std::string recovery_args;
+        for (const auto& delta : mid.tool_calls()) { recovery_args += delta.arguments; }
+
+        const auto bad_tail = fixture_tokenizer().encode("\n{\"fake\": 1}");
+        failures += check(throws_request_output_error([&] {
+                              (void)recovery.preview_model(
+                                  std::span<const infernix::TokenId>(bad_tail.data(), 1), 10,
+                                  infernix::FinishReason::OutputLimit);
+                          }),
+                          "OutputSession accepted post-</tool_call> overrun token");
+        recovery.discard_preview();
+
         const std::array<infernix::TokenId, 1> eos{6};
-        const auto eos_decision = session.preview_model(eos, 10, infernix::FinishReason::OutputLimit);
+        const auto eos_decision =
+            recovery.preview_model(eos, 10, infernix::FinishReason::OutputLimit);
         failures += check(eos_decision.finish_reason == infernix::FinishReason::StopToken,
-                          "complete quoted_close call did not reach StopToken");
-        const auto term_out = session.commit_preview();
-        for (const auto& delta : term_out.tool_calls()) {
-            streamed_args += delta.arguments;
-            saw_complete |= delta.complete;
-        }
-        const auto calls = session.take_tool_calls();
-        failures += check(saw_complete && calls.size() == 1 &&
-                              nlohmann::json::parse(calls[0].arguments_json).at("doc") == doc_val &&
-                              nlohmann::json::parse(calls[0].arguments_json).at("footer") == "done" &&
-                              nlohmann::json::parse(streamed_args) ==
-                                  nlohmann::json::parse(calls[0].arguments_json),
-                          "OutputSession quoted_close did not publish terminal tool call and deltas");
+                          "OutputSession did not reach StopToken after discarding overrun token");
+        const auto end_out = recovery.commit_preview();
+        for (const auto& delta : end_out.tool_calls()) { recovery_args += delta.arguments; }
+        const auto calls = recovery.take_tool_calls();
+        failures += check(calls.size() == 1 && calls[0].name == "save_one" &&
+                              nlohmann::json::parse(calls[0].arguments_json) ==
+                                  nlohmann::json{{"x", "A"}} &&
+                              nlohmann::json::parse(recovery_args) ==
+                                  nlohmann::json::parse(calls[0].arguments_json) &&
+                              recovery_args.find("</parameter>") == std::string::npos,
+                          "OutputSession discard_preview recovery failed after overrun refusal");
     }
     return failures;
 }

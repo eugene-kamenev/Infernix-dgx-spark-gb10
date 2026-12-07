@@ -993,8 +993,7 @@ PublishedOutput OutputSession::commit_preview() {
         }
     }
     // Content never follows a constrained call, so the calls' steps go after the text deltas (the
-    // first take also carries a call an assistant prefix began, and finish() may flush a tentative
-    // call close).
+    // first take also carries a call an assistant prefix began).
     output.tool_calls() = impl_->tool_call_output.take_call_deltas();
     return output;
 }

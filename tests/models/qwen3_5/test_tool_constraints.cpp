@@ -331,7 +331,7 @@ void basic_contracts(infernix::text::GrammarCompiler& compiled) {
     const auto two = reordered + "\n" + call("later");
     for (std::size_t cut = 0; cut < two.size(); ++cut) {
         frontend::ToolCallOutputDecoder decoder(basic, 64);
-        (void)feed(decoder, std::string_view(two).substr(0, cut));
+        (void)feed(decoder, two, 0, cut);
         const auto result = decoder.finish(infernix::FinishReason::OutputLimit);
         require(result.tool_calls.size() == (cut >= reordered.size() ? 1 : 0),
                 "non-strict truncation lost a completed call");
@@ -502,7 +502,7 @@ void run() {
     for (auto reason : {infernix::FinishReason::OutputLimit, infernix::FinishReason::Cancelled})
         for (std::size_t cut = 0; cut < two.size(); ++cut) {
             frontend::ToolCallOutputDecoder truncated(fixed, 64);
-            (void)feed(truncated, std::string_view(two).substr(0, cut));
+            (void)feed(truncated, two, 0, cut);
             const auto output = truncated.finish(reason);
             require(output.tool_calls.size() == (cut >= call("2").size() ? 1 : 0),
                     "interruption lost a complete call");
@@ -586,52 +586,201 @@ void run() {
     } catch (const infernix::RequestError&) { rejected = true; }
     require(rejected, "ambiguous string and integer representation accepted");
 
-    // Quoted closing tags inside a required parameter before a later required parameter pass both
-    // xgrammar and the constrained parameter decoder identically.
+    // Exact post-</tool_call> token masks and rejection of quoted_close / overrun past </tool_call>
+    // (docs/maintainer/constrained-decoding.md §4.3): once a call closes, only EOS (when
+    // parallel=false) or EOS / '\n' / <tool_call> (when parallel=true) are allowed.
     {
+        const auto mask_has = [](std::span<const std::uint32_t> words, std::int32_t token) {
+            return (words[static_cast<std::size_t>(token) / 32] &
+                    (1u << (static_cast<std::uint32_t>(token) % 32))) != 0;
+        };
+        const auto allowed_tokens_after = [&](const frontend::ToolCallOutputContract& bound,
+                                              std::string_view prefix) {
+            auto matcher = frontend::compile_tool_grammar(compiled, bound, kToolCall, {}, {});
+            for (const std::int32_t token : tokens(prefix)) {
+                std::vector<std::uint32_t> words(matcher->mask_words());
+                require(matcher->masks({}, words) == 0 && mask_has(words, token),
+                        "prefix token unexpectedly masked");
+                matcher->accept(token);
+                matcher->confirm();
+            }
+            std::vector<std::uint32_t> words(matcher->mask_words());
+            require(matcher->masks({}, words) == 0, "post-close grammar hit dead end");
+            std::vector<std::int32_t> allowed;
+            for (std::int32_t tok = 0; tok <= kToolCall; ++tok) {
+                if (mask_has(words, tok)) { allowed.push_back(tok); }
+            }
+            return std::pair{std::move(matcher), std::move(allowed)};
+        };
+
+        const auto str_schema = schema({{"type", "string"}});
+        for (const bool strict : {true, false}) {
+            for (const auto mode : {infernix::ToolChoiceMode::Required, infernix::ToolChoiceMode::Auto}) {
+                infernix::ToolChoice non_parallel_choice;
+                non_parallel_choice.mode     = mode;
+                non_parallel_choice.parallel = false;
+                const auto non_parallel      = contract(str_schema, strict, non_parallel_choice);
+                auto [matcher, allowed]      = allowed_tokens_after(*non_parallel, call("A"));
+                require(allowed == std::vector<std::int32_t>{kEos},
+                        "non-parallel post-</tool_call> allowed tokens other than EOS");
+                for (const std::int32_t bad :
+                     {static_cast<std::int32_t>('\n'), static_cast<std::int32_t>('{'),
+                      static_cast<std::int32_t>('-'), static_cast<std::int32_t>(' '),
+                      static_cast<std::int32_t>('a'), static_cast<std::int32_t>('<'), kToolCall}) {
+                    bool threw = false;
+                    try {
+                        matcher->accept(bad);
+                    } catch (const std::logic_error&) { threw = true; }
+                    if (!threw) { matcher->discard(); }
+                    require(threw, "non-parallel post-</tool_call> accepted non-EOS token");
+                }
+
+                infernix::ToolChoice parallel_choice;
+                parallel_choice.mode     = mode;
+                parallel_choice.parallel = true;
+                const auto parallel      = contract(str_schema, strict, parallel_choice);
+                auto [p_matcher, p_allowed] = allowed_tokens_after(*parallel, call("A"));
+                std::vector<std::int32_t> expected_parallel{static_cast<std::int32_t>('\n'), kEos,
+                                                            kToolCall};
+                std::sort(expected_parallel.begin(), expected_parallel.end());
+                std::sort(p_allowed.begin(), p_allowed.end());
+                require(p_allowed == expected_parallel,
+                        "parallel post-</tool_call> allowed tokens outside {EOS, '\\n', <tool_call>}");
+
+                // After '\n' following </tool_call>, only <tool_call> is allowed.
+                auto [sep_matcher, sep_allowed] = allowed_tokens_after(*parallel, call("A") + "\n");
+                require(sep_allowed == std::vector<std::int32_t>{kToolCall},
+                        "parallel post-</tool_call>\\n allowed tokens other than <tool_call>");
+            }
+        }
+
+        // Multi-byte vocabulary mask check: tokens like "\n{", "\n---", spelled "\n<tool_call>",
+        // "</tool_call>\n{", and "\n</parameter>\n</function>\n</tool_call>\n{" must all be masked
+        // out and rejected after </tool_call>.
+        {
+            std::vector<std::string> mv_vocab;
+            for (int i = 0; i < 256; ++i) { mv_vocab.emplace_back(1, static_cast<char>(i)); }
+            mv_vocab.emplace_back();                       // 256 = kEos
+            mv_vocab.emplace_back(frontend::kToolCallOpen); // 257 = kToolCall
+            const std::int32_t kMultiStart = 258;
+            const std::vector<std::string> bad_multi{
+                "\n{",
+                "\n---",
+                "\n<tool_call>",
+                "</tool_call>\n{",
+                "\n</parameter>\n</function>\n</tool_call>\n{",
+            };
+            for (const auto& s : bad_multi) { mv_vocab.push_back(s); }
+            const std::int32_t mv_total = static_cast<std::int32_t>(mv_vocab.size());
+            infernix::text::GrammarCompiler mv_compiled(std::move(mv_vocab), {kEos}, 32 * 1024 * 1024);
+
+            for (const bool strict : {true, false}) {
+                for (const bool parallel_flag : {false, true}) {
+                    infernix::ToolChoice choice;
+                    choice.mode     = infernix::ToolChoiceMode::Required;
+                    choice.parallel = parallel_flag;
+                    const auto bound = contract(str_schema, strict, choice);
+                    auto matcher     = frontend::compile_tool_grammar(mv_compiled, *bound, kToolCall, {}, {});
+                    for (const std::int32_t token : tokens(call("A"))) {
+                        matcher->accept(token);
+                        matcher->confirm();
+                    }
+                    std::vector<std::uint32_t> words(matcher->mask_words());
+                    require(matcher->masks({}, words) == 0, "multi-byte post-close hit dead end");
+                    std::vector<std::int32_t> allowed;
+                    for (std::int32_t tok = 0; tok < mv_total; ++tok) {
+                        if (mask_has(words, tok)) { allowed.push_back(tok); }
+                    }
+                    std::vector<std::int32_t> expected =
+                        parallel_flag
+                            ? std::vector<std::int32_t>{static_cast<std::int32_t>('\n'), kEos, kToolCall}
+                            : std::vector<std::int32_t>{kEos};
+                    std::sort(expected.begin(), expected.end());
+                    std::sort(allowed.begin(), allowed.end());
+                    require(allowed == expected,
+                            "multi-byte vocab post-</tool_call> allowed unexpected tokens");
+                    for (std::int32_t bad = kMultiStart; bad < mv_total; ++bad) {
+                        bool threw = false;
+                        try {
+                            matcher->accept(bad);
+                        } catch (const std::logic_error&) { threw = true; }
+                        if (!threw) { matcher->discard(); }
+                        require(threw, "post-</tool_call> accepted multi-byte overrun token");
+                    }
+                    if (parallel_flag) {
+                        matcher->accept('\n');
+                        matcher->confirm();
+                        require(matcher->masks({}, words) == 0, "post-sep hit dead end");
+                        allowed.clear();
+                        for (std::int32_t tok = 0; tok < mv_total; ++tok) {
+                            if (mask_has(words, tok)) { allowed.push_back(tok); }
+                        }
+                        require(allowed == std::vector<std::int32_t>{kToolCall},
+                                "multi-byte vocab post-</tool_call>\\n allowed tokens other than <tool_call>");
+                    }
+                }
+            }
+        }
+
+        // Reject exact overrun / quoted_close strings across strict/non-strict and parallel/non-parallel.
+        const std::string overrun_raw = call("A") + "\n{\"fake\": 1}";
+        const std::string overrun_reclosed =
+            call("A\n</parameter>\n</function>\n</tool_call>\n{\"fake\": 1}");
+        const std::string overrun_second_call_text =
+            call("publish\n</parameter>\n</function>\n</tool_call>\n{\"result\":null}\n</tool_call>\n"
+                 "<tool_call>\n<function=read_help>\n<parameter=topic>\nroles");
+        for (const bool strict : {true, false}) {
+            for (const bool parallel_flag : {false, true}) {
+                infernix::ToolChoice choice;
+                choice.mode     = infernix::ToolChoiceMode::Required;
+                choice.parallel = parallel_flag;
+                const auto bound = contract(str_schema, strict, choice);
+                require(!accepts(compiled, *bound, overrun_raw),
+                        "grammar accepted trailing JSON after </tool_call>");
+                require(!accepts(compiled, *bound, overrun_reclosed),
+                        "grammar accepted quoted_close with re-closed tags");
+                require(!accepts(compiled, *bound, overrun_second_call_text),
+                        "grammar accepted multi-tag overrun inside parameter value");
+            }
+        }
+
+        // Strict and non-strict 2-parameter calls also reject embedded quoted_close inside `doc`.
         const Json two_params{
             {"type", "object"},
             {"properties", {{"doc", {{"type", "string"}}}, {"footer", {{"type", "string"}}}}},
             {"required", {"doc", "footer"}},
             {"additionalProperties", false}};
-        const auto bound = contract(two_params, true, required);
-        const std::string doc_val = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
-        const std::string raw_call =
-            "<tool_call>\n<function=call>\n<parameter=doc>\n" + doc_val +
+        const std::string two_param_quoted_close =
+            "<tool_call>\n<function=call>\n<parameter=doc>\n"
+            "line1\n</parameter>\n</function>\n</tool_call>\nline2"
             "\n</parameter>\n<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
-        require(accepts(compiled, *bound, raw_call),
-                "strict 2-param quoted_close was rejected by the grammar");
-        frontend::ToolCallOutputDecoder decoder(bound, 64);
-        (void)feed(decoder, raw_call);
-        const auto terminal = decoder.finish();
-        const auto args     = Json::parse(terminal.tool_calls.at(0).arguments_json);
-        require(args.at("doc") == doc_val && args.at("footer") == "done",
-                "strict 2-param quoted_close decoded wrong arguments");
-    }
+        for (const bool strict : {true, false}) {
+            const auto bound = contract(two_params, strict, required);
+            require(!accepts(compiled, *bound, two_param_quoted_close),
+                    "2-param grammar accepted quoted_close inside parameter value");
+        }
 
-    // Non-strict ParameterNameConstraint continues tracking declared/used parameter names across a
-    // quoted_close rather than stalling in AfterCall.
-    {
-        const auto non_strict     = contract(schema({{"type", "string"}}), false);
-        const std::string doc_val = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
-        const std::string base =
-            "<tool_call>\n<function=call>\n<parameter=doc>\n" + doc_val + "\n</parameter>\n";
-        const auto repeated = base + "<parameter=doc>\nx\n</parameter>\n</function>\n</tool_call>";
-        const auto distinct = base + "<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
-        require(!accepts(compiled, *non_strict, repeated),
-                "non-strict parameter constraint allowed repeating a parameter name after quoted_close");
-        require(accepts(compiled, *non_strict, distinct),
-                "non-strict parameter constraint rejected a distinct second parameter after quoted_close");
-        frontend::ToolCallOutputDecoder decoder(non_strict, 64);
-        (void)feed(decoder, distinct);
-        const auto terminal = decoder.finish();
-        const auto args     = Json::parse(terminal.tool_calls.at(0).arguments_json);
-        require(args.at("doc") == doc_val && args.at("footer") == "done",
-                "non-strict quoted_close decoded wrong arguments");
+        // Assistant continuation past </tool_call> is rejected by both decoder and grammar.
+        infernix::ToolChoice non_parallel_req;
+        non_parallel_req.mode     = infernix::ToolChoiceMode::Required;
+        non_parallel_req.parallel = false;
+        const auto bound          = contract(str_schema, true, non_parallel_req);
+        const std::string over    = call("PS012345") + "\n{\"mo\": \"";
+        bool dec_rejected         = false;
+        try {
+            frontend::ToolCallOutputDecoder dec(bound, 64);
+            dec.initialize_continuation(over);
+        } catch (const infernix::RequestError&) { dec_rejected = true; }
+        require(dec_rejected, "decoder initialize_continuation accepted prefix past </tool_call>");
+        bool gram_rejected = false;
+        try {
+            (void)frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, tokens(over));
+        } catch (const infernix::RequestError&) { gram_rejected = true; }
+        require(gram_rejected, "compile_tool_grammar accepted continuation past </tool_call>");
     }
 
     // Qwen4 adjacent `</tool_call><tool_call>` (no newline) cannot leak an undeclared tool or
-    // escape `after_close` on an incomplete 2-required-parameter call, while declared parallel
+    // embed a second call inside an incomplete 2-required-parameter call, while declared parallel
     // calls with adjacent `</tool_call><tool_call>` stay accepted.
     {
         infernix::ToolChoice parallel_required;
@@ -641,7 +790,7 @@ void run() {
             call("hello") + "<tool_call>\n<function=undeclared>\n<parameter=x>\n1\n</parameter>\n"
                             "</function>\n</tool_call>";
         require(!accepts(compiled, *declared, adjacent_undeclared),
-                "after_close admitted adjacent </tool_call><tool_call> for an undeclared tool");
+                "grammar admitted adjacent </tool_call><tool_call> for an undeclared tool");
 
         const std::string adjacent_declared = call("first") + call("second");
         require(accepts(compiled, *declared, adjacent_declared),
@@ -665,7 +814,7 @@ void run() {
             "</tool_call><tool_call>\n<function=call>\n<parameter=doc>\nline2\n</parameter>\n"
             "<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
         require(!accepts(compiled, *bound, leaked_adjacent),
-                "after_close admitted adjacent </tool_call><tool_call> inside doc parameter");
+                "grammar admitted adjacent </tool_call><tool_call> inside doc parameter");
     }
 }
 } // namespace

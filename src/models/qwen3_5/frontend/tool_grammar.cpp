@@ -25,8 +25,6 @@ constexpr std::string_view kCallClose     = "</function>\n</tool_call>";
 // otherwise repeat a key it has published. The companion reads only the canonical framing the grammar
 // emits: `<tool_call>` (the token) `\n<function=NAME>\n`, then `<parameter=NAME>\nVALUE\n</parameter>\n`
 // per parameter, then `</function>\n</tool_call>`, and optional `\n` before the next call's token.
-// When value text continues after `</tool_call>` (`quoted_close`), `AfterCall` returns to `Value`
-// so parameter-name tracking remains active across quoted closing tags.
 class ParameterNameConstraint final : public text::GrammarStateConstraint {
 public:
     ParameterNameConstraint(std::shared_ptr<const std::vector<std::string>> vocabulary,
@@ -35,13 +33,13 @@ public:
                             std::shared_ptr<const std::vector<std::int32_t>> long_whitespace,
                             std::int32_t tool_call, const text::ReasoningFraming& reasoning,
                             bool combined, bool check_names, bool free_text,
-                            bool has_continuation, bool parallel)
+                            bool has_continuation)
         : vocabulary_(std::move(vocabulary)), tag_ends_(std::move(tag_ends)),
           whitespace_(std::move(whitespace)), long_whitespace_(std::move(long_whitespace)),
           tool_call_(tool_call), reasoning_close_(reasoning.close_token),
           separator_(reasoning.separator.size()), body_phase_(combined ? Phase::Branch : Phase::Text),
           check_names_(check_names), free_text_(free_text),
-          enforcing_whitespace_(free_text && !has_continuation), parallel_(parallel) {
+          enforcing_whitespace_(free_text && !has_continuation) {
         cursor_.phase = reasoning_close_ ? Phase::Reasoning : body_phase_;
         committed_    = {cursor_, names_};
     }
@@ -126,7 +124,6 @@ private:
         bool pending_cr          = false;
         std::uint8_t line_breaks = 0;
         std::uint8_t run_spaces  = 0;
-        bool from_value          = false;
         std::string name;
     };
 
@@ -170,11 +167,9 @@ private:
         if (token == tool_call_) {
             // The token opens a call from free text, a combined grammar's first token, or after a call.
             if (cursor.phase == Phase::Text || cursor.phase == Phase::Branch ||
-                (cursor.phase == Phase::AfterCall && (parallel_ || !cursor.from_value))) {
+                cursor.phase == Phase::AfterCall) {
                 cursor = {.phase = Phase::Header};
                 names.clear();
-            } else if (cursor.phase == Phase::AfterCall && cursor.from_value) {
-                return false;
             } else if (cursor.phase == Phase::Value) {
                 cursor.matched = 0;
             }
@@ -254,9 +249,7 @@ private:
                     if (++cursor.matched == kParameterOpen.size()) { cursor = {.phase = Phase::Name}; }
                 } else {
                     // `</`: the call's close.
-                    cursor = {.phase    = Phase::CallClose,
-                              .matched  = cursor.matched + 1,
-                              .from_value = cursor.from_value};
+                    cursor = {.phase = Phase::CallClose, .matched = cursor.matched + 1};
                 }
                 break;
             case Phase::Name:
@@ -272,24 +265,11 @@ private:
                 break;
             case Phase::ValueStart: cursor = {.phase = Phase::Value}; break;
             case Phase::Value: feed_value_byte(cursor, byte); break;
-            case Phase::AfterValue: cursor = {.phase = Phase::Parameters, .from_value = true}; break;
+            case Phase::AfterValue: cursor = {.phase = Phase::Parameters}; break;
             case Phase::CallClose:
-                if (++cursor.matched == kCallClose.size()) {
-                    cursor = {.phase = Phase::AfterCall, .from_value = cursor.from_value};
-                }
+                if (++cursor.matched == kCallClose.size()) { cursor = {.phase = Phase::AfterCall}; }
                 break;
-            case Phase::AfterCall:
-                if (!cursor.from_value) { break; }
-                if (parallel_ && cursor.matched == 0 && byte == '\n') {
-                    cursor.matched = 1;
-                    break;
-                } else {
-                    const bool had_sep = cursor.matched != 0;
-                    cursor             = {.phase = Phase::Value};
-                    if (had_sep) { feed_value_byte(cursor, '\n'); }
-                    feed_value_byte(cursor, byte);
-                }
-                break;
+            case Phase::AfterCall: break; // optional `\n` before the next call's token
             }
         }
         return true;
@@ -306,7 +286,6 @@ private:
     bool check_names_          = false;
     bool free_text_            = false;
     bool enforcing_whitespace_ = false;
-    bool parallel_             = true;
     Cursor cursor_;
     std::vector<std::string> names_;
     Snapshot committed_;
@@ -419,7 +398,7 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
             compiler.vocabulary(), compiler.tag_end_tokens(), compiler.whitespace_tokens(),
             compiler.long_whitespace_tokens(), tool_call_token, reasoning,
             body.has_value() && !contract.required, check_names, free_text,
-            !continuation.empty(), contract.parallel);
+            !continuation.empty());
     }
     return compiler.compile_model(
         identity.dump(), [&] { return build(contract, body, tool_call_token); }, reasoning,
