@@ -101,6 +101,10 @@ constexpr Registration kSwitches[] = {
     // (models/qwen4_exp/program/program_impl.h screened_round; 2026-12-05). Default on; =0 restores the
     // screened verification rounds (A/B arm).
     {"INFERNIX_TMP_SCREENED_VERIFY", Scope::Qwen4Exp, Kind::Value},
+    // Flash-Next: runs a shadow exact-head projection beside screened proposal/LM-head calls to count
+    // how often the exact head's argmax lies outside the 2-bit screen's candidate set or misses top-1
+    // (models/qwen4_exp/execution/forward.cpp).
+    {"INFERNIX_TMP_SCREENED_HEAD_AUDIT", Scope::Qwen4Exp, Kind::Flag},
     // Flash-Next univer-trees: when set, suppresses root-fork tree verification for A/B attribution.
     {"INFERNIX_TMP_NO_UNIVER_TREES", Scope::Qwen4Exp, Kind::Flag},
     {"INFERNIX_TMP_GRAPH_EDGES", Scope::Every, Kind::Value},

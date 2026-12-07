@@ -3,10 +3,20 @@
 // described, and the routes --a8-activations gives it. The selection itself (select_fast_paths) needs loaded parameters; the startup log and
 // the quality gate's runs cover it.
 
+#include "artifact/fixture.h"
+#include "artifact/formats.h"
+#include "artifact/reader.h"
+#include "models/load_options.h"
+#include "models/qwen4_exp/config.h"
+#include "models/qwen4_exp/load.h"
 #include "models/qwen4_exp/program/fast_paths.h"
 
+#include <functional>
 #include <iostream>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -20,6 +30,263 @@ int check(bool condition, const std::string& message) {
     if (condition) { return 0; }
     std::cerr << "FAIL: " << message << '\n';
     return 1;
+}
+
+struct Qwen4ScreenFixture {
+    enum class HeadKind { Bf16, Fp8Row, SplitBf16 };
+
+    infernix::test::artifact_fixture::Fixture file;
+
+    static infernix::test::artifact_fixture::Json added_token(int id, const std::string& content) {
+        return {{"id", id},        {"content", content}, {"special", true},    {"single_word", false},
+                {"lstrip", false}, {"rstrip", false},    {"normalized", false}};
+    }
+
+    void tensor(const std::string& id, std::vector<std::uint64_t> shape, infernix::QType format = infernix::QType::BF16,
+                infernix::QuantLayout layout = infernix::QuantLayout::Contiguous) {
+        const auto g         = infernix::weight_geometry(format, layout, shape);
+        const std::size_t align = std::max<std::size_t>(256, g.alignment);
+        const std::size_t off   = (file.payload.size() + align - 1) / align * align;
+        file.payload.resize(off + g.bytes);
+        if (format == infernix::QType::NVFP4_MUL && layout == infernix::QuantLayout::ExpertRg16) {
+            for (std::uint64_t e = 0; e < shape[0]; ++e) {
+                for (int m = 0; m < 3; ++m) {
+                    infernix::test::artifact_fixture::put_word(
+                        file.payload, off + g.scale_offset + e * 12 + static_cast<std::size_t>(m) * 4, 0x3f800000U, 4);
+                }
+            }
+        }
+        file.root["objects"].push_back({{"id", id},
+                                        {"kind", "tensor"},
+                                        {"shape", shape},
+                                        {"format", infernix::artifact::format_name(format)},
+                                        {"layout", infernix::artifact::layout_name(layout)},
+                                        {"offset", off},
+                                        {"bytes", g.bytes}});
+    }
+
+    void resource(const std::string& role, const std::string& bytes) {
+        const auto off = file.payload.size();
+        for (const char c : bytes) { file.payload.push_back(std::byte(c)); }
+        file.root["objects"].push_back({{"id", role},
+                                        {"kind", "resource"},
+                                        {"encoding", "raw_bytes_v1"},
+                                        {"offset", off},
+                                        {"bytes", bytes.size()}});
+        file.root["components"]["text"]["resources"][role] = role;
+    }
+
+    void use(const std::string& name, const std::string& input) {
+        file.root["uses"].push_back({{"parameter", name}, {"input", input}, {"activation_policy", "A16Only"}});
+    }
+
+    void parameter(const std::string& name, std::vector<std::uint64_t> shape, const std::string& input = {},
+                   infernix::QType format = infernix::QType::BF16,
+                   infernix::QuantLayout layout = infernix::QuantLayout::Contiguous) {
+        tensor(name, std::move(shape), format, layout);
+        file.root["bindings"][name] = {{"object", name}};
+        if (!input.empty()) { use(name, input); }
+    }
+
+    Qwen4ScreenFixture(std::uint32_t h, HeadKind head_kind, bool include_screen,
+                       std::uint32_t vocab_size = 272, std::uint32_t screen_rows = 0) {
+        using infernix::QType;
+        using infernix::QuantLayout;
+        using infernix::test::artifact_fixture::Json;
+
+        const std::uint32_t kVocab = vocab_size;
+        const infernix::models::qwen4_exp::NgramConfig ngram{
+            .vocab_size = kVocab, .eos_token_id = 0, .ngram_size = 3, .heads_per_ngram = 2,
+            .ngram_vocab_size_base = 1000, .make_ngram_vocab_size_divisible_by = 16, .seed = 1234};
+        const std::uint64_t rows = infernix::models::qwen4_exp::NgramHash(ngram, 0).table_rows();
+        const std::uint64_t row_bytes = 16, per_block = 4096 / row_bytes;
+        const std::uint64_t blocks = (rows + per_block - 1) / per_block;
+
+        file.payload.clear();
+        file.root = {
+            {"components",
+             {{"text",
+               {{"config",
+                 {{"architectures", {"Qwen4ExpForCausalLM"}},
+                  {"model_type", "qwen4_exp_text"},
+                  {"hidden_size", h},
+                  {"vocab_size", kVocab},
+                  {"num_hidden_layers", 2},
+                  {"max_position_embeddings", 4096},
+                  {"tie_word_embeddings", false},
+                  {"rms_norm_eps", 1e-6},
+                  {"layer_types", {"linear_attention", "full_attention"}},
+                  {"num_attention_heads", 4},
+                  {"num_key_value_heads", 1},
+                  {"head_dim", 64},
+                  {"rope_parameters", {{"rope_theta", 10000000.0}, {"partial_rotary_factor", 0.25}, {"mrope_section", {3, 3, 2}}}},
+                  {"linear_num_key_heads", 2},
+                  {"linear_key_head_dim", 16},
+                  {"linear_num_value_heads", 4},
+                  {"linear_value_head_dim", 16},
+                  {"linear_conv_kernel_dim", 4},
+                  {"output_gate_type", "sigmoid"},
+                  {"num_experts", 8},
+                  {"num_experts_per_tok", 2},
+                  {"moe_intermediate_size", 32},
+                  {"shared_expert_intermediate_size", 32},
+                  {"norm_topk_prob", true},
+                  {"hc_count", 4},
+                  {"hc_lowrank", 8},
+                  {"indexer_n_heads", 2},
+                  {"indexer_kv_heads", 1},
+                  {"indexer_head_dim", 32},
+                  {"indexer_budget", 64},
+                  {"indexer_compress_ratio", 4},
+                  {"ple_layer_ids", {1}},
+                  {"ple_embed_dim", 64},
+                  {"ple_conv_kernel_size", 4},
+                  {"ngram_size", 3},
+                  {"heads_per_ngram", 2},
+                  {"ngram_vocab_size_base", 1000},
+                  {"make_ngram_vocab_size_divisible_by", 16},
+                  {"seed", 1234},
+                  {"split_ngram_parts", 1},
+                  {"eos_token_id", 0},
+                  {"ngram_table",
+                   {{"format", "fp8_e4m3fn"},
+                    {"rows", rows},
+                    {"row_bytes", row_bytes},
+                    {"rows_per_block", per_block},
+                    {"block_bytes", 4096},
+                    {"header_bytes", 4096},
+                    {"blocks", blocks},
+                    {"file_bytes", 4096 + blocks * 4096},
+                    {"volume_id", "000102030405060708090a0b0c0d0e0f"}}}}}}}}},
+            {"objects", Json::array()},
+            {"bindings", Json::object()},
+            {"uses", Json::array()},
+            {"metadata", {{"name", "qwen4-screen-test"}}},
+        };
+
+        const std::uint64_t width = 4ULL * h;
+        parameter("text/token_embedding", {kVocab, h});
+        if (head_kind == HeadKind::SplitBf16) {
+            tensor("output-head-storage", {kVocab, h}, QType::BF16, QuantLayout::Contiguous);
+            const std::uint64_t mid = (kVocab / 2) * h;
+            file.root["bindings"]["text/output_head"] = {
+                {"parts", Json::array({{{"object", "output-head-storage"}, {"range", {0, mid}}},
+                                       {{"object", "output-head-storage"}, {"range", {mid, std::uint64_t(kVocab) * h}}}})}};
+            use("text/output_head", "text/final_hidden");
+        } else if (head_kind == HeadKind::Fp8Row) {
+            parameter("text/output_head", {kVocab, h}, "text/final_hidden", QType::FP8_E4M3FN_ROW_BF16,
+                      QuantLayout::RowScale);
+        } else {
+            parameter("text/output_head", {kVocab, h}, "text/final_hidden");
+        }
+
+        const auto add_hc = [&](const std::string& prefix, bool combine) {
+            parameter(prefix + "norm", {width});
+            parameter(prefix + "down", {8, width}, prefix + "input");
+            parameter(prefix + "up", {width, 8}, prefix + "mix_activation");
+            if (combine) { parameter(prefix + "inject", {4, width}, prefix + "input"); }
+        };
+        add_hc("text/final_mixer/", false);
+
+        for (int layer = 0; layer < 2; ++layer) {
+            const std::string lp = "text/layers/" + std::to_string(layer) + "/";
+            if (layer == 0) {
+                const std::string pp = lp + "ple/", pi = lp + "ple/embeddings";
+                parameter(pp + "key_projection", {width, 64}, pi);
+                parameter(pp + "value_projection", {h, 64}, pi);
+                parameter(pp + "key_norm", {width});
+                parameter(pp + "query_norm", {width});
+                parameter(pp + "conv_norm", {width});
+                parameter(pp + "convolution", {4, width});
+                parameter(pp + "ngram_scale", {1});
+            }
+            add_hc(lp + "attn_hc/", true);
+            if (layer == 0) {
+                const std::string gp = lp + "gdn/", gi = lp + "mixer_input";
+                parameter(gp + "query", {32, h}, gi);
+                parameter(gp + "key", {32, h}, gi);
+                parameter(gp + "value", {64, h}, gi);
+                parameter(gp + "z", {64, h}, gi);
+                parameter(gp + "a_projection", {4, h}, gi);
+                parameter(gp + "b_projection", {4, h}, gi);
+                parameter(gp + "a_log", {4}, {}, QType::FP32);
+                parameter(gp + "dt_bias", {4}, {}, QType::FP32);
+                parameter(gp + "convolution", {4, 128});
+                parameter(gp + "norm", {16});
+                parameter(gp + "output", {h, 64}, gp + "gated_output");
+            } else {
+                const std::string ap = lp + "attention/", ai = lp + "mixer_input";
+                parameter(ap + "query", {256, h}, ai);
+                parameter(ap + "gate", {256, h}, ai);
+                parameter(ap + "key", {64, h}, ai);
+                parameter(ap + "value", {64, h}, ai);
+                parameter(ap + "index_query", {64, h}, ai);
+                parameter(ap + "index_key", {32, h}, ai);
+                parameter(ap + "query_norm", {64});
+                parameter(ap + "key_norm", {64});
+                parameter(ap + "index_query_norm", {32});
+                parameter(ap + "index_key_norm", {32});
+                parameter(ap + "output", {h, 256}, ap + "gated_output");
+            }
+            add_hc(lp + "mlp_hc/", true);
+            const std::string mp = lp + "moe/", mi = lp + "ffn_input";
+            parameter(mp + "router", {8, h}, mi);
+            parameter(mp + "shared_score", {1, h}, mi);
+            parameter(mp + "shared/gate", {32, h}, mi);
+            parameter(mp + "shared/up", {32, h}, mi);
+            parameter(mp + "shared/down", {h, 32}, mp + "shared/product");
+            parameter(mp + "experts", {8, h, 32}, mi, QType::NVFP4_MUL, QuantLayout::ExpertRg16);
+        }
+        if (include_screen) {
+            const std::uint32_t rows_s = screen_rows != 0 ? screen_rows : kVocab;
+            parameter("screen/output_head", {rows_s, h}, {}, QType::Q2_G64_FP16, QuantLayout::RowSplit);
+        }
+
+        Json vocab    = Json::object();
+        unsigned next = 256;
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            const bool visible =
+                (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174;
+            const unsigned cp = visible ? byte : next++;
+            std::string token;
+            if (cp < 128) {
+                token.push_back(static_cast<char>(cp));
+            } else {
+                token.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+                token.push_back(static_cast<char>(0x80 | (cp & 63)));
+            }
+            vocab[token] = byte;
+        }
+        Json added                = Json::array();
+        Json decoder              = Json::object();
+        const std::array specials = {"<|endoftext|>",  "<|im_start|>",  "<|im_end|>",
+                                     "<think>",        "</think>",      "<|vision_start|>",
+                                     "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"};
+        for (std::size_t i = 0; i < specials.size(); ++i) {
+            const auto token = added_token(static_cast<int>(256 + i), specials[i]);
+            if (i < 8) { added.push_back(token); }
+            decoder[std::to_string(256 + i)] = token;
+        }
+        resource("tokenizer.json",
+                 Json{{"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", Json::array()}}},
+                      {"added_tokens", added}}
+                     .dump());
+        resource("tokenizer_config.json", Json{{"added_tokens_decoder", decoder}}.dump());
+        resource("generation_config.json", Json{{"eos_token_id", {256, 258}}}.dump());
+        resource("chat_template.jinja", "template");
+        file.root["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", file.payload.size()}}});
+        file.write();
+    }
+};
+
+template <class Error>
+bool refuses_with(const std::function<void()>& fn, const std::string& needle) {
+    try {
+        fn();
+    } catch (const Error& error) {
+        return std::string(error.what()).find(needle) != std::string::npos;
+    }
+    return false;
 }
 
 } // namespace
@@ -503,6 +770,145 @@ int main() {
                       "screened-lm-head sets no dense route");
     failures += check(infernix::parse_fast_path("screened-lm-head") == FastPath::ScreenedLmHead,
                       "screened-lm-head parses");
+    {
+        const auto def_load = infernix::models::load_options(options, infernix::models::Architecture::Qwen4Exp);
+        failures += check(!def_load.lm_head_screen && !def_load.screened_lm_head,
+                          "default Generation options do not bind screen/output_head");
+        failures += check(!def_load.proposal_head_screen,
+                          "proposal_head_screen is false without speculative backend");
+
+        infernix::EngineOptions candidate = options;
+        candidate.fast_path_candidates    = {FastPath::ScreenedLmHead};
+        const auto cand_load = infernix::models::load_options(candidate, infernix::models::Architecture::Qwen4Exp);
+        failures += check(cand_load.screened_lm_head && !cand_load.lm_head_screen,
+                          "--fast-path screened-lm-head binds screen/output_head on Qwen4Exp Generation");
+
+        infernix::EngineOptions scoring = candidate;
+        scoring.purpose                 = infernix::EnginePurpose::CausalScoring;
+        const auto scoring_load = infernix::models::load_options(scoring, infernix::models::Architecture::Qwen4Exp);
+        failures += check(scoring_load.screened_lm_head && !scoring_load.lm_head_screen,
+                          "load_options preserves screened_lm_head on CausalScoring so plan_load refuses early");
+
+        infernix::EngineOptions lossless = candidate;
+        lossless.fast_paths              = false;
+        lossless.lossless                = true;
+        failures += check(!infernix::models::load_options(lossless, infernix::models::Architecture::Qwen4Exp).screened_lm_head,
+                          "screened_lm_head is false on lossless route");
+
+        failures += check(!infernix::models::load_options(candidate, infernix::models::Architecture::Qwen3_5).screened_lm_head,
+                          "screened_lm_head is false for non-Qwen4Exp architectures");
+
+        infernix::EngineOptions mtp_opt = options;
+        mtp_opt.speculative.backend       = infernix::SpeculativeBackend::Mtp;
+        mtp_opt.speculative.proposal_head = infernix::ProposalHead::Optimized;
+        failures += check(infernix::models::load_options(mtp_opt, infernix::models::Architecture::Qwen4Exp).proposal_head_screen,
+                          "proposal_head_screen is true for Qwen4Exp Generation MTP Optimized");
+
+        infernix::EngineOptions mtp_full = mtp_opt;
+        mtp_full.speculative.proposal_head = infernix::ProposalHead::Full;
+        failures += check(!infernix::models::load_options(mtp_full, infernix::models::Architecture::Qwen4Exp).proposal_head_screen,
+                          "proposal_head_screen is false for ProposalHead::Full");
+
+        infernix::EngineOptions df_opt = mtp_opt;
+        df_opt.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
+        failures += check(!infernix::models::load_options(df_opt, infernix::models::Architecture::Qwen4Exp).proposal_head_screen,
+                          "proposal_head_screen is false for DFlash2");
+
+        infernix::EngineOptions mtp_score = mtp_opt;
+        mtp_score.purpose                 = infernix::EnginePurpose::CausalScoring;
+        failures += check(!infernix::models::load_options(mtp_score, infernix::models::Architecture::Qwen4Exp).proposal_head_screen,
+                          "proposal_head_screen is false for CausalScoring");
+
+        // Direct plan_load() verification: default vs optional lm_head_screen vs mandatory screened_lm_head.
+        using HeadKind = Qwen4ScreenFixture::HeadKind;
+        {
+            Qwen4ScreenFixture bf16_screened(2048, HeadKind::Bf16, true);
+            const infernix::artifact::Reader reader(bf16_screened.file.entry);
+            const auto fp_cfg = q::fast_path_configuration(reader.directory(), def_load, KvCacheStorage::Int8Group64);
+            failures += check(fp_cfg == (FastPathConfiguration{DenseKernels::Bf16, false, KvCacheStorage::Int8Group64}) &&
+                                  !q::fast_path_qualified(FastPath::ScreenedLmHead, fp_cfg),
+                              "cold fast_path_configuration resolves artifact dense kernels and qualification per config");
+            failures += check(!q::plan_load(reader, def_load).has_output_head_screen(),
+                              "default Generation plan_load leaves screen/output_head unbound");
+            infernix::models::LoadOptions opt_screen = def_load;
+            opt_screen.lm_head_screen                = true;
+            failures += check(q::plan_load(reader, opt_screen).has_output_head_screen(),
+                              "lm_head_screen binds screen/output_head when compatible");
+            failures += check(q::plan_load(reader, cand_load).has_output_head_screen(),
+                              "screened_lm_head binds screen/output_head when compatible");
+            failures += check(refuses_with<std::invalid_argument>(
+                                  [&] { (void)q::plan_load(reader, scoring_load); }, "causal scoring"),
+                              "plan_load refuses CausalScoring + screened_lm_head immediately");
+        }
+        {
+            Qwen4ScreenFixture no_screen(2048, HeadKind::Bf16, false);
+            const infernix::artifact::Reader reader(no_screen.file.entry);
+            infernix::models::LoadOptions opt_screen = def_load;
+            opt_screen.lm_head_screen                = true;
+            failures += check(!q::plan_load(reader, opt_screen).has_output_head_screen(),
+                              "lm_head_screen ignores missing screen/output_head");
+            failures += check(refuses_with<infernix::artifact::ArtifactError>(
+                                  [&] { (void)q::plan_load(reader, cand_load); }, "needs the LM head's 2-bit screen"),
+                              "screened_lm_head refuses missing screen/output_head");
+        }
+        {
+            Qwen4ScreenFixture bad_hidden(64, HeadKind::Bf16, true);
+            const infernix::artifact::Reader reader(bad_hidden.file.entry);
+            infernix::models::LoadOptions opt_screen = def_load;
+            opt_screen.lm_head_screen                = true;
+            failures += check(!q::plan_load(reader, opt_screen).has_output_head_screen(),
+                              "lm_head_screen ignores unsupported hidden_size");
+            failures += check(refuses_with<infernix::artifact::ArtifactError>(
+                                  [&] { (void)q::plan_load(reader, cand_load); }, "hidden_size 2048 or 2560"),
+                              "screened_lm_head refuses unsupported hidden_size");
+        }
+        {
+            Qwen4ScreenFixture fp8_head(2048, HeadKind::Fp8Row, true);
+            const infernix::artifact::Reader reader(fp8_head.file.entry);
+            infernix::models::LoadOptions opt_screen = def_load;
+            opt_screen.lm_head_screen                = true;
+            failures += check(!q::plan_load(reader, opt_screen).has_output_head_screen(),
+                              "lm_head_screen ignores unsupported LM head format");
+            failures += check(refuses_with<infernix::artifact::ArtifactError>(
+                                  [&] { (void)q::plan_load(reader, cand_load); },
+                                  "rescores a BF16 or row-split q8_g32_fp16 LM head"),
+                              "screened_lm_head refuses unsupported LM head format");
+        }
+        {
+            Qwen4ScreenFixture bad_vocab(2048, HeadKind::Bf16, true, 312);
+            const infernix::artifact::Reader reader(bad_vocab.file.entry);
+            infernix::models::LoadOptions opt_screen = def_load;
+            opt_screen.lm_head_screen                = true;
+            failures += check(!q::plan_load(reader, opt_screen).has_output_head_screen(),
+                              "lm_head_screen ignores vocab_size not divisible by 16");
+            failures += check(refuses_with<infernix::artifact::ArtifactError>(
+                                  [&] { (void)q::plan_load(reader, cand_load); }, "multiple of 16"),
+                              "screened_lm_head refuses vocab_size not divisible by 16");
+        }
+        {
+            Qwen4ScreenFixture mismatched_screen(2048, HeadKind::Bf16, true, 272, 256);
+            const infernix::artifact::Reader reader(mismatched_screen.file.entry);
+            infernix::models::LoadOptions opt_screen = def_load;
+            opt_screen.lm_head_screen                = true;
+            failures += check(!q::plan_load(reader, opt_screen).has_output_head_screen(),
+                              "lm_head_screen ignores mismatched screen/output_head shape");
+            failures += check(refuses_with<infernix::artifact::ArtifactError>(
+                                  [&] { (void)q::plan_load(reader, cand_load); },
+                                  "row-split q2_g64_fp16 screen/output_head"),
+                              "screened_lm_head refuses mismatched screen/output_head shape");
+        }
+        {
+            Qwen4ScreenFixture split_head(2048, HeadKind::SplitBf16, true);
+            const infernix::artifact::Reader reader(split_head.file.entry);
+            infernix::models::LoadOptions opt_screen = def_load;
+            opt_screen.lm_head_screen                = true;
+            failures += check(!q::plan_load(reader, opt_screen).has_output_head_screen(),
+                              "lm_head_screen ignores split multi-part LM head");
+            failures += check(refuses_with<infernix::artifact::ArtifactError>(
+                                  [&] { (void)q::plan_load(reader, cand_load); }, "single-object LM head"),
+                              "screened_lm_head refuses split multi-part LM head");
+        }
+    }
 
     // fp16-gdn-state applies to every artifact (36 GDN layers each), stays an unqualified opt-in
     // candidate on qwen4_exp configurations (including Nvfp4, a4=true), keeps a request invariant

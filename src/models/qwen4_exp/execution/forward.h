@@ -27,7 +27,17 @@
 #include <span>
 #include <vector>
 
+namespace infernix::ops {
+struct ScreenedHeadCounters;
+struct ScreenedHeadPolicy;
+}
+
 namespace infernix::models::qwen4_exp::execution {
+
+struct ScreenedHeadStats {
+    ops::ScreenedHeadCounters* counters = nullptr; // [0] proposal_head, [1] lm_head
+    float* audit_logits                 = nullptr; // [max_head_rows, kScreenedHeadMaxColumns] when auditing
+};
 
 // Columns of one MTP call inside a prefill chunk (bounds the drafter's share of the workspace);
 // the Program stages the chunk's RoPE positions per sub-chunk of this many cells.
@@ -298,7 +308,7 @@ class Forward {
 public:
     Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
             ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context,
-            ForwardFastPaths fast_paths);
+            ForwardFastPaths fast_paths, ScreenedHeadStats screened_stats = {});
     ~Forward();
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -448,6 +458,7 @@ private:
                Tensor* next_norm_out = nullptr);
     void wait_layer(const ForwardBatch& batch, std::size_t entry);
     void mtp_block(const MtpCall& call, const Tensor& residual);
+    [[nodiscard]] ops::ScreenedHeadPolicy screened_policy(bool proposal, const Tensor& x, cudaStream_t s);
     // The dense projections' route flags for the current call: ForwardFastPaths::prefill_routes
     // (ggml-bf16-prefill, f16-accumulate-prefill, --a8-activations' prefill routes) only in eager calls
     // (prefill chunks, forced tokens), so decode and verification rounds keep their routes whatever their
@@ -484,6 +495,8 @@ private:
     std::vector<std::int32_t> guess_columns_;
     // The CPU-served and streamed experts of gated calls (diagnostics).
     std::uint64_t split_cpu_experts_ = 0, split_streamed_experts_ = 0;
+    // Borrowed Program-owned per-head selection counters and optional exact audit buffer.
+    ScreenedHeadStats screened_stats_;
 
 public:
     struct SplitStats {

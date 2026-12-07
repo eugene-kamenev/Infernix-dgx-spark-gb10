@@ -55,6 +55,16 @@ frequent tokens of a token ranking, the repository's by default
 (`--ranking tools/freq_corpus/fixtures/ranking/ranking.train.counts.i64`), and it keeps 131,072 of
 them by default (`--proposal-rows`). The ordinary full-vocabulary output head is retained.
 
+`--screen-heads` (supported on `qwen4_exp` conversions with `hidden_size` in `{2048, 2560}` and
+head row counts divisible by `16`) appends 2-bit `q2_g64_fp16` (`row_split_k128_v1`,
+`grouped_mse_norm`) trailing screens only for the heads the runtime can rescore:
+`screen/output_head` when `text/output_head` is a single-object `bf16` (`contiguous_le_v1`) or
+row-split `q8_g32_fp16` (`row_split_k128_v1`) binding (`178.8 MB` at `H = 2560`, `143.0 MB` at
+`H = 2048`; automatically omitted for NVFP4/FP8 output heads), and `screen/proposal_head` when
+`--proposal` writes a single-object row-split `q4_g64_fp16` `proposal/head` (`94.4 MB` at
+`H = 2560`, `75.5 MB` at `H = 2048`). Conversion fails if `--screen-heads` is requested when
+neither head is screenable.
+
 The built-in recipes are ordinary Python functions in
 [`official_recipes.py`](../tools/convert/official_recipes.py):
 
@@ -173,7 +183,11 @@ python3 -m tools.convert \
 
 The default entry function is `configure`; `--recipe my_recipe.py:customize` selects another
 function. Alternatively, use an official `--recipe` and put only the changes in an `--override`
-file. Overrides run after the base recipe and optional proposal-head setup.
+file. Overrides run after the base recipe and optional proposal-head setup. When `--screen-heads`
+is enabled, `reconcile_screen_heads` runs after `--override` to drop screens whose target head was
+overridden to an unscreenable format, layout, or shape, sync untouched screen shapes and sources to
+each head's own selection (preserving explicit `screen/*` overrides), and record the resolved screen
+assignments in `provenance["screen_heads"]`.
 
 `model.parameters` maps logical names to their shape, source and mathematical inputs. To see the
 available names for your selected components, a recipe can print them:

@@ -766,7 +766,8 @@ __device__ std::uint64_t select_key(const std::uint64_t (&keys)[kEntriesPerThrea
 
 // Selects column `column`'s rows to rescore from its lists ([grid][kListLength]) into s.rows / s.screen
 // in list order; returns their count.
-__device__ int select_rows(const float2* lists, int grid, float margin, int ranks, int cap, SelectShared& s) {
+__device__ int select_rows(const float2* lists, int grid, float margin, int ranks, int cap, SelectShared& s,
+                           ScreenedHeadCounters* counters = nullptr) {
     const int tid     = static_cast<int>(threadIdx.x);
     const int entries = grid * kListLength;
     std::uint64_t keys[kEntriesPerThread];
@@ -793,6 +794,16 @@ __device__ int select_rows(const float2* lists, int grid, float margin, int rank
     within = block_sum(within, s);
     valid  = block_sum(valid, s);
     const int target = min(min(max(within, ranks), cap), valid);
+    const int kept   = min(target, kMaxRescored);
+    if (counters != nullptr && tid == 0) {
+        const int by_cap    = max(within - kept, 0);
+        const int by_margin = max(valid - max(within, kept), 0);
+        atomicAdd(&counters->columns, 1ULL);
+        atomicAdd(&counters->list_candidates, static_cast<unsigned long long>(valid));
+        atomicAdd(&counters->rescored, static_cast<unsigned long long>(kept));
+        if (by_margin > 0) { atomicAdd(&counters->margin_dropped, static_cast<unsigned long long>(by_margin)); }
+        if (by_cap > 0) { atomicAdd(&counters->cap_dropped, static_cast<unsigned long long>(by_cap)); }
+    }
     // Within the bounds every row within the margin is taken; otherwise the `target` largest keys (the
     // keys at or above the target-th, which is the cut).
     const bool by_margin    = target == within;
@@ -821,7 +832,7 @@ __device__ int select_rows(const float2* lists, int grid, float margin, int rank
         offset += total;
         __syncthreads();
     }
-    return min(target, kMaxRescored);
+    return kept;
 }
 
 // ---- Exact rows (the narrow mapping of projection_fp32: lane l sums chunks l, l + 32, ... of eight
@@ -925,6 +936,7 @@ struct TopParams {
     float* logprobs_out;     // [ranks, T]
     const std::int32_t* row_ids;
     std::int32_t* tokens;
+    ScreenedHeadCounters* counters;
 };
 
 // The normalizer's tail rows, those at their screen scores, stand for their exact logits at s + v / 2:
@@ -960,7 +972,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
             __ldcg(reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * Hidden) + i);
     }
     const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
-                              p.ranks, p.cap, s.select);
+                              p.ranks, p.cap, s.select, p.counters);
     __syncthreads();
     for (int e = warp; e < n; e += kSelectWarps) {
         const float v = q4_row<Hidden>(p.codes, p.scales, s.select.rows[e], p.padded_k, s.x, lane);
@@ -1071,6 +1083,7 @@ struct ListParams {
     std::int32_t cap;
     std::int32_t* entries; // [T][cap]
     std::int32_t* counts;  // [T]
+    ScreenedHeadCounters* counters;
 };
 
 __global__ void __launch_bounds__(kSelectThreads) screened_list_kernel(ListParams p) {
@@ -1078,7 +1091,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_list_kernel(ListParam
     const int tid = static_cast<int>(threadIdx.x), column = static_cast<int>(blockIdx.x);
     pdl::enter();
     const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
-                              p.ranks, p.cap, s);
+                              p.ranks, p.cap, s, p.counters);
     __syncthreads();
     // Every slot holds a row (the tail repeats the first), so a gathered tile reads only valid rows.
     for (int i = tid; i < p.cap; i += kSelectThreads) {
@@ -1100,6 +1113,7 @@ struct CompactQ8Params {
     std::int32_t* compact_ids; // [T][cap]
     float* compact_logits;     // [T][cap]
     std::int32_t* counts;      // [T]
+    ScreenedHeadCounters* counters;
 };
 
 template <int Hidden>
@@ -1119,7 +1133,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_compact_q8_kernel(Com
             __ldcg(reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * Hidden) + i);
     }
     const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
-                              p.ranks, p.cap, s.select);
+                              p.ranks, p.cap, s.select, p.counters);
     __syncthreads();
     const std::size_t base = static_cast<std::size_t>(column) * p.cap;
     for (int e = warp; e < n; e += kSelectWarps) {
@@ -1159,6 +1173,151 @@ __global__ void __launch_bounds__(kSelectThreads) q8_rescore_kernel(Q8RescorePar
     if (lane == 0) { p.logits[static_cast<std::size_t>(column) * p.vocab_rows + row] = v; }
 }
 
+struct AuditParams {
+    const float* exact_logits;    // [R, T]
+    const float* screened_logits; // [R, T] or compact_logits [cap, T]
+    const std::int32_t* ids;      // rows_out [ranks, T] or selected/compact ids [cap, T]
+    const std::int32_t* counts;   // null for Form == 0, else [T]
+    std::int32_t rows;
+    std::int32_t valid_rows;
+    std::int32_t stride; // ranks for Form == 0, cap otherwise
+    ScreenedHeadCounters* counters;
+};
+
+struct AuditShared {
+    float val[kSelectWarps];
+    int row[kSelectWarps];
+    int found;
+};
+
+template <bool Bf16Tie, int Form>
+__global__ void __launch_bounds__(kSelectThreads) screened_audit_kernel(AuditParams p) {
+    __shared__ AuditShared s;
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const int column = static_cast<int>(blockIdx.x);
+    pdl::enter();
+
+    const auto reduce_argmax = [&](const float* col_ptr) {
+        float best_v = negative_infinity();
+        int best_r   = INT_MAX;
+        for (int r = tid; r < p.valid_rows; r += kSelectThreads) {
+            float v = __ldcg(col_ptr + r);
+            if constexpr (Bf16Tie) { v = __bfloat162float(__float2bfloat16_rn(v)); }
+            if (ranks_above(v, r, best_v, best_r)) {
+                best_v = v;
+                best_r = r;
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+            const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+            if (ranks_above(ov, orow, best_v, best_r)) {
+                best_v = ov;
+                best_r = orow;
+            }
+        }
+        if (lane == 0) {
+            s.val[warp] = best_v;
+            s.row[warp] = best_r;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            best_v = lane < kSelectWarps ? s.val[lane] : negative_infinity();
+            best_r = lane < kSelectWarps ? s.row[lane] : INT_MAX;
+#pragma unroll
+            for (int offset = kSelectWarps / 2; offset > 0; offset >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+                const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+                if (ranks_above(ov, orow, best_v, best_r)) {
+                    best_v = ov;
+                    best_r = orow;
+                }
+            }
+            if (lane == 0) { s.row[0] = best_r; }
+        }
+        __syncthreads();
+        return s.row[0];
+    };
+
+    const int exact_best_row = reduce_argmax(p.exact_logits + static_cast<std::size_t>(column) * p.rows);
+
+    int served_best_row = INT_MAX;
+    bool in_candidates  = false;
+    if constexpr (Form == 0) {
+        if (tid == 0) {
+            served_best_row = p.ids[static_cast<std::size_t>(column) * p.stride];
+            in_candidates   = served_best_row == exact_best_row;
+        }
+    } else if constexpr (Form == 1) {
+        served_best_row = reduce_argmax(p.screened_logits + static_cast<std::size_t>(column) * p.rows);
+        if (tid == 0) { s.found = 0; }
+        __syncthreads();
+        const int count             = p.counts[column];
+        const std::int32_t* entries = p.ids + static_cast<std::size_t>(column) * p.stride;
+        for (int i = tid; i < count; i += kSelectThreads) {
+            if (entries[i] == exact_best_row) { s.found = 1; }
+        }
+        __syncthreads();
+        if (tid == 0) { in_candidates = s.found != 0; }
+    } else {
+        if (tid == 0) { s.found = 0; }
+        __syncthreads();
+        const int count             = p.counts[column];
+        const std::int32_t* entries = p.ids + static_cast<std::size_t>(column) * p.stride;
+        const float* scores         = p.screened_logits + static_cast<std::size_t>(column) * p.stride;
+        float best_v                = negative_infinity();
+        int best_r                  = INT_MAX;
+        for (int i = tid; i < count; i += kSelectThreads) {
+            const int row = entries[i];
+            if (row == exact_best_row) { s.found = 1; }
+            const float v = scores[i];
+            if (ranks_above(v, row, best_v, best_r)) {
+                best_v = v;
+                best_r = row;
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+            const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+            if (ranks_above(ov, orow, best_v, best_r)) {
+                best_v = ov;
+                best_r = orow;
+            }
+        }
+        if (lane == 0) {
+            s.val[warp] = best_v;
+            s.row[warp] = best_r;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            best_v = lane < kSelectWarps ? s.val[lane] : negative_infinity();
+            best_r = lane < kSelectWarps ? s.row[lane] : INT_MAX;
+#pragma unroll
+            for (int offset = kSelectWarps / 2; offset > 0; offset >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+                const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+                if (ranks_above(ov, orow, best_v, best_r)) {
+                    best_v = ov;
+                    best_r = orow;
+                }
+            }
+            if (lane == 0) { s.row[0] = best_r; }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            served_best_row = s.row[0];
+            in_candidates   = s.found != 0;
+        }
+    }
+    if (tid == 0) {
+        atomicAdd(&p.counters->audited_columns, 1ULL);
+        if (!in_candidates) { atomicAdd(&p.counters->candidate_misses, 1ULL); }
+        if (served_best_row != exact_best_row) { atomicAdd(&p.counters->top1_mismatches, 1ULL); }
+    }
+}
+
 // ---- Host side
 
 void require(bool condition, const std::string& message) {
@@ -1180,6 +1339,13 @@ void validate_policy(const ScreenedHeadPolicy& policy) {
     require(std::isfinite(policy.margin) && policy.margin >= 0.0F, "the margin must be finite and non-negative");
     require(policy.rescored >= 32 && policy.rescored <= kMaxRescored && policy.rescored % 32 == 0,
             "rescored rows must be a multiple of 32 in [32, 256]");
+    require(policy.counters == nullptr ||
+                reinterpret_cast<std::uintptr_t>(policy.counters) % alignof(unsigned long long) == 0,
+            "counters must be 8-byte aligned");
+    require(policy.audit_exact_logits == nullptr ||
+                (policy.counters != nullptr &&
+                 reinterpret_cast<std::uintptr_t>(policy.audit_exact_logits) % alignof(float) == 0),
+            "audit_exact_logits requires non-null counters and 4-byte alignment");
 }
 
 std::int32_t validate_x(const Tensor& x) {
@@ -1599,8 +1765,21 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
                             .rows_out     = static_cast<std::int32_t*>(rows.data),
                             .logprobs_out = static_cast<float*>(logprobs.data),
                             .row_ids      = mapped ? static_cast<const std::int32_t*>(row_ids.data) : nullptr,
-                            .tokens       = mapped ? static_cast<std::int32_t*>(tokens.data) : nullptr};
+                            .tokens       = mapped ? static_cast<std::int32_t*>(tokens.data) : nullptr,
+                            .counters     = policy.counters};
         CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_top_kernel<Hidden>, top));
+        if (policy.counters != nullptr && policy.audit_exact_logits != nullptr) {
+            const AuditParams audit{.exact_logits    = policy.audit_exact_logits,
+                                    .screened_logits = nullptr,
+                                    .ids             = static_cast<const std::int32_t*>(rows.data),
+                                    .counts          = nullptr,
+                                    .rows            = R,
+                                    .valid_rows      = valid_rows,
+                                    .stride          = ranks,
+                                    .counters        = policy.counters};
+            CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                            screened_audit_kernel<true, 0>, audit));
+        }
     });
 }
 
@@ -1624,8 +1803,9 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
                               .margin  = policy.margin,
                               .ranks   = 1,
                               .cap     = policy.rescored,
-                              .entries = static_cast<std::int32_t*>(scratch.entries.data),
-                              .counts  = static_cast<std::int32_t*>(scratch.counts.data)};
+                              .entries  = static_cast<std::int32_t*>(scratch.entries.data),
+                              .counts   = static_cast<std::int32_t*>(scratch.counts.data),
+                              .counters = policy.counters};
         CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_list_kernel, list));
         if (rows_bf16) {
             detail::screened_head::bf16_rescore(x, bf16_head.data, R, hidden, T, list.entries, list.counts,
@@ -1645,6 +1825,18 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
             CUDA_CHECK(
                 pdl::launch_consumer({dim3((warps + kSelectWarps - 1) / kSelectWarps), dim3(kSelectThreads), 0, stream},
                                      q8_rescore_kernel<Hidden>, q8));
+        }
+        if (policy.counters != nullptr && policy.audit_exact_logits != nullptr) {
+            const AuditParams audit{.exact_logits    = policy.audit_exact_logits,
+                                    .screened_logits = static_cast<const float*>(logits.data),
+                                    .ids             = list.entries,
+                                    .counts          = list.counts,
+                                    .rows            = R,
+                                    .valid_rows      = valid_rows,
+                                    .stride          = policy.rescored,
+                                    .counters        = policy.counters};
+            CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                            screened_audit_kernel<true, 1>, audit));
         }
     });
 }
@@ -1677,13 +1869,14 @@ void screened_head_compact(const Tensor& x, const Tensor& bf16_head, const Weigh
         const int grid               = run_screen<Hidden, false, false>(params, stream);
         const std::int32_t min_ranks = std::min<std::int32_t>(2, valid_rows);
         if (rows_bf16) {
-            const ListParams list{.lists   = static_cast<const float2*>(scratch.lists.data),
-                                  .grid    = grid,
-                                  .margin  = policy.margin,
-                                  .ranks   = min_ranks,
-                                  .cap     = policy.rescored,
-                                  .entries = static_cast<std::int32_t*>(compact_ids.data),
-                                  .counts  = static_cast<std::int32_t*>(compact_counts.data)};
+            const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
+                                  .grid     = grid,
+                                  .margin   = policy.margin,
+                                  .ranks    = min_ranks,
+                                  .cap      = policy.rescored,
+                                  .entries  = static_cast<std::int32_t*>(compact_ids.data),
+                                  .counts   = static_cast<std::int32_t*>(compact_counts.data),
+                                  .counters = policy.counters};
             CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_list_kernel, list));
             detail::screened_head::bf16_rescore_compact(x, bf16_head.data, hidden, T, list.entries, list.counts,
                                                         policy.rescored, static_cast<float*>(compact_logits.data),
@@ -1700,9 +1893,22 @@ void screened_head_compact(const Tensor& x, const Tensor& bf16_head, const Weigh
                                      .cap            = policy.rescored,
                                      .compact_ids    = static_cast<std::int32_t*>(compact_ids.data),
                                      .compact_logits = static_cast<float*>(compact_logits.data),
-                                     .counts         = static_cast<std::int32_t*>(compact_counts.data)};
+                                     .counts         = static_cast<std::int32_t*>(compact_counts.data),
+                                     .counters       = policy.counters};
             CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
                                             screened_compact_q8_kernel<Hidden>, q8));
+        }
+        if (policy.counters != nullptr && policy.audit_exact_logits != nullptr) {
+            const AuditParams audit{.exact_logits    = policy.audit_exact_logits,
+                                    .screened_logits = static_cast<const float*>(compact_logits.data),
+                                    .ids             = static_cast<const std::int32_t*>(compact_ids.data),
+                                    .counts          = static_cast<const std::int32_t*>(compact_counts.data),
+                                    .rows            = screen.n,
+                                    .valid_rows      = valid_rows,
+                                    .stride          = policy.rescored,
+                                    .counters        = policy.counters};
+            CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                            screened_audit_kernel<false, 2>, audit));
         }
     });
 }

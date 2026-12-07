@@ -14,7 +14,7 @@ from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from . import qwen4_exp
-from .screen import add_screen_heads
+from .screen import add_screen_heads, describe_screen_heads, reconcile_screen_heads
 from .qwen3_5 import build_model
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
@@ -298,13 +298,21 @@ def main(argv=None):
         _function(args.recipe)(model, recipe, sources)
         if args.proposal:
             add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
-        if args.screen_heads:
-            # After every other parameter: the copies are the artifact's last objects.
+        screen_heads: tuple[str, ...] = ()
+        if args.screen_heads and args.override:
             if not qwen4 or gguf_store is not None:
                 raise ValueError("--screen-heads screens a Qwen4Exp artifact converted from its checkpoint (not --gguf)")
-            add_screen_heads(recipe)
+            add_screen_heads(recipe, allow_empty=True)
         if args.override:
             _function(args.override)(model, recipe, sources)
+        if args.screen_heads:
+            # After every other parameter and override: the copies are the artifact's last objects.
+            if not qwen4 or gguf_store is not None:
+                raise ValueError("--screen-heads screens a Qwen4Exp artifact converted from its checkpoint (not --gguf)")
+            if args.override:
+                screen_heads = reconcile_screen_heads(recipe)
+            else:
+                screen_heads = add_screen_heads(recipe)
 
         def progress(index, total, job):
             label = job.parameters[0]
@@ -329,7 +337,7 @@ def main(argv=None):
         if args.proposal:
             provenance["ranking"] = str(args.ranking)
         if args.screen_heads:
-            provenance["screen_heads"] = {"format": "q2_g64_fp16", "method": "grouped_mse_norm"}
+            provenance["screen_heads"] = describe_screen_heads(recipe, screen_heads)
         report = convert(
             model,
             recipe,

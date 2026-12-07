@@ -577,13 +577,30 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     }
     // The converter's 2-bit screens (screen/*, --screen-heads): bound when present for their consumer (an
     // artifact without them loads as before); only the screened-lm-head candidate refuses an artifact that
-    // lacks its screen.
+    // lacks its screen or uses an unsupported head shape/format.
+    const auto single_part_screen = [&](std::string_view name, std::uint64_t rows, std::uint64_t cols) {
+        const auto& directory_bindings = reader.directory().bindings;
+        const auto found               = directory_bindings.find(name);
+        if (found == directory_bindings.end() || found->second.parts.size() != 1) { return false; }
+        const auto& part   = found->second.parts.front();
+        const auto& tensor = reader.directory().tensor(part.object);
+        return tensor.shape.size() == 2 && tensor.shape[0] == rows && tensor.shape[1] == cols &&
+               part.begin == 0 && part.end == rows * cols &&
+               artifact::parse_format(tensor.format) == QType::Q2_G64_FP16 &&
+               artifact::parse_layout(tensor.layout) == QuantLayout::RowSplit;
+    };
     // The MTP drafter's proposal head (--lm-head-draft) scores its rows from its screen and rescores the
-    // near-best ones exactly (ops::screened_head_top: a row-split q4_g64_fp16 head at H 2560); its drafts are
-    // the exact head's unless the screen misses the best row.
+    // near-best ones exactly (ops::screened_head_top: a row-split q4_g64_fp16 head at H 2048/2560, rows % 16 == 0);
+    // its drafts are the exact head's unless the screen misses the best row.
     const auto screenable_proposal = [&] {
         if (out->config.text.hidden_size != 2560 && out->config.text.hidden_size != 2048) { return false; }
-        for (const auto& part : bindings.weights.at(out->weights.proposal->head.index).reference.binding.parts) {
+        if (out->config.proposal_rows == 0 || out->config.proposal_rows % 16 != 0) { return false; }
+        if (!single_part_screen("screen/proposal_head", out->config.proposal_rows, out->config.text.hidden_size)) {
+            return false;
+        }
+        const auto& parts = bindings.weights.at(out->weights.proposal->head.index).reference.binding.parts;
+        if (parts.size() != 1) { return false; }
+        for (const auto& part : parts) {
             const auto& tensor = reader.directory().tensor(part.object);
             if (artifact::parse_format(tensor.format) != QType::Q4_G64_FP16 ||
                 artifact::parse_layout(tensor.layout) != QuantLayout::RowSplit) {
@@ -597,38 +614,62 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->weights.proposal->screen = bindings.parameter(
             "screen/proposal_head", {out->config.proposal_rows, out->config.text.hidden_size}, {}, QType::Q2_G64_FP16);
     }
+    if (options.screened_lm_head && options.purpose != EnginePurpose::Generation) {
+        throw std::invalid_argument("fast path screened-lm-head does not apply to causal scoring");
+    }
     if ((options.lm_head_screen || options.screened_lm_head) && options.purpose == EnginePurpose::Generation) {
-        if (out->lora && out->lora->output_head) {
-            if (options.screened_lm_head) {
+        const bool has_lora     = out->lora && out->lora->output_head;
+        const bool valid_hidden = out->config.text.hidden_size == 2560 || out->config.text.hidden_size == 2048;
+        const bool valid_rows   = out->config.text.vocab_size > 0 && out->config.text.vocab_size % 16 == 0;
+        const bool has_screen   = binder.contains("screen/output_head");
+        const bool valid_screen =
+            has_screen &&
+            single_part_screen("screen/output_head", out->config.text.vocab_size, out->config.text.hidden_size);
+        const auto& head_parts  = bindings.weights.at(out->weights.output_head.index).reference.binding.parts;
+        const bool single_part  = head_parts.size() == 1;
+        std::string bad_format;
+        for (const auto& part : head_parts) {
+            const auto& tensor     = reader.directory().tensor(part.object);
+            const QType format     = artifact::parse_format(tensor.format);
+            const QuantLayout kind = artifact::parse_layout(tensor.layout);
+            if (format != QType::BF16 && !(format == QType::Q8_G32_FP16 && kind == QuantLayout::RowSplit)) {
+                bad_format = tensor.format;
+                break;
+            }
+        }
+        if (options.screened_lm_head) {
+            if (has_lora) {
                 throw ArtifactError("--fast-path screened-lm-head cannot combine with a --lora adapter on lm_head");
             }
-        } else {
-            // The exact rescore covers a BF16 head (recipe A, FP8, FP4-Local) and a row-split q8_g32_fp16 one
-            // (Dense8, recipe C); with another head the screen stays unbound (the candidate is refused).
-            bool rescored = binder.contains("screen/output_head");
-            std::string head_format;
-            for (const auto& part : bindings.weights.at(out->weights.output_head.index).reference.binding.parts) {
-                const auto& tensor     = reader.directory().tensor(part.object);
-                const QType format     = artifact::parse_format(tensor.format);
-                const QuantLayout kind = artifact::parse_layout(tensor.layout);
-                if (format != QType::BF16 && !(format == QType::Q8_G32_FP16 && kind == QuantLayout::RowSplit)) {
-                    rescored    = false;
-                    head_format = tensor.format;
-                }
+            if (!valid_hidden) {
+                throw ArtifactError("--fast-path screened-lm-head supports hidden_size 2048 or 2560; this artifact has " +
+                                    std::to_string(out->config.text.hidden_size));
             }
-            if (options.screened_lm_head && !binder.contains("screen/output_head")) {
+            if (!valid_rows) {
+                throw ArtifactError("--fast-path screened-lm-head requires vocab_size to be a multiple of 16; this artifact has " +
+                                    std::to_string(out->config.text.vocab_size));
+            }
+            if (!has_screen) {
                 throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen (screen/output_head): "
                                     "convert the artifact with --screen-heads");
             }
-            if (options.screened_lm_head && !head_format.empty()) {
+            if (!valid_screen) {
+                throw ArtifactError(
+                    "--fast-path screened-lm-head requires a single-object [vocab_size, hidden_size] row-split "
+                    "q2_g64_fp16 screen/output_head");
+            }
+            if (!single_part) {
+                throw ArtifactError("--fast-path screened-lm-head requires a single-object LM head");
+            }
+            if (!bad_format.empty()) {
                 throw ArtifactError("--fast-path screened-lm-head rescores a BF16 or row-split q8_g32_fp16 LM head; "
-                                    "this artifact's head is " + head_format);
+                                    "this artifact's head is " + bad_format);
             }
-            if (rescored) {
-                out->weights.output_head_screen = bindings.parameter(
-                    "screen/output_head", {out->config.text.vocab_size, out->config.text.hidden_size}, {},
-                    QType::Q2_G64_FP16);
-            }
+        }
+        if (!has_lora && valid_hidden && valid_rows && valid_screen && single_part && bad_format.empty()) {
+            out->weights.output_head_screen = bindings.parameter(
+                "screen/output_head", {out->config.text.vocab_size, out->config.text.hidden_size}, {},
+                QType::Q2_G64_FP16);
         }
     }
     // Every layer's bank runs the arithmetic parse_config chose (bind_moe checked each against it);

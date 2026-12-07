@@ -1173,6 +1173,120 @@ INFERNIX_OP_TEST(screened_head) {
                 (void)infernix::ops::screened_head_screen_grid(kRows2048, 1, 1024);
             } catch (const std::invalid_argument&) { bad_hidden_threw = true; }
             check(bad_hidden_threw, "screened_head_screen_grid rejects unsupported hidden");
+
+            // Counters & exact-argmax audit: cap-dominated compact call, margin-dominated logits call, and top call.
+            DeviceArray<float> d_exact(exact);
+            DeviceArray<infernix::ops::ScreenedHeadCounters> d_stats(1);
+            const auto zero_stats = [&] {
+                cuda(cudaMemset(d_stats.p, 0, sizeof(infernix::ops::ScreenedHeadCounters)), "memset stats");
+            };
+            const auto exact_argmax = [&](const std::vector<float>& e_vals, int col, bool bf16_cmp) {
+                int best_r   = 0;
+                float best_v = -INFINITY;
+                for (int r = 0; r < kValid2048; ++r) {
+                    float v = e_vals[static_cast<std::size_t>(col) * kRows2048 + r];
+                    if (bf16_cmp) { v = bf16_round(v); }
+                    if (v > best_v) {
+                        best_v = v;
+                        best_r = r;
+                    }
+                }
+                return best_r;
+            };
+
+            {
+                zero_stats();
+                infernix::ops::ScreenedHeadPolicy cap_policy{
+                    .margin = 1000.0F, .rescored = 32, .counters = d_stats.p, .audit_exact_logits = d_exact.p};
+                DeviceArray<std::int32_t> c_ids(static_cast<std::size_t>(cap_policy.rescored) * 4), c_cnt(4);
+                DeviceArray<float> c_log(static_cast<std::size_t>(cap_policy.rescored) * 4);
+                Tensor tc_ids(c_ids.p, DType::I32, {cap_policy.rescored, 4});
+                Tensor tc_log(c_log.p, DType::FP32, {cap_policy.rescored, 4});
+                Tensor tc_cnt(c_cnt.p, DType::I32, {4});
+                infernix::ops::screened_head_compact(x, Tensor{}, w_q8, w_q2, kValid2048, cap_policy, tc_ids, tc_log,
+                                                     tc_cnt, work, nullptr);
+                cuda(cudaDeviceSynchronize(), "screened_head compact cap counters");
+                const auto stats      = d_stats.host().front();
+                const auto ids_h      = c_ids.host();
+                const auto logs_h     = c_log.host();
+                const auto cnts_h     = c_cnt.host();
+                unsigned long long host_misses = 0, host_top1 = 0;
+                for (int col = 0; col < 4; ++col) {
+                    const int exp_r = exact_argmax(exact, col, false);
+                    bool found      = false;
+                    int srv_r       = 0;
+                    float srv_v     = -INFINITY;
+                    for (int i = 0; i < cnts_h[col]; ++i) {
+                        const std::size_t off = static_cast<std::size_t>(col) * cap_policy.rescored + i;
+                        const int r           = ids_h[off];
+                        const float v         = logs_h[off];
+                        if (r == exp_r) { found = true; }
+                        if (v > srv_v || (v == srv_v && r < srv_r)) {
+                            srv_v = v;
+                            srv_r = r;
+                        }
+                    }
+                    if (!found) { ++host_misses; }
+                    if (srv_r != exp_r) { ++host_top1; }
+                }
+                check(stats.columns == 4 && stats.audited_columns == 4, "compact counters tracked 4 columns");
+                check(stats.rescored == 4ULL * 32ULL && stats.margin_dropped == 0 && stats.cap_dropped > 0 &&
+                          stats.list_candidates == stats.rescored + stats.margin_dropped + stats.cap_dropped,
+                      "compact cap-dominated counters satisfy list_candidates == rescored + margin_dropped + cap_dropped");
+                check(stats.candidate_misses == host_misses && stats.top1_mismatches == host_top1,
+                      "compact audit matches exact FP32 candidate_misses and top1_mismatches");
+            }
+            {
+                zero_stats();
+                infernix::ops::ScreenedHeadPolicy margin_policy{
+                    .margin = 0.0F, .rescored = 64, .counters = d_stats.p, .audit_exact_logits = d_exact.p};
+                infernix::ops::screened_head_logits(x, Tensor{}, w_q8, w_q2, kValid2048, margin_policy, logits, work,
+                                                    nullptr);
+                cuda(cudaDeviceSynchronize(), "screened_head logits margin counters");
+                const auto stats = d_stats.host().front();
+                const auto l_h   = d_logits.host();
+                unsigned long long host_top1 = 0;
+                for (int col = 0; col < 4; ++col) {
+                    const int exp_r = exact_argmax(exact, col, true);
+                    const int srv_r = exact_argmax(l_h, col, true);
+                    if (srv_r != exp_r) { ++host_top1; }
+                }
+                check(stats.columns == 4 && stats.audited_columns == 4, "logits margin counters tracked 4 columns");
+                check(stats.cap_dropped == 0 && stats.margin_dropped > 0 && stats.rescored >= 4 &&
+                          stats.list_candidates == stats.rescored + stats.margin_dropped + stats.cap_dropped,
+                      "logits margin-dominated counters satisfy conservation identity");
+                check(stats.top1_mismatches == host_top1, "logits audit matches BF16 top1_mismatches");
+            }
+            {
+                zero_stats();
+                const auto q4_p = infernix::test::quantized_weight::make_patterned_weight(
+                    QType::Q4_G64_FP16, kRows2048, kH2048, 613U);
+                DeviceArray<std::uint8_t> d_q4(q4_p.payload);
+                const Weight w_q4    = q4_p.device_weight(d_q4.p);
+                const auto exact_q4  = exact_logits(x, &w_q4, nullptr, kRows2048);
+                DeviceArray<float> d_exact_q4(exact_q4);
+                infernix::ops::ScreenedHeadPolicy top_policy{
+                    .margin = 5.0F, .rescored = 32, .counters = d_stats.p, .audit_exact_logits = d_exact_q4.p};
+                DeviceArray<std::int32_t> top_rows(4 * 4);
+                DeviceArray<float> top_lps(4 * 4);
+                Tensor t_rows(top_rows.p, DType::I32, {4, 4});
+                Tensor t_lps(top_lps.p, DType::FP32, {4, 4});
+                Tensor empty;
+                infernix::ops::screened_head_top(x, w_q4, w_q2, kValid2048, top_policy, t_rows, t_lps, empty, empty,
+                                                 work, nullptr);
+                cuda(cudaDeviceSynchronize(), "screened_head top counters");
+                const auto stats  = d_stats.host().front();
+                const auto rows_h = top_rows.host();
+                unsigned long long host_top1 = 0;
+                for (int col = 0; col < 4; ++col) {
+                    if (rows_h[static_cast<std::size_t>(col) * 4] != exact_argmax(exact_q4, col, true)) { ++host_top1; }
+                }
+                check(stats.columns == 4 && stats.audited_columns == 4 &&
+                          stats.list_candidates == stats.rescored + stats.margin_dropped + stats.cap_dropped,
+                      "top counters satisfy conservation identity");
+                check(stats.candidate_misses == host_top1 && stats.top1_mismatches == host_top1,
+                      "top audit matches exact Q4 BF16 top-1 mismatches");
+            }
         }
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

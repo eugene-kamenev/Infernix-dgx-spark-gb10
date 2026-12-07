@@ -60,9 +60,11 @@ void require_q8(const Weight& weight, const char* name) {
 } // namespace
 
 DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, ProposalHead head, DeviceContext& device,
-                 WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context)
+                 WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context,
+                 ops::ScreenedHeadCounters* proposal_counters, float* audit_logits)
     : parameters_(parameters), p_(parameters.dflash2.value()), config_(config), text_(parameters.model.config().text),
-      head_(head), device_(device), work_(work), ring_(std::move(ring)), max_context_(max_context) {
+      head_(head), device_(device), work_(work), ring_(std::move(ring)), max_context_(max_context),
+      proposal_counters_(proposal_counters), audit_logits_(audit_logits) {
     if (ring_.size() != config_.layers || p_.layers.size() != config_.layers) {
         throw std::invalid_argument("Qwen4Exp DFlash2: one context ring layer per drafter layer");
     }
@@ -133,7 +135,14 @@ void DFlash2::head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores)
             Tensor h_slice           = hidden.slice(1, c0, chunk);
             Tensor id_slice          = ids.slice(1, c0, chunk);
             Tensor sc_slice          = scores.slice(1, c0, chunk);
-            ops::screened_head_top(h_slice, head.rows->weight, *head.screen, rows, kScreenedHeadPolicy, id_slice,
+            ops::ScreenedHeadPolicy policy = kScreenedHeadPolicy;
+            policy.counters                = proposal_counters_;
+            if (audit_logits_ != nullptr) {
+                Tensor exact(audit_logits_, DType::FP32, {rows, chunk});
+                ops::projection_fp32(h_slice, head.rows->weight, exact, s);
+                policy.audit_exact_logits = static_cast<const float*>(exact.data);
+            }
+            ops::screened_head_top(h_slice, head.rows->weight, *head.screen, rows, policy, id_slice,
                                    sc_slice, unmapped, unmapped, work_, s);
         }
         Tensor flat = ids.view({kCandidates * columns});

@@ -1472,6 +1472,29 @@ public:
             experts.split_stream = overlap_.split_stream;
             experts.split_events = overlap_.split_events;
         }
+        // Screened-head diagnostics and optional exact-head audit buffer (allocated before
+        // size_expert_frames so the VRAM budget accounts for the audit buffer on offloaded runs).
+        screened_head_audit_ = temporary_switches::flag("INFERNIX_TMP_SCREENED_HEAD_AUDIT");
+        if (parameters_.draft_head.screen.has_value() || parameters_.output_head_screen.has_value()) {
+            screened_counters_ = DeviceBuffer(2 * sizeof(ops::ScreenedHeadCounters));
+            screened_counters_.fill(0);
+            CUDA_CHECK(cudaEventCreateWithFlags(&screened_stats_ready_, cudaEventDisableTiming));
+            std::memset(screened_stats_host_.data(), 0, 2 * sizeof(ops::ScreenedHeadCounters));
+            screened_reported_ = Clock::now();
+            if (screened_head_audit_) {
+                std::int32_t max_rows = 0;
+                if (parameters_.draft_head.screen.has_value() && parameters_.draft_head.rows.has_value()) {
+                    max_rows = std::max(max_rows, parameters_.draft_head.rows->weight.n);
+                }
+                if (parameters_.output_head_screen.has_value()) {
+                    max_rows = std::max(max_rows, dim(c_.vocab_size));
+                }
+                if (max_rows > 0) {
+                    screened_audit_logits_ = DeviceBuffer(static_cast<std::size_t>(max_rows) *
+                                                          ops::kScreenedHeadMaxColumns * sizeof(float));
+                }
+            }
+        }
         // The prefill chunk the expert cache can lend a wide workspace for, from the frames the
         // cache will start with (sized below with the same demand); before the SSD tier, whose
         // tickets are sized by the chunk. A cache of several frame pools lends from one, which the
@@ -1838,8 +1861,11 @@ public:
                                 .ngram_draft_tokens = options_.ngram_draft_tokens,
                                 .prefill_chunk      = static_cast<std::uint32_t>(chunk_)});
         }
-        forward_ = std::make_unique<execution::Forward>(parameters_, device_, *work_, std::move(state), std::move(kv),
-                                                        std::move(experts), dim(options_.max_context), options_.fast_paths);
+        forward_ = std::make_unique<execution::Forward>(
+            parameters_, device_, *work_, std::move(state), std::move(kv), std::move(experts),
+            dim(options_.max_context), options_.fast_paths,
+            execution::ScreenedHeadStats{static_cast<ops::ScreenedHeadCounters*>(screened_counters_.p),
+                                         static_cast<float*>(screened_audit_logits_.p)});
         if (dflash2_) { create_dflash2_drafter(); }
         capture_graph_set();
         device_.synchronize();
@@ -3673,6 +3699,7 @@ private:
             drafter_pool_->step(device_.stream);
             report_drafter_pool();
         }
+        report_screened_heads(/*force=*/false);
         apply_vram_target(false);
     }
 
@@ -4497,6 +4524,10 @@ private:
         lane.replay       = false;
         lane.extent       = 0;
         ++revision_;
+        if (std::all_of(lanes_.begin(), lanes_.begin() + static_cast<std::ptrdiff_t>(options_.max_concurrency),
+                        [](const Lane& other) { return other.phase == Phase::Free; })) {
+            report_screened_heads(/*force=*/true);
+        }
         kv_busy();
         try { shrink_kv(); } catch (...) {}
         // A cache a failure may have left wrong state in (prefix_withdraw could not tell its entries
@@ -6909,6 +6940,77 @@ private:
         diagnostic(line, DiagnosticLevel::Debug);
     }
 
+    // Serve-time candidate pruning and optional exact-argmax miss counts per screened head, every 10s
+    // (or on idle release / destruction).
+    void report_screened_heads(bool force) noexcept {
+        if (screened_counters_.p == nullptr) { return; }
+        if (!options_.diagnostics.callback && !screened_head_audit_) { return; }
+        const auto emit_deltas = [&] {
+            const auto* host = static_cast<const ops::ScreenedHeadCounters*>(screened_stats_host_.data());
+            constexpr std::array<const char*, 2> kHeadNames{"proposal_head", "lm_head"};
+            for (std::size_t i = 0; i < 2; ++i) {
+                const ops::ScreenedHeadCounters& cur  = host[i];
+                ops::ScreenedHeadCounters& prev       = screened_prev_[i];
+                if (cur.columns <= prev.columns) { continue; }
+                const unsigned long long d_cols   = cur.columns - prev.columns;
+                const unsigned long long d_cand   = cur.list_candidates - prev.list_candidates;
+                const unsigned long long d_resc   = cur.rescored - prev.rescored;
+                const unsigned long long d_margin = cur.margin_dropped - prev.margin_dropped;
+                const unsigned long long d_cap    = cur.cap_dropped - prev.cap_dropped;
+                const unsigned long long d_aud    = cur.audited_columns - prev.audited_columns;
+                const unsigned long long d_miss   = cur.candidate_misses - prev.candidate_misses;
+                const unsigned long long d_top1   = cur.top1_mismatches - prev.top1_mismatches;
+                prev                              = cur;
+                char text[384];
+                const double avg_resc = static_cast<double>(d_resc) / static_cast<double>(d_cols);
+                if (d_aud > 0) {
+                    const double miss_pct = 100.0 * static_cast<double>(d_miss) / static_cast<double>(d_aud);
+                    std::snprintf(text, sizeof(text),
+                                  "screened head (%s): %llu cols, %llu rescored (%.1f/col), dropped %llu by margin "
+                                  "and %llu by rescored cap (of %llu CTA-list candidates); exact argmax outside "
+                                  "candidates %llu/%llu (%.3f %%), top-1 mismatch %llu/%llu",
+                                  kHeadNames[i], d_cols, d_resc, avg_resc, d_margin, d_cap, d_cand, d_miss, d_aud,
+                                  miss_pct, d_top1, d_aud);
+                    diagnostic(text, DiagnosticLevel::Info);
+                } else {
+                    std::snprintf(text, sizeof(text),
+                                  "screened head (%s): %llu cols, %llu rescored (%.1f/col), dropped %llu by margin "
+                                  "and %llu by rescored cap (of %llu CTA-list candidates)",
+                                  kHeadNames[i], d_cols, d_resc, avg_resc, d_margin, d_cap, d_cand);
+                    diagnostic(text, DiagnosticLevel::Debug);
+                }
+            }
+        };
+        try {
+            if (force) {
+                if (cudaStreamSynchronize(device_.stream) != cudaSuccess) { return; }
+                if (cudaMemcpy(screened_stats_host_.data(), screened_counters_.p,
+                               2 * sizeof(ops::ScreenedHeadCounters), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return;
+                }
+                screened_stats_inflight_ = false;
+                screened_reported_       = Clock::now();
+                emit_deltas();
+                return;
+            }
+            if (screened_stats_inflight_ && cudaEventQuery(screened_stats_ready_) == cudaSuccess) {
+                screened_stats_inflight_ = false;
+                emit_deltas();
+            }
+            const auto now = Clock::now();
+            if (!screened_stats_inflight_ && screened_stats_ready_ != nullptr &&
+                now - screened_reported_ >= std::chrono::seconds(10)) {
+                screened_reported_ = now;
+                if (cudaMemcpyAsync(screened_stats_host_.data(), screened_counters_.p,
+                                    2 * sizeof(ops::ScreenedHeadCounters), cudaMemcpyDeviceToHost,
+                                    device_.stream) == cudaSuccess &&
+                    cudaEventRecord(screened_stats_ready_, device_.stream) == cudaSuccess) {
+                    screened_stats_inflight_ = true;
+                }
+            }
+        } catch (...) {}
+    }
+
     std::int32_t* mtp_host(std::size_t offset) const { return static_cast<std::int32_t*>(mtp_host_.data()) + offset; }
     std::int32_t* mtp_device(std::size_t offset) const { return static_cast<std::int32_t*>(mtp_device_.p) + offset; }
     Tensor saved_column(std::uint32_t lane) const {
@@ -8889,6 +8991,15 @@ private:
     std::unique_ptr<prefix::PrefixCache> prefix_;
     std::uint64_t next_capture_ = 0;
     std::array<std::span<const cudaEvent_t>, 2> next_waits_{};
+
+    DeviceBuffer screened_counters_;
+    DeviceBuffer screened_audit_logits_;
+    bool screened_head_audit_ = false;
+    PinnedHostBuffer screened_stats_host_{2 * sizeof(ops::ScreenedHeadCounters)};
+    cudaEvent_t screened_stats_ready_ = nullptr;
+    bool screened_stats_inflight_     = false;
+    Clock::time_point screened_reported_{};
+    std::array<ops::ScreenedHeadCounters, 2> screened_prev_{};
 
     // Last: its thread reads the source, the control law and the residency, so it stops first.
     std::unique_ptr<VramMonitor> monitor_;

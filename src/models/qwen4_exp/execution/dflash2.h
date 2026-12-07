@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace infernix::ops {
+struct ScreenedHeadCounters;
+}
+
 namespace infernix::models::qwen4_exp::execution {
 
 // Committed target features into the ring: row b's first counts[b] columns (positions[i, b], a
@@ -54,7 +58,8 @@ public:
     // `ring` holds one layer view per drafter layer (capacity = the window). `head` selects the
     // proposal head (--lm-head-draft) or the text head; max_context bounds every frontier.
     DFlash2(const Parameters& parameters, const DFlash2Config& config, ProposalHead head, DeviceContext& device,
-            WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context);
+            WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context,
+            ops::ScreenedHeadCounters* proposal_counters = nullptr, float* audit_logits = nullptr);
 
     void materialize(const DFlash2ContextCall& call);
     void propose(const DFlash2ProposalCall& call);
@@ -85,6 +90,8 @@ private:
     WorkspaceArena& work_;
     std::vector<CyclicKVCacheLayerView> ring_;
     std::uint32_t max_context_ = 0;
+    ops::ScreenedHeadCounters* proposal_counters_ = nullptr;
+    float* audit_logits_                           = nullptr;
 };
 
 } // namespace infernix::models::qwen4_exp::execution

@@ -3,6 +3,9 @@
 // (docs/maintainer/model-quality.md section 6.7).
 #include "models/qwen4_exp/program/fast_paths.h"
 
+#include "artifact/formats.h"
+#include "artifact/schema.h"
+#include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/execution/parameters.h"
 
 #include <algorithm>
@@ -537,13 +540,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Nvfp4, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Nvfp4, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Nvfp4, true, KvCacheStorage::Q4KeyVq2Value}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, false, KvCacheStorage::BFloat16}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, false, KvCacheStorage::Int8Group64}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, false, KvCacheStorage::Fp8E4M3Row256}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, false, KvCacheStorage::Nvfp4Group16}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, false, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, false, KvCacheStorage::Vq2}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Nvfp4, false, KvCacheStorage::Q4KeyVq2Value}},
     Qualification{FastPath::Preemption, {DenseKernels::Nvfp4, false, KvCacheStorage::BFloat16}},
     Qualification{FastPath::Preemption, {DenseKernels::Nvfp4, false, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::Preemption, {DenseKernels::Nvfp4, false, KvCacheStorage::Fp8E4M3Row256}},
@@ -798,6 +794,22 @@ FastPathConfiguration fast_path_configuration(const execution::Parameters& param
             out.dense = dense_kernels(gdn->projection.weight.qtype);
             break;
         }
+    }
+    return out;
+}
+
+FastPathConfiguration fast_path_configuration(const artifact::Directory& directory, const models::LoadOptions& load,
+                                              KvCacheStorage kv) {
+    const Config config = parse_config(directory, load);
+    FastPathConfiguration out{
+        .dense = DenseKernels::Bf16, .a4_experts = !config.text.moe.a16_experts, .kv = kv};
+    for (std::uint32_t i = 0; i < config.text.num_hidden_layers; ++i) {
+        if (config.text.layer_types[i] != MixerKind::Gdn) { continue; }
+        const auto found = directory.bindings.find("text/layers/" + std::to_string(i) + "/gdn/query");
+        if (found != directory.bindings.end() && !found->second.parts.empty()) {
+            out.dense = dense_kernels(artifact::parse_format(directory.tensor(found->second.parts.front().object).format));
+        }
+        break;
     }
     return out;
 }

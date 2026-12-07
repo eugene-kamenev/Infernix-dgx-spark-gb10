@@ -8,6 +8,14 @@
 #include <string>
 #include <vector>
 
+namespace infernix::artifact {
+struct Directory;
+}
+
+namespace infernix::models {
+struct LoadOptions;
+}
+
 namespace infernix::models::qwen4_exp {
 
 namespace execution {
@@ -36,6 +44,8 @@ struct FastPathConfiguration {
 
 [[nodiscard]] FastPathConfiguration fast_path_configuration(const execution::Parameters& parameters,
                                                             const EngineOptions& options);
+[[nodiscard]] FastPathConfiguration fast_path_configuration(const artifact::Directory& directory,
+                                                            const models::LoadOptions& load, KvCacheStorage kv);
 
 // Whether the path acts in this configuration under these options at all.
 [[nodiscard]] bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,

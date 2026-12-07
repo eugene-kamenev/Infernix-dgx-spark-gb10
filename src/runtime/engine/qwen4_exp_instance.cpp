@@ -128,6 +128,11 @@ void validate(const EngineOptions& options) {
     if (options.expert_tail_skip != 0 && options.purpose != EnginePurpose::Generation) {
         throw std::invalid_argument("--expert-tail-skip applies to generation (its decode rounds) only");
     }
+    if (options.purpose != EnginePurpose::Generation &&
+        std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
+                  FastPath::ScreenedLmHead) != options.fast_path_candidates.end()) {
+        throw std::invalid_argument("fast path screened-lm-head does not apply to causal scoring");
+    }
 }
 
 } // namespace
@@ -177,7 +182,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
     }
     const auto qwen4_load = [&](bool stream_experts) {
-        auto load           = models::load_options(options, models::Architecture::Qwen4Exp);
+        auto load = models::load_options(options, models::Architecture::Qwen4Exp);
+        if (options.purpose == EnginePurpose::Generation && options.fast_paths && !options.lossless) {
+            const auto fp_config = models::qwen4_exp::fast_path_configuration(reader.directory(), load, options.kv_cache);
+            load.lm_head_screen  = models::qwen4_exp::fast_path_applies(FastPath::ScreenedLmHead, fp_config, options) &&
+                                  models::qwen4_exp::fast_path_qualified(FastPath::ScreenedLmHead, fp_config);
+        }
         load.stream_experts = stream_experts;
         load.device_experts = device_experts;
         if (device_experts) { load.vision_offload = false; }
@@ -344,12 +354,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.speculative.backend == SpeculativeBackend::Mtp &&
         (options.fast_paths || std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                          FastPath::SampledMtpDrafts) != options.fast_path_candidates.end());
-    // screened-lm-head's graphs likewise: asked for as a candidate, or with fast paths where the loader bound the
-    // LM head's screen (the path is qualified per configuration).
-    program_options.screened_lm_head =
-        std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                  FastPath::ScreenedLmHead) != options.fast_path_candidates.end() ||
-        (options.fast_paths && plan.has_output_head_screen());
+    // screened-lm-head's graphs and compact buffers: only when the LM head's screen was bound
+    // (--fast-path screened-lm-head; the path is unqualified by default).
+    program_options.screened_lm_head = plan.has_output_head_screen();
     // fp16-gdn-state / bf16-gdn-state's smaller pool likewise.
     program_options.fp16_gdn_state = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                                FastPath::Fp16GdnState) != options.fast_path_candidates.end();
@@ -679,14 +686,6 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The chat template's reasoning close marks the reasoning -> answer/tool-call boundary: the Program keeps
     // the approximate screened head off the first token after it.
     program_options.reasoning_close_token = instance->frontend.output_markers().reasoning_close;
-    if (options.fast_paths) {
-        report(options, DiagnosticLevel::Debug,
-               "screened head: the exact head serves a request's first token and the token after the reasoning close (" +
-                   (program_options.reasoning_close_token >= 0
-                        ? "#" + std::to_string(program_options.reasoning_close_token)
-                        : std::string("no close token in the template")) +
-                   ")");
-    }
     frontend.complete();
 
     // The applicability key of this exact configuration (the architecture dimensions and the bound
@@ -726,6 +725,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.speculative.backend == SpeculativeBackend::DFlash2 &&
         fast.selected(FastPath::BlockVerification);
     program_options.screened_lm_head   = fast.selected(FastPath::ScreenedLmHead);
+    if (program_options.screened_lm_head) {
+        report(options, DiagnosticLevel::Debug,
+               "screened head: the exact head serves a request's first token and the token after the reasoning close (" +
+                   (program_options.reasoning_close_token >= 0
+                        ? "#" + std::to_string(program_options.reasoning_close_token)
+                        : std::string("no close token in the template")) +
+                   ")");
+    }
     program_options.fp16_gdn_state     = fast.selected(FastPath::Fp16GdnState);
     program_options.bf16_gdn_state     = fast.selected(FastPath::Bf16GdnState);
     program_options.block_verification = fast.selected(FastPath::BlockVerification);

@@ -40,11 +40,11 @@ struct LoadOptions {
     std::filesystem::path lora;
     float lora_scale = 1.0F;
     std::filesystem::path ablate;
-    // Qwen4Exp: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
-    // artifact without them loads as before): the MTP drafter's proposal head (Generation with --spec mtp
-    // --lm-head-draft) and the LM head (Generation with fast paths, where screened-lm-head may be selected).
-    // screened_lm_head (the fast path asked for as a candidate) needs the LM head's screen: an artifact
-    // without it is refused.
+    // Qwen4Exp: the artifact's 2-bit screens (--screen-heads). proposal_head_screen binds
+    // screen/proposal_head when present for MTP --lm-head-draft (artifacts without it load as before).
+    // lm_head_screen optionally binds screen/output_head when present and screenable (set by the
+    // engine when FastPath::ScreenedLmHead has qualified configurations). screened_lm_head is the
+    // explicit --fast-path screened-lm-head candidate (binds screen/output_head or refuses).
     bool proposal_head_screen = false;
     bool lm_head_screen       = false;
     bool screened_lm_head     = false;
@@ -153,11 +153,10 @@ struct LoadOptions {
                                     options.purpose == EnginePurpose::Generation &&
                                     options.speculative.backend == SpeculativeBackend::Mtp &&
                                     options.speculative.proposal_head == ProposalHead::Optimized,
-            .lm_head_screen           = architecture == Architecture::Qwen4Exp &&
-                                    options.purpose == EnginePurpose::Generation && options.fast_paths &&
-                                    !options.lossless,
-            .screened_lm_head         = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                                                  FastPath::ScreenedLmHead) != options.fast_path_candidates.end(),
+            .lm_head_screen           = false,
+            .screened_lm_head         = architecture == Architecture::Qwen4Exp && !options.lossless &&
+                                    std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
+                                              FastPath::ScreenedLmHead) != options.fast_path_candidates.end(),
             .embedding_host           = options.embedding_host,
             // The pool follows every request's drafts, so drafts depend on the other requests; outputs do not where
             // verification decides alone (the fast route, and the reproducible route, whose verification is

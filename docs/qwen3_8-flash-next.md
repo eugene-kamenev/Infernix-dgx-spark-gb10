@@ -298,12 +298,17 @@ NVIDIA's quantization-aware distillation of the model, bit-exactly
   [other tables](#n-gram-table-formats) also runs the model).
 - The MTP drafter is re-quantized as for the other imports (`q8_g32_fp16` projections, `q4_g64_fp16`
   experts from the experts' exact values), the only weights not held exactly.
-- `--screen-heads` adds 2-bit copies of `lm_head` (178.8 MB) and of the proposal head (94.4 MB),
-  after every other object; every other tensor is unchanged. Only the screened heads read them: the
-  MTP drafter's draft head with `--lm-head-draft` (decode +1.6 % at MTP 3), and the `screened-lm-head`
-  fast path for greedy rounds, on by default for this artifact with INT8 KV (decode +7.5 % plain, +3.7 %
-  at MTP 3; not yet quality-gated) and otherwise `--fast-path screened-lm-head`
-  ([design §19.3.30](maintainer/qwen3_8-flash-next-design.md#19330-screened-heads-a-2-bit-screen-of-the-draft-and-lm-heads-2026-10-23-measured-2026-10-25)).
+- `--screen-heads` appends 2-bit (`q2_g64_fp16`) trailing copies only for screenable heads
+  (`screen/output_head` when `text/output_head` is BF16 or row-split `q8_g32_fp16`: `178.8 MB` at
+  `H = 2,560`, `143.0 MB` at `H = 2,048`; `screen/proposal_head` when `--proposal` writes row-split
+  `q4_g64_fp16`: `94.4 MB` at `H = 2,560`, `75.5 MB` at `H = 2,048`; unscreenable NVFP4/FP8 heads
+  are omitted automatically), leaving every other tensor unchanged. By default, only
+  `screen/proposal_head` is bound and uploaded (for `--spec mtp --lm-head-draft`, decode +1.6 % at
+  MTP 3 on RTX 5090, or DFlash2 drafting over the proposal head). `screened-lm-head` is an opt-in
+  candidate (`--fast-path screened-lm-head`, off by default), so `screen/output_head` stays unbound on
+  disk with zero VRAM or screened CUDA Graph cost unless `--fast-path screened-lm-head` is passed
+  (RTX 5090 INT8 KV: +7.5 % plain decode, +3.7 % at MTP 3;
+  [design §19.3.30](maintainer/qwen3_8-flash-next-design.md#19330-screened-heads-a-2-bit-screen-of-the-draft-and-lm-heads-2026-10-23-measured-2026-10-25)).
 
 ```text
 python -m tools.convert --model <dir>/Qwen3.8-Flash-Next-FP4-Local --recipe qwen3_8_flash_next_fp4_local \

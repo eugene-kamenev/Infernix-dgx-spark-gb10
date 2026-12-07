@@ -8,6 +8,8 @@ ProgramImpl::~ProgramImpl() noexcept {
     draft_prefetch_.shutdown();
     if (device_.transfer_stream != nullptr) { (void)cudaStreamSynchronize(device_.transfer_stream); }
     if (device_.stream != nullptr) { (void)cudaStreamSynchronize(device_.stream); }
+    report_screened_heads(/*force=*/true);
+    if (screened_stats_ready_ != nullptr) { (void)cudaEventDestroy(screened_stats_ready_); }
 }
 
 } // namespace detail

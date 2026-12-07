@@ -1,7 +1,5 @@
 #include "models/qwen4_exp/execution/forward.h"
 
-#include "core/temporary_switches.h"
-
 #include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/causal_conv1d_silu.h"
 #include "infernix/ops/embedding.h"
@@ -164,25 +162,26 @@ bool linear_projects_head_rows(const LinearParameters& rows) {
             ops::linear_column_invariant_route(rows.weight.qtype, rows.weight.n, rows.weight.k));
 }
 
-// The screened-lm-head fast path's logits for the columns of x (at most 16): every row from the head's
+// The screened-lm-head fast path's logits for the columns of x (at most 64): every row from the head's
 // 2-bit screen, and each column's near-best public rows with text_head_logits' bits (a BF16 or Q8 head).
-void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work,
-                               cudaStream_t s) {
+void screened_text_head_logits(const Parameters& parameters, const Tensor& x, const ops::ScreenedHeadPolicy& policy,
+                               Tensor& logits, WorkspaceArena& work, cudaStream_t s) {
     if (!parameters.output_head_screen || (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
     const std::int32_t valid = dim(parameters.model.resources().public_token_count);
     if (parameters.output_head_q8) {
         ops::screened_head_logits(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s);
+                                  policy, logits, work, s);
     } else {
         ops::screened_head_logits(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s);
+                                  policy, logits, work, s);
     }
 }
 
 void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
-                                const ForwardBatch::ScreenedCompactOut& out, WorkspaceArena& work, cudaStream_t s) {
+                                const ops::ScreenedHeadPolicy& policy, const ForwardBatch::ScreenedCompactOut& out,
+                                WorkspaceArena& work, cudaStream_t s) {
     if (!parameters.output_head_screen || (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
@@ -192,10 +191,10 @@ void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
     Tensor counts            = out.counts;
     if (parameters.output_head_q8) {
         ops::screened_head_compact(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_screen,
-                                   valid, kScreenedHeadPolicy, ids, logits, counts, work, s);
+                                   valid, policy, ids, logits, counts, work, s);
     } else {
         ops::screened_head_compact(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                   kScreenedHeadPolicy, ids, logits, counts, work, s);
+                                   policy, ids, logits, counts, work, s);
     }
 }
 
@@ -250,12 +249,13 @@ ops::QsaGeometry qsa_geometry(const TextConfig& c) {
 
 Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
                  ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context,
-                 ForwardFastPaths fast_paths)
+                 ForwardFastPaths fast_paths, ScreenedHeadStats screened_stats)
     : parameters_(parameters), config_(parameters.model.config().text), device_(device), work_(work),
       state_(std::move(state)), kv_(std::move(kv)), experts_(std::move(experts)), max_context_(max_context),
       fast_(fast_paths),
       rope_(ops::prepare_rope(dim(config_.rope.rotary_dim), config_.rope.theta,
-                              {config_.rope.yarn_factor, config_.max_position_embeddings})) {
+                              {config_.rope.yarn_factor, config_.max_position_embeddings})),
+      screened_stats_(screened_stats) {
     if (state_.gdn == nullptr || state_.gdn->layer_count() != config_.gdn_layers ||
         state_.qsa_tails.size() != config_.attention_layers || kv_.layers.size() != config_.attention_layers ||
         experts_.frames.size() != config_.num_hidden_layers) {
@@ -284,6 +284,26 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         }
     }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
+}
+
+ops::ScreenedHeadPolicy Forward::screened_policy(bool proposal, const Tensor& x, cudaStream_t s) {
+    ops::ScreenedHeadPolicy policy = kScreenedHeadPolicy;
+    if (screened_stats_.counters == nullptr) { return policy; }
+    policy.counters = screened_stats_.counters + (proposal ? 0 : 1);
+    if (screened_stats_.audit_logits != nullptr && x.ne[1] <= ops::kScreenedHeadMaxColumns) {
+        if (proposal && parameters_.draft_head.rows.has_value()) {
+            const std::int32_t rows = parameters_.draft_head.rows->weight.n;
+            Tensor exact(screened_stats_.audit_logits, DType::FP32, {rows, x.ne[1]});
+            ops::projection_fp32(x, parameters_.draft_head.rows->weight, exact, s);
+            policy.audit_exact_logits = static_cast<const float*>(exact.data);
+        } else if (!proposal) {
+            const std::int32_t rows = dim(config_.vocab_size);
+            Tensor exact(screened_stats_.audit_logits, DType::FP32, {rows, x.ne[1]});
+            text_head_logits(parameters_, x, exact, work_, s);
+            policy.audit_exact_logits = static_cast<const float*>(exact.data);
+        }
+    }
+    return policy;
 }
 
 Forward::~Forward() {
@@ -720,9 +740,11 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         ops::gather_columns(final_x, batch.logit_columns, last, s);
     }
     if (batch.screened_compact != nullptr) {
-        screened_text_head_compact(parameters_, last, *batch.screened_compact, work_, s);
+        const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
+        screened_text_head_compact(parameters_, last, policy, *batch.screened_compact, work_, s);
     } else if (batch.screened_head) {
-        screened_text_head_logits(parameters_, last, *logits, work_, s);
+        const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
+        screened_text_head_logits(parameters_, last, policy, *logits, work_, s);
     } else {
         text_head_logits(parameters_, last, *logits, work_, s);
     }
@@ -1811,7 +1833,8 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
             Tensor sample_logprobs = call.sample_logprobs;
             if (screened) {
                 Tensor unmapped;
-                ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, kScreenedHeadPolicy, sample_rows,
+                const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/true, final_x, s);
+                ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, policy, sample_rows,
                                        sample_logprobs, unmapped, unmapped, work_, s);
             } else {
                 ops::top_logprobs(narrow, valid, sample_rows, sample_logprobs, s);
@@ -1830,7 +1853,8 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
             Tensor top_row = work_.alloc(DType::I32, {1, T});
             Tensor logprob = call.draft_logprobs.data != nullptr ? Tensor(call.draft_logprobs.data, DType::FP32, {1, T})
                                                                  : work_.alloc(DType::FP32, {1, T});
-            ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, kScreenedHeadPolicy, top_row, logprob,
+            const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/true, final_x, s);
+            ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, policy, top_row, logprob,
                                    head.token_ids, drafts, work_, s);
         } else if (call.draft_logprobs.data != nullptr) {
             // The top row and its log-probability in one pass (same rows, same tie order as argmax).

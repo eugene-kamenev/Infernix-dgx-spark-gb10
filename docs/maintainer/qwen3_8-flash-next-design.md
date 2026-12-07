@@ -603,7 +603,7 @@ and the tensor dtypes before the recipe is frozen.
 | Router, shared-expert gate, GDN `a`/`b`, QSA indexer projection | BF16 | BF16 | BF16 | Small (3% of dense bytes), and routing- or selection-sensitive |
 | MTP dense (its QSA block, HC, shared expert, projections) | BF16 | `q8_g32_fp16` (option H13 adopted); router and shared-expert gate stay BF16 | Same | Affects only acceptance; halves the drafter's dense bytes per step |
 | Proposal head (`--proposal`, for `--lm-head-draft`) | `lm_head` rows of the 131,072 most frequent tokens | `q4_g64_fp16`, 178 MB | Same | Draft head of the MTP drafter only |
-| Head screens (`--screen-heads`, §19.3.30) | `lm_head`, and the proposal head's rows | `q2_g64_fp16` (`grouped_mse_norm`), 178.8 + 94.4 MB | Same | Screened heads only; the artifact's last objects |
+| Head screens (`--screen-heads`, §19.3.30) | `lm_head` (when BF16 or row-split `q8_g32_fp16`), and `proposal/head` (`q4_g64_fp16`) | `q2_g64_fp16` (`grouped_mse_norm`), up to 178.8 + 94.4 MB (`H=2560`) or 143.0 + 75.5 MB (`H=2048`) | Same | Selective per-head emission (omitted for NVFP4/FP8 heads); trailing objects |
 | Token embedding | BF16 | BF16, **host-resident** (§6.3) | Same | Saves 1.27 GB of VRAM, about 480 frames |
 | Norms, `A_log`, `dt_bias`, conv weights | BF16 / FP32 | Direct | Direct | — |
 | Vision | BF16 | BF16 | BF16 | Not on the decode path; both deployed artifacts contain it. With `--vision-offload` (on by default for this model) the weights stay in pinned host RAM and stream per encode window; only the output handoff and oversize windows borrow frames (§9.2, §19.3.2). |
@@ -11205,58 +11205,92 @@ formats hold 40-48 bytes of stack for loop invariants outside the MMA loop (allo
 ### 19.3.30 Screened heads: a 2-bit screen of the draft and LM heads (2026-10-23, measured 2026-10-25)
 
 Basalt's two-stage heads (B-03): every row of a vocabulary head is scored from a 2-bit copy and only the
-rows near each column's best are computed with the head itself. The MTP drafter's proposal head
-(`q4_g64_fp16`, 131,072 rows, 178 MB, about 0.11 ms of a 0.24 ms draft step) and the verification head
-(FP4-Local's and FP8's BF16 `lm_head`, 1.27 GB per round; Dense8's 8-bit one, 636 MB) both read every
-row once per call.
+rows near each column's best are computed with the head itself (`ScreenedHeadPolicy{.margin = 5.0F,
+.rescored = 64}`). There is no fallback to a full-head pass: rows outside `P_t` keep their 2-bit screen
+score (in logits mode) or are omitted (in compact mode). The consequence of a miss therefore differs by
+head: a miss on `proposal/head` alters only proposed drafts and acceptance rate (exact main-model
+verification preserves valid output), whereas a miss on `text/output_head` can change the emitted greedy
+token. Both the MTP drafter's proposal head (`q4_g64_fp16`, 131,072 rows, 178 MB at `H = 2,560`) and the
+verification head (FP4-Local's and FP8's BF16 `lm_head`, 1.27 GB per round; Dense8's 8-bit one, 636 MB)
+read every row once per call.
 
-**The copies** (`--screen-heads`, `tools/convert/screen.py`): `screen/output_head` [248,320, 2,560]
-(178.8 MB) and, with `--proposal`, `screen/proposal_head` [131,072, 2,560] (94.4 MB), both
-`q2_g64_fp16` in `row_split_k128_v1` (codes {-2, -1, 0, 1}, one binary16 scale per 64: 2.25 bits a
-weight, against Basalt's 2.5 with a scale per 32), from `lm_head`'s source values by `grouped_mse_norm`:
-`grouped_mse`'s codes, each scale times sqrt(|w|² / <w, ŵ>). A least-squares copy is shrunk toward zero by
-its own factor in every group; the stretch removes that row-to-row bias (Basalt's `fit_group<true>`).
-They are the artifact's last objects; the loader binds a copy only for the path that reads it.
+**The copies** (`--screen-heads`, `tools/convert/screen.py`): requires `hidden_size` in `{2048, 2560}` and
+screened head row counts divisible by `16`, appending `q2_g64_fp16` in `row_split_k128_v1` (codes
+{-2, -1, 0, 1}, one binary16 scale per 64: 2.25 bits a weight, against Basalt's 2.5 with a scale per 32),
+fitted from each head's own source values by `grouped_mse_norm` (`grouped_mse`'s codes, each scale times
+sqrt(|w|² / <w, ŵ>), removing row-to-row shrinkage; Basalt's `fit_group<true>`):
+- `screen/output_head` (`178.8 MB` at `[248,320, 2,560]`, `143.0 MB` at `[248,320, 2,048]`) is emitted
+  **only** when `text/output_head` is a single-object BF16 (`contiguous_le_v1`) or row-split `q8_g32_fp16`
+  (`row_split_k128_v1`) binding, omitted automatically when `lm_head` uses an unscreenable format such as
+  `nvfp4_mul` or `fp8_e4m3fn_row_bf16`;
+- `screen/proposal_head` (`94.4 MB` at `[131,072, 2,560]`, `75.5 MB` at `[131,072, 2,048]`) is emitted
+  when `--proposal` writes a single-object row-split `q4_g64_fp16` `proposal/head`;
+- after `--override` runs, `reconcile_screen_heads` drops screens for heads made unscreenable, syncs
+  untouched shapes and sources to each head's own selection (preserving explicit `screen/*` overrides),
+  keeps screen objects last, and records resolved assignments in `provenance["screen_heads"]` (failing
+  conversion when neither head is screenable).
+At load time (`src/models/qwen4_exp/load.cpp`, `src/runtime/engine/qwen4_exp_instance.cpp`), the engine
+checks `fast_path_configuration` before loading and sets `LoadOptions::lm_head_screen` only when
+`ScreenedLmHead` is qualified or explicitly selected (`--fast-path screened-lm-head`). Because
+`ScreenedLmHead` is off by default (`fast_path_qualified == false`), `screen/output_head` remains unbound
+on disk (`0` VRAM, saving `143.0–178.8 MB` of weights plus `~37.7 MB` of screened CUDA Graphs) unless
+`--fast-path screened-lm-head` is requested.
 
-**The Op** (`ops::screened_head_top` and `ops::screened_head_logits`, `src/ops/screened_head/`):
-- **Screen.** One persistent CTA per SM over 16-row items, four warps splitting K, a four-stage
-  cp.async ring of 11.5 KB items (the codes in 656-byte rows so a quad's words fall on distinct
-  banks), int8 m16n8k32 MMAs: the row-split packing's four codes per byte become A fragments with two
-  integer instructions per four codes once the K order inside each 16-weight word is permuted, which
-  the column's int8 copy (per 64-group, FP32 scale, made per CTA) absorbs; levels c + 2 in [0, 3] and
-  an exact −2Σq correction. Each CTA keeps every column's best eight rows (and, for drafts, an online
-  softmax partial). A column's scores, lists and partials depend on it alone (a fixed grid). The CTAs
-  take 16-row items round-robin, so more than eight near-best rows in one CTA (adjacent tokens such as
-  the digits fall in one item) leave its lower ones out of the candidates: a known miss mode, which
-  the real-artifact check measures.
-- **Selection.** One CTA per column: the rows within 5 logits of the best screen score, at most 64,
-  the best first and at least the ranks needed, by 8-bit radix selection on (score, row) keys when the
-  count is out of bounds; deterministic.
-- **Exact rows.** The proposal head's and an 8-bit head's rows by warps in `projection_fp32`'s narrow
-  order; a BF16 head's through `projection_fp32`'s own tensor-core tile over the listed rows (the
-  sliced-K kernel's `weight_row` / `skip_tile` hooks), so a rescored (row, column) carries the exact
-  head's bits.
-- **Drafts.** The top form returns the top 1 or 4 rows by their exact BF16 logits (argmax and
-  `top_logprobs`' tie rule) with log-probabilities whose normalizer counts the other rows at their
-  screen scores raised by v / 2: the fit leaves e = s + eps with eps about independent of s, so
-  E[exp(e) | s] = exp(s + v / 2), and v is the mean (e - s)^2 over the rescored rows outside the four
-  best (a CPU model of the op test's fixture, 65,536 rows: worst 0.12-0.13 nats instead of the screen
-  terms' 0.43-0.47, which undercount the tail). The sampled drafts' laws use only rank differences,
-  which are exact.
+**The Op** (`ops::screened_head_top`, `ops::screened_head_logits`, and `ops::screened_head_compact`,
+`include/infernix/ops/screened_head.h`, `src/ops/screened_head/screened_head.cu`):
+- **Supported domain.** `K in {2048, 2560}`, `T in [1, 64]` (`kScreenedHeadMaxColumns = 64`),
+  `R % 16 == 0`, `ranks in [1, 16]` for `screened_head_top`.
+- **Screen.** Persistent grid `screened_head_screen_grid`: on `sm_121`-class devices (GB10, 48 SMs), `1..8`
+  columns run a narrow two-item ring at two CTAs per SM (`96` CTAs × `8` candidates = `768` CTA-list
+  candidates/column); wider calls and other devices run four warps splitting `K` over a four-stage
+  `cp.async` ring of 11.5 KB items (`656`-byte rows at `H=2560` so quads hit distinct banks; one CTA/SM,
+  clamped to `[1, 256]`) with int8 `m16n8k32` MMAs over `c + 2 in [0, 3]` and an exact `-2Σq`
+  correction. `screen_kernel` launches via `cudaLaunchKernelEx` with a per-launch
+  `cudaLaunchAttributeAccessPolicyWindow` marking `codes`/`scales` as `Streaming` (`sm_121a` `ptxas`
+  miscompiles inline `createpolicy` inside `screen_kernel`). Each CTA keeps every column's best eight rows
+  (and, for drafts, an online softmax partial); a column's scores, lists, and partials depend on it alone.
+  Because CTAs take 16-row items round-robin, more than eight near-best rows in one CTA leave its lower
+  ones out of the candidates (a known miss mode measured by the audit tool).
+- **Selection.** One CTA per column: rows within `5.0F` logits of the best screen score, at most `64`
+  (within `[32, 256]`), the best first and at least `ranks` rows even outside the margin, by 8-bit radix
+  selection on `(score, row)` keys; deterministic. `screened_head_compact` emits only the compressed
+  `[cap, T]` `(id, logit)` pairs and `compact_counts[T]` (at least `min(2, valid_rows)` rows for
+  single-forbidden-token fallback) without writing a full `[R, T]` logits plane.
+- **Exact rows.** `proposal/head` and `q8_g32_fp16` LM heads evaluate listed rows by warps in
+  `projection_fp32`'s narrow order; BF16 LM heads evaluate them through `projection_fp32`'s tensor-core
+  tile via `weight_row` / `skip_tile` hooks (`e[r,t]` carries exact `projection_fp32` bits).
+- **Drafts.** `screened_head_top` returns the top `1` or `4` rows by `bf16(e[r,t])` with log-probabilities
+  whose normalizer raises off-set screen scores by `v / 2` (mean `(bf16(e) - s)^2` over rescored rows
+  outside the top four, capped at 4), keeping sampled draft rank ratios exact.
+- **Guarantee scope.** Exact `argmax` holds for column `t` while the exact head's top row lies in `P_t` and
+  (for `screened_head_logits`) no off-set row's screen score `s[r,t]` exceeds it; in `screened_head_compact`,
+  off-set rows are omitted so FP32 argmax matches the exact FP32 head iff `exact_argmax in P_t`.
 
 **Where it runs.**
-- The MTP drafter's draft head with `--lm-head-draft`, whenever the artifact carries the proposal head's
-  screen (and the head is `q4_g64_fp16` at H 2,560). Draft-only: verification is unchanged, greedy text
-  is the same, a seeded sampled request may draw other text (the drafts and their laws differ).
-- `screened-lm-head` (fast path; on by default for NVIDIA FP4-Local with INT8 KV, where it was measured
-  faster, by the owner's decision ahead of its quality gate; elsewhere `--fast-path screened-lm-head`;
-  it runs only where the loader bound the LM head's screen): decode and verification rounds of at most 16
-  columns whose every row is greedy, without penalties, grammar or token constraint; other rounds keep
-  the exact head and the two kinds keep their own graphs (request-coupling). Rows outside the selection
-  keep screen scores, which only an argmax reads there. Sampled rows are excluded because their
-  softmax over every row (and top-p / min-p cuts near its tail) would read the screen's error (rms
-  about half a logit), which no cheap certified bound limits; Basalt's approximate tail cost KLD
-  +0.0017.
+- **Draft head:** MTP (`--spec mtp --lm-head-draft`) and DFlash2 (`--spec dflash2` when drafting over the
+  `q4_g64_fp16` proposal head) at `H in {2048, 2560}`. Draft-only: verification uses the main LM head, so
+  greedy text is invariant to drafter misses unless acceptance changes sampled RNG consumption.
+- **`screened-lm-head`:** opt-in candidate (`--fast-path screened-lm-head`, off by default since 2026-12-05;
+  fails fast at load/startup if `screen/output_head` is missing, incompatible, combined with an `lm_head`
+  LoRA, or requested under `CausalScoring`). Runs `ops::screened_head_compact` on greedy single-column
+  decode rounds (and speculative verification rounds up to 64 columns only when
+  `INFERNIX_TMP_SCREENED_VERIFY=0`) without penalties, grammar, or token constraints; enforces the exact
+  LM head on each request's first emitted token, at the post-`</think>` reasoning-to-content boundary
+  (`INFERNIX_TMP_SCREENED_TURN_BOUNDARY`, default `1`), and on multi-column verification rounds
+  (`INFERNIX_TMP_SCREENED_VERIFY`, default `1`). The engine logs at startup (`screened head: ...`) only
+  when either head's screen is active after `select_fast_paths()`.
+
+**Serve-time diagnostics & miss auditing.**
+- `ops::ScreenedHeadCounters` (device-resident structs in `ProgramImpl`, zero extra kernel launches, CUDA
+  Graph replay safe) tracks `columns`, `list_candidates`, `rescored`, `margin_dropped`, and `cap_dropped`
+  (`list_candidates == rescored + margin_dropped + cap_dropped`) inside the selection/compaction kernels for
+  both `proposal_head` and `lm_head`. When diagnostics are enabled, `ProgramImpl::report_screened_heads`
+  reads them asynchronously into pinned host buffers every 10 s (and synchronously on idle release /
+  destruction), emitting `DiagnosticLevel::Debug` lines (`screened head (<name>): N cols, R rescored
+  (avg/col), dropped M by margin and C by rescored cap (of L CTA-list candidates)`).
+- Setting `INFERNIX_TMP_SCREENED_HEAD_AUDIT=1` runs the exact head into an off-graph workspace buffer and
+  compares `exact_argmax` against `P_t` on every column (`screened_audit_kernel`, `STACK=0`/`LOCAL=0`),
+  logging candidate miss rate and top-1 mismatch count (`DiagnosticLevel::Info`).
 
 **Measured (ABBA, RTX 5090, NVIDIA FP4-Local, INT8 KV, 2026-10-25).** The screened draft head, MTP 3 with
 `--lm-head-draft`: decode +1.6 % (4 of 4 blocks, worst +1.2 %); with automatic draft lengths +6.3 % pooled,
@@ -11647,7 +11681,7 @@ constructor captures, instantiates and uploads every graph a round may replay, a
 warm-started and the drafters exist, and launches none (`ProgramImpl::capture_graph_set`, `program/graph_set.cpp`).
 Each first use otherwise puts a 13-14 ms `cudaGraphInstantiate` on the request path (five of them were 4.7 % of a
 stored 16K decode window). The set follows `decode()` and `commit()`: a decode graph per batch size (a screened one up
-to 16 columns with screened-lm-head) and, with a drafter, its one-column catch-up (MTP's, else DFlash2's context);
+to 64 columns when screened-lm-head is selected) and, with a drafter, its one-column catch-up (MTP's, else DFlash2's context);
 the verifying row counts (one row up to `max_width`; with pair speculation two rows, up to 1 + min(2, drafts)
 columns each), each with its verification (and screened)
 graph, commit graph and MTP catch-up per width; MTP draft graphs per verifying row count and draft length (the
