@@ -1,18 +1,40 @@
 # 2026-12-09 — Qwen serving and template output contracts
 
-Base/current HEAD before this contribution: `89497340add53dce3b7a9300bfdbf5a8f3453efb` (`origin/main`). Topic: `fix/qwen-api-framing`.
+Base: `89497340add53dce3b7a9300bfdbf5a8f3453efb` (`origin/main`).
+Topic: `fix/qwen-api-framing`.
 
-Accounting: 14 files, 319 insertions, 39 deletions. The integrated `cuda-kernel-toolkit/` is unchanged and excluded from enumeration.
+Accounting: 14 files, 341 insertions, 39 deletions. The integrated `cuda-kernel-toolkit/` is unchanged.
 
-| Subsystem | Action / files | Mechanism |
+| Subsystem | Changed files | Purpose |
 |---|---|---|
-| Serving | M: `generation_service.cpp`, `translate.cpp`, `translate.h` | Pass the loaded architecture into output-option translation; Qwen Automatic lazy grammar must not preserve special tokens. Keep unconstrained Inkling presentation. |
-| Qwen frontend | M: `chat_template.{cpp,h}`, `frontend.cpp`, `output_session.{cpp,h}`, `prompt_layout.{cpp,h}` | Backport template-owned reasoning separators and joined-call framing from upstream58d443e6193df1910be822a7578248a4dd95d707, adapted to this branch. Use the same framing in grammar, publication, budget closure and history boundaries. |
-| Tests | M: `tests/models/qwen3_5/test_frontend.cpp`, `tests.cmake` | Real serving translation into CPU frontend; exact Qwen4 token-mask walk, joined calls, chunking, history echo, none/plain answer and budget closure. Register framing in the regular frontend suite; targeted CPU selectors retained. |
-| Documentation | M: `docs/serving.md`; A: this log | Correct Automatic grammar/custom-stop behavior and document template framing. |
+| Serving | `generation_service.cpp`, `translate.cpp`, `translate.h` | Resolve output presentation from the loaded architecture. Keep Qwen's lazy tool grammar compatible with output options, while preserving unconstrained Inkling behavior. |
+| Qwen frontend | `chat_template.{cpp,h}`, `frontend.cpp`, `output_session.{cpp,h}`, `prompt_layout.{cpp,h}` | Use template-owned reasoning separators and joined-call framing consistently in grammar, publication, budget closure and history boundaries. |
+| Tests | `tests/models/qwen3_5/test_frontend.cpp`, `tests.cmake` | Exercise serving translation and Qwen4 framing through the CPU frontend; register the framing regression in the regular suite and provide targeted selectors. |
+| Documentation | `docs/serving.md`, this changelog | Document automatic-tool constraints, custom-stop behavior and template framing. |
 
-No GB10 numerical or hardware adaptation changes: SM wave sizing, UMA/device-resident MoE, ARM threading, FP32 accumulation, emulation/FMA behavior and speculative scheduling remain outside this patch. No kernels, weights, quantization, launch bounds or GPU execution lane changes are proposed.
+The framing changes adapt [upstream 58d443e61](https://github.com/Wallawalla47/Infernix/commit/58d443e6193df1910be822a7578248a4dd95d707)
+to this branch's frontend interfaces. The serving-adapter correction and regression integration
+are additional changes.
 
-Rebase policy: preserve existing GB10 math/execution adaptations; take upstream frontend semantics with explicit adaptation to this branch's interfaces. The framing change is credited to [upstream58d443e61](https://github.com/Wallawalla47/Infernix/commit/58d443e6193df1910be822a7578248a4dd95d707), not claimed as newly authored mathematics.
+No kernels, weights, quantization, launch bounds or execution lanes change. Existing GB10 wave
+sizing, unified-memory/device-resident MoE behavior, ARM threading, FP32 accumulation and
+emulation/FMA adaptations are outside this patch.
 
-Verification: isolated ARM64 Linux/GCC13.3 CPU frontend build against the same reviewed serving/frontend implementation; `--api-tools-only`, `--framing-only` and tool-constraint target pass with CUDA devices hidden. Production serving executable was not rebuilt/replaced by that validation. Prior live HTTP regression testing of the same implementation completed182 responses without the original400 failure; unwanted automatic selection remains a separate model/prompt quality problem. Full media/protocol suite is not certified by these targeted CPU runs; a minimal FFmpeg build previously prevented the broad media suite from passing.
+For future rebases, preserve those GB10 execution adaptations and accept upstream frontend
+semantics with explicit adaptation to the branch interfaces.
+
+Validation used an isolated ARM64 Linux/GCC 13.3 CPU frontend build with CUDA devices hidden:
+
+- `--api-tools-only` passed serving translation, tool, JSON, Thinking and history checks.
+- `--framing-only` passed token-mask walks, joined calls, streaming chunks, history echo,
+  explicit-none/plain answers, execution boundaries and thinking-budget closure. It uses the
+  repository Qwen4 template and the test-fixture tokenizer.
+- The tool-constraint test target passed.
+
+The validation did not rebuild or replace the serving executable. Earlier live API regression
+testing of the serving correction completed 182 HTTP 200 responses, including the three requests
+that previously returned HTTP 400. Unwanted automatic tool selection remains a separate quality
+issue; these results do not establish general model accuracy.
+
+The full media/protocol suite is not qualified by these targeted checks. A minimal local FFmpeg
+build prevented the broader media suite from passing.
