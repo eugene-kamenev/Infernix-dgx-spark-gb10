@@ -1,7 +1,10 @@
 #include "models/qwen4_exp/execution/parameters.h"
 
+#include "core/device.h"
 #include "core/weight_view.h"
 #include "infernix/ops/lossless_lora.h"
+
+#include <cuda_runtime.h>
 
 #include <array>
 #include <cstring>
@@ -432,9 +435,16 @@ Parameters::Parameters(const Model& source) : model(source) {
         lossless_scales_ = DeviceBuffer(per_layer * banks.size());
         for (std::size_t i = 0; i < banks.size(); ++i) {
             std::vector<ops::offloaded_moe::ExpertScales> scales(c.moe.experts);
-            const float* m = banks[i].planes.multipliers;
-            if (banks[i].planes.gate_up_format == QType::NVFP4_MUL && m == nullptr) {
+            const float* raw_m = banks[i].planes.multipliers;
+            if (banks[i].planes.gate_up_format == QType::NVFP4_MUL && raw_m == nullptr) {
                 throw std::invalid_argument("Qwen4Exp lossless: an NVFP4 bank without its multipliers");
+            }
+            std::vector<float> host_m;
+            const float* m = nullptr;
+            if (raw_m != nullptr) {
+                host_m.resize(3 * std::size_t(c.moe.experts));
+                CUDA_CHECK(cudaMemcpy(host_m.data(), raw_m, host_m.size() * sizeof(float), cudaMemcpyDefault));
+                m = host_m.data();
             }
             const bool a4 = c.design_reference && banks[i].activation == ops::offloaded_moe::ExpertActivation::kA4;
             if (a4 && (banks[i].planes.gate_up_format != QType::NVFP4_MUL || banks[i].scales.size() != c.moe.experts)) {

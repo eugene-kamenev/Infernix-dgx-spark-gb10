@@ -28,5 +28,12 @@ bool uses_a4(std::int32_t, std::int32_t) { return false; }
 } // namespace
 
 const Nvfp4LinearShape kNvfp4N2048K512{
-    2048, 512, launch_a16, nullptr, uses_a4, nullptr, 0};
+    2048,
+    512,
+    launch_a16,
+    nullptr,
+    uses_a4,
+    nullptr,
+    0,
+    nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
 } // namespace infernix::ops::detail

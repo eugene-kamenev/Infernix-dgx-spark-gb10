@@ -84,8 +84,10 @@ bool is_dflash2_shape(const Q8LinearSwiGluProblem& problem) noexcept {
 }
 
 bool is_flash_next_shared_shape(const Q8LinearSwiGluProblem& problem) noexcept {
-    return problem.gate_up_rows == 1280 && problem.output_rows == 640 && problem.k == 2560 &&
-           problem.padded_k == 2560;
+    return (problem.gate_up_rows == 1280 && problem.output_rows == 640 && problem.k == 2560 &&
+            problem.padded_k == 2560) ||
+           (problem.gate_up_rows == 1024 && problem.output_rows == 512 && problem.k == 2048 &&
+            problem.padded_k == 2048);
 }
 
 bool supported_shape(const Q8LinearSwiGluProblem& problem) noexcept {
@@ -144,10 +146,15 @@ bool q8_linear_swiglu_admits(const Q8LinearSwiGluProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols > 0;
 }
 
-Q8LinearSwiGluPlan q8_linear_swiglu_resolve_plan(const Q8LinearSwiGluProblem& problem) {
+Q8LinearSwiGluPlan q8_linear_swiglu_resolve_plan(const Q8LinearSwiGluProblem& problem,
+                                                   bool column_invariant) {
     if (!q8_linear_swiglu_admits(problem)) {
         throw std::invalid_argument(
             "Q8 LinearSwiGLU: exact problem or column count is not admitted");
+    }
+    if (column_invariant && problem.gate_up_rows == 1024 && problem.output_rows == 512 &&
+        problem.k == 2048 && problem.padded_k == 2048) {
+        return {Q8LinearSwiGluScheduleId::MmaR32C64};
     }
     const auto resolve_from = [&](const auto& routes) -> Q8LinearSwiGluPlan {
         for (const RouteSpec& route : routes) {
@@ -163,9 +170,9 @@ Q8LinearSwiGluPlan q8_linear_swiglu_resolve_plan(const Q8LinearSwiGluProblem& pr
 }
 
 void q8_linear_swiglu_execute_plan(const Q8LinearSwiGluPlan& plan, const Tensor& x, const Weight& w,
-                                   Tensor& out, cudaStream_t stream) {
+                                   Tensor& out, cudaStream_t stream, bool column_invariant) {
     const Q8LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
-    const Q8LinearSwiGluPlan resolved = q8_linear_swiglu_resolve_plan(problem);
+    const Q8LinearSwiGluPlan resolved = q8_linear_swiglu_resolve_plan(problem, column_invariant);
     if (resolved.schedule != plan.schedule) {
         throw std::invalid_argument("Q8 LinearSwiGLU: plan does not match exact problem");
     }
@@ -228,9 +235,11 @@ void q8_linear_swiglu_execute_plan(const Q8LinearSwiGluPlan& plan, const Tensor&
     throw std::logic_error("Q8 LinearSwiGLU: unknown schedule");
 }
 
-void q8_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+void q8_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream,
+                               bool column_invariant) {
     const Q8LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
-    q8_linear_swiglu_execute_plan(q8_linear_swiglu_resolve_plan(problem), x, w, out, stream);
+    q8_linear_swiglu_execute_plan(q8_linear_swiglu_resolve_plan(problem, column_invariant), x, w, out,
+                                  stream, column_invariant);
 }
 
 } // namespace infernix::ops::detail

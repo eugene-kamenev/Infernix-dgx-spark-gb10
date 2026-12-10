@@ -60,6 +60,11 @@ infernix_add_family_op_test(infernix_linear_mxfp8_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_a16.cpp" "${CMAKE_CURRENT_LIST_DIR}/../dirty_shared_memory.cu"
   LIBRARIES infernix_linear_test_support)
 
+# MXFP6 (mxfp6_e3m2_g32_e8m0 / mxfp6_e2m3_g32_e8m0): A16 GEMV + MMA and native sm_121a mxf8f6f4 A8 MMA.
+infernix_add_family_op_test(infernix_linear_mxfp6_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp6.cpp" "${CMAKE_CURRENT_LIST_DIR}/../dirty_shared_memory.cu"
+  LIBRARIES infernix_linear_test_support)
+
 # f16-accumulate-prefill (FP16 Tensor Cores, FP16 chunk sums, FP32 carry) on the FP8 and MXFP8
 # problems: FP64 oracle beside the exact route's error, encoder exactness, worst-case overflow,
 # determinism, column invariance, seams, workspace and the MXFP8 GDN input rows.

@@ -84,6 +84,10 @@ enum class FastPath : std::uint8_t {
     // MXFP8 dense projections (fp8_e4m3fn_g32_e8m0): prefill-width projections quantize activations
     // to a single E4M3 term with per-32 UE8M0 block scales (ops::LinearRoutes::Mxfp8A8).
     Mxfp8A8,
+    // MXFP6 dense projections (mxfp6_{e3m2,e2m3}_g32_e8m0): prefill-width projections quantize
+    // activations to a single E4M3 term with per-32 UE8M0 block scales on the native sm_121a
+    // mxf8f6f4 Tensor Core path (ops::LinearRoutes::Mxfp6A8).
+    Mxfp6A8,
     // The same projections and widths as fp8-a8-pair, with each term's power-of-two scale per 32
     // values of K instead of per column, applied by the block-scaled MMA
     // (ops::LinearRoutes::Fp8A8PairBlock32): every value within 2^14 of its block's maximum is carried
@@ -281,11 +285,12 @@ enum class FastPath : std::uint8_t {
     GumbelSampling,
 };
 
-inline constexpr std::array<FastPath, 43> kFastPaths{
+inline constexpr std::array<FastPath, 44> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
-    FastPath::Mxfp8A8,             FastPath::Fp8A8PairBlock32,
+    FastPath::Mxfp8A8,             FastPath::Mxfp6A8,
+    FastPath::Fp8A8PairBlock32,
     FastPath::Nvfp4A4Pair,
     FastPath::Q4W4A8,              FastPath::SampledMtpDrafts,
     FastPath::GdnF16Accumulate,    FastPath::Q5KSplitMma,
@@ -334,6 +339,7 @@ inline constexpr std::array<FastPath, 43> kFastPaths{
     case FastPath::IdleWidePrefill: return "idle-wide-prefill";
     case FastPath::Fp8A8Pair: return "fp8-a8-pair";
     case FastPath::Mxfp8A8: return "mxfp8-a8";
+    case FastPath::Mxfp6A8: return "mxfp6-a8";
     case FastPath::Fp8A8PairBlock32: return "fp8-a8-pair-block32";
     case FastPath::Nvfp4A4Pair: return "nvfp4-a4-pair";
     case FastPath::Q4W4A8: return "q4-w4a8";

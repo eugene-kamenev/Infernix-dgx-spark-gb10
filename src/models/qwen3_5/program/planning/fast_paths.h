@@ -85,6 +85,7 @@ struct FastPathConfiguration {
     case FastPath::GgmlBf16Prefill:
     case FastPath::F16AccumulatePrefill:
     case FastPath::Mxfp8A8:
+    case FastPath::Mxfp6A8:
     case FastPath::RouterMma:
     case FastPath::ScreenedLmHead: return true;
     }

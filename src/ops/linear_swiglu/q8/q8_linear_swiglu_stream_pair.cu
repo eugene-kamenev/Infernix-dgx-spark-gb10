@@ -23,9 +23,7 @@ namespace {
 
 using bf16 = __nv_bfloat16;
 
-constexpr int kK      = 2560;
-constexpr int kChunks = kK / 256;
-constexpr int kWarps  = 4; // output rows per CTA
+constexpr int kWarps = 4; // output rows per CTA
 
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) { value += __shfl_xor_sync(0xFFFFFFFFU, value, offset); }
@@ -39,10 +37,11 @@ __device__ __forceinline__ void decode8(uint2 code, float scale, float (&w)[8]) 
     }
 }
 
-template <int kPassCols, bool kExactSinglePass>
+template <int kK, int kPassCols, bool kExactSinglePass>
 __global__ __launch_bounds__(kWarps * 32, 4) void q8_linear_swiglu_stream_pair_kernel(
     const bf16* x, const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     int m_rows, int padded_k, int columns, bf16* __restrict__ out) {
+    constexpr int kChunks = kK / 256;
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int i    = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (i >= m_rows) { return; }
@@ -111,34 +110,41 @@ __global__ __launch_bounds__(kWarps * 32, 4) void q8_linear_swiglu_stream_pair_k
 
 void q8_linear_swiglu_stream_pair_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const int m_rows = out.ne[0], columns = x.ne[1];
-    if (x.ne[0] != kK || w.k != kK || w.n != 2 * m_rows || columns <= 0 || columns > 16) {
+    if ((x.ne[0] != 2560 && x.ne[0] != 2048) || w.k != x.ne[0] || w.n != 2 * m_rows || columns <= 0 || columns > 16) {
         throw std::invalid_argument("Q8 LinearSwiGLU stream pair: unsupported problem");
     }
     const dim3 grid((m_rows + kWarps - 1) / kWarps), block(kWarps * 32);
-    const auto launch = [&]<int kPassCols>() {
-        CUDA_CHECK(pdl::launch_consumer(
-            {grid, block, 0, stream}, q8_linear_swiglu_stream_pair_kernel<kPassCols, true>,
-            static_cast<const bf16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
-            static_cast<const std::uint8_t*>(w.scales), m_rows, w.padded_shape[1], columns,
-            static_cast<bf16*>(out.data)));
+    const auto launch_for_k = [&]<int kK>() {
+        const auto launch = [&]<int kPassCols>() {
+            CUDA_CHECK(pdl::launch_consumer(
+                {grid, block, 0, stream}, q8_linear_swiglu_stream_pair_kernel<kK, kPassCols, true>,
+                static_cast<const bf16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
+                static_cast<const std::uint8_t*>(w.scales), m_rows, w.padded_shape[1], columns,
+                static_cast<bf16*>(out.data)));
+        };
+        switch (columns) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+        case 9: launch.template operator()<9>(); break;
+        case 10: launch.template operator()<10>(); break;
+        case 11: launch.template operator()<11>(); break;
+        case 12: launch.template operator()<12>(); break;
+        case 13: launch.template operator()<13>(); break;
+        case 14: launch.template operator()<14>(); break;
+        case 15: launch.template operator()<15>(); break;
+        default: launch.template operator()<16>(); break;
+        }
     };
-    switch (columns) {
-    case 1: launch.template operator()<1>(); break;
-    case 2: launch.template operator()<2>(); break;
-    case 3: launch.template operator()<3>(); break;
-    case 4: launch.template operator()<4>(); break;
-    case 5: launch.template operator()<5>(); break;
-    case 6: launch.template operator()<6>(); break;
-    case 7: launch.template operator()<7>(); break;
-    case 8: launch.template operator()<8>(); break;
-    case 9: launch.template operator()<9>(); break;
-    case 10: launch.template operator()<10>(); break;
-    case 11: launch.template operator()<11>(); break;
-    case 12: launch.template operator()<12>(); break;
-    case 13: launch.template operator()<13>(); break;
-    case 14: launch.template operator()<14>(); break;
-    case 15: launch.template operator()<15>(); break;
-    default: launch.template operator()<16>(); break;
+    if (x.ne[0] == 2560) {
+        launch_for_k.template operator()<2560>();
+    } else {
+        launch_for_k.template operator()<2048>();
     }
 }
 

@@ -118,6 +118,43 @@ int run_nvfp4_a4() {
         failures += run_shape("NVFP4_RHT16_A4", ActivationCompute::A4, make_nvfp4_rht16_weight,
                               {n, k, seed + 100U, Comparison::Sampled, true, rht16_a4_invocations});
     }
+    const std::vector<Invocation> qwen4_pair_invocations{
+        {65, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {128, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {129, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {256, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {512, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+    };
+    const std::vector<Invocation> qwen4_rht16_pair_invocations{
+        {1, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Exact},
+        {65, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {128, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {129, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {256, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {512, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+    };
+    for (auto [n, k, seed] : {std::tuple{12288, 2048, 822U}, std::tuple{2048, 4096, 824U}}) {
+        failures += run_shape("NVFP4_QWEN4_A4_PAIR", ActivationCompute::A4, make_nvfp4_weight,
+                              {n, k, seed, Comparison::Sampled, true, qwen4_pair_invocations});
+        failures +=
+            run_shape("NVFP4_QWEN4_RHT16_PAIR", ActivationCompute::A4, make_nvfp4_rht16_weight,
+                      {n, k, seed + 69U, Comparison::Sampled, true, qwen4_rht16_pair_invocations});
+    }
+    const std::vector<Invocation> n1024_pair{
+        {129, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {256, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {512, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+    };
+    const std::vector<Invocation> n1024_rht16_pair{
+        {1, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Exact},
+        {129, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {256, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+        {512, CallForm::Policy, ops::LinearPolicy::A16Only, false, ops::LinearRoutes::Nvfp4A4Pair},
+    };
+    failures += run_shape("NVFP4_QWEN4_A4_PAIR", ActivationCompute::A4, make_nvfp4_weight,
+                          {1024, 2048, 826U, Comparison::Sampled, true, n1024_pair});
+    failures += run_shape("NVFP4_QWEN4_RHT16_PAIR", ActivationCompute::A4, make_nvfp4_rht16_weight,
+                          {1024, 2048, 895U, Comparison::Sampled, true, n1024_rht16_pair});
     return failures;
 }
 

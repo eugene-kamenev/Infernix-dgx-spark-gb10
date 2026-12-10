@@ -245,6 +245,38 @@ __global__ void fp8_a8_block32_quantize_kernel(const __nv_bfloat16* __restrict__
     }
 }
 
+template <int Threads>
+__global__ void fp8_a8_block32_quantize_generic_kernel(const __nv_bfloat16* input,
+                                                       std::uint8_t* __restrict__ codes,
+                                                       std::uint8_t* __restrict__ scales, int k,
+                                                       int scale_stride) {
+    static_assert(Threads % 64 == 0);
+    pdl::enter();
+    const __nv_bfloat16* x_in = pdl::after_wait_restrict(input);
+    const int token           = static_cast<int>(blockIdx.x);
+    const int tid             = static_cast<int>(threadIdx.x);
+    const std::int64_t base   = static_cast<std::int64_t>(token) * k;
+    const auto* input_pairs   = reinterpret_cast<const std::uint32_t*>(x_in + base);
+    auto* code_pairs        = reinterpret_cast<std::uint16_t*>(codes + base);
+    const int half_k        = k / 2;
+
+    for (int pair = tid; pair < half_k; pair += Threads) {
+        const float2 value        = bf16x2_bits_to_float2(input_pairs[pair]);
+        const float block_maximum = half_warp_max(fmaxf(fabsf(value.x), fabsf(value.y)));
+        const int s               = block_maximum == 0.0F ? 0 : pair_exponent(block_maximum);
+        const float inverse       = power_of_two(-s);
+        const __nv_fp8x2_storage_t q = __nv_cvt_float2_to_fp8x2(
+            make_float2(value.x * inverse, value.y * inverse), __NV_SATFINITE, __NV_E4M3);
+        code_pairs[pair] = static_cast<std::uint16_t>(q);
+        if ((tid & 15) == 0) {
+            const int block = pair / 16;
+            const std::int64_t at =
+                (static_cast<std::int64_t>(block / 4) * scale_stride + token) * 4 + block % 4;
+            scales[at] = static_cast<std::uint8_t>(s + 127);
+        }
+    }
+}
+
 template <int K, int Threads>
 void launch_block32_quantize(const Tensor& x, Fp8A8Block32Workspace workspace, cudaStream_t stream) {
     CUDA_CHECK(pdl::launch_consumer(
@@ -299,10 +331,22 @@ void launch_fp8_a8_block32_quantize(const Tensor& x, const Weight& weight,
         throw std::invalid_argument("fp8 A8 block32 quantize: activation does not match K");
     }
     switch (weight.k) {
-    case 2560: return launch_block32_quantize<2560, 256>(x, workspace, stream);
-    case 6144: return launch_block32_quantize<6144, 256>(x, workspace, stream);
+    case 512: return launch_block32_quantize<512, 128>(x, workspace, stream);
     case 640: return launch_block32_quantize<640, 160>(x, workspace, stream);
-    default: throw std::invalid_argument("fp8 A8 block32 quantize: unsupported K");
+    case 2048: return launch_block32_quantize<2048, 256>(x, workspace, stream);
+    case 2560: return launch_block32_quantize<2560, 256>(x, workspace, stream);
+    case 4096: return launch_block32_quantize<4096, 256>(x, workspace, stream);
+    case 6144: return launch_block32_quantize<6144, 256>(x, workspace, stream);
+    default:
+        if (weight.k <= 0 || weight.k % kFp8A8PairBlock32K != 0) {
+            throw std::invalid_argument("fp8 A8 block32 quantize: K must be a positive multiple of 128");
+        }
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(x.ne[1]), dim3(256), 0, stream}, fp8_a8_block32_quantize_generic_kernel<256>,
+            static_cast<const __nv_bfloat16*>(x.data), workspace.codes,
+            reinterpret_cast<std::uint8_t*>(workspace.block_scales), static_cast<int>(weight.k),
+            static_cast<int>(fp8_a8_pair_block32_scale_stride(x.ne[1]))));
+        return;
     }
 }
 

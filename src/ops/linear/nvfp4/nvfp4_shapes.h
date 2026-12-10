@@ -11,6 +11,7 @@ struct Nvfp4LinearShape {
     bool (*uses_a4)(std::int32_t min_tokens, std::int32_t max_tokens);
     void (*pair)(const Tensor&, const Weight&, Tensor&, Nvfp4A4Workspace, cudaStream_t) = nullptr;
     std::int32_t pair_min_tokens = 0;
+    Nvfp4Launch a16_rht16_decode = nullptr;
 };
 
 extern const Nvfp4LinearShape kNvfp4N14336K5120;
@@ -69,6 +70,8 @@ extern const Nvfp4LinearShape kNvfp4N10240K2048;
 // Qwen4-35B-A3B [12288,2048] GDN projection: split rows [0,8192) -> qkv [8192,T], [8192,12288) -> z [4096,T].
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                      cudaStream_t stream,
+                                     LinearPolicy policy = LinearPolicy::A16Only,
+                                     LinearRoutes routes = LinearRoutes::Exact,
                                      WorkspaceArena* workspace = nullptr);
 // Qwen4-35B-A3B [12288,2048] GDN projection with causal conv snapshot in its epilogue.
 void launch_nvfp4_n12288_k2048_conv_snapshot(const Tensor& x, const Weight& weight,

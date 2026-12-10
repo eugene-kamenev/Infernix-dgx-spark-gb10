@@ -90,6 +90,18 @@ class Fp8GroupFormat:
     group: int
 
 
+@dataclass(frozen=True, slots=True)
+class Mxfp6GroupFormat:
+    """OCP MXFP6 weights (``e3m2`` or ``e2m3``, 4 codes packed into 3 bytes) with one UE8M0
+    power-of-two scale per ``group`` K-axis elements of a row (tools/artifact/codecs/mxfp6_g32.py):
+    ``W[n, k] = fp6(c[n, k]) * 2^(e[n, k // group] - 127)``."""
+
+    name: str
+    group: int
+    exp_bits: int
+    mant_bits: int
+
+
 NumericFormat: TypeAlias = (
     DirectFormat
     | QuantFormat
@@ -99,6 +111,7 @@ NumericFormat: TypeAlias = (
     | GgmlFormat
     | Fp8BlockFormat
     | Fp8GroupFormat
+    | Mxfp6GroupFormat
 )
 
 
@@ -129,6 +142,8 @@ GGML_IQ4_XS = GgmlFormat("ggml_iq4_xs", 256, 136)
 GGML_IQ4_NL = GgmlFormat("ggml_iq4_nl", 32, 18)
 FP8_E4M3FN_B128 = Fp8BlockFormat("fp8_e4m3fn_b128", 128)
 FP8_E4M3FN_G32_E8M0 = Fp8GroupFormat("fp8_e4m3fn_g32_e8m0", 32)
+MXFP6_E3M2_G32_E8M0 = Mxfp6GroupFormat("mxfp6_e3m2_g32_e8m0", 32, 3, 2)
+MXFP6_E2M3_G32_E8M0 = Mxfp6GroupFormat("mxfp6_e2m3_g32_e8m0", 32, 2, 3)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
@@ -151,6 +166,9 @@ GGML_FORMATS = MappingProxyType(
 )
 FP8_BLOCK_FORMATS = MappingProxyType({FP8_E4M3FN_B128.name: FP8_E4M3FN_B128})
 FP8_GROUP_FORMATS = MappingProxyType({FP8_E4M3FN_G32_E8M0.name: FP8_E4M3FN_G32_E8M0})
+MXFP6_GROUP_FORMATS = MappingProxyType(
+    {item.name: item for item in (MXFP6_E3M2_G32_E8M0, MXFP6_E2M3_G32_E8M0)}
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -161,6 +179,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **GGML_FORMATS,
         **FP8_BLOCK_FORMATS,
         **FP8_GROUP_FORMATS,
+        **MXFP6_GROUP_FORMATS,
     }
 )
 
@@ -256,6 +275,8 @@ __all__ = [
     "NVFP4_MUL",
     "FP8_E4M3FN_B128",
     "FP8_E4M3FN_G32_E8M0",
+    "MXFP6_E3M2_G32_E8M0",
+    "MXFP6_E2M3_G32_E8M0",
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
@@ -264,10 +285,12 @@ __all__ = [
     "GGML_FORMATS",
     "FP8_BLOCK_FORMATS",
     "FP8_GROUP_FORMATS",
+    "MXFP6_GROUP_FORMATS",
     "NUMERIC_FORMATS",
     "GgmlFormat",
     "Fp8BlockFormat",
     "Fp8GroupFormat",
+    "Mxfp6GroupFormat",
     "DirectFormat",
     "QuantFormat",
     "Nvfp4Format",

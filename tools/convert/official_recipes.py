@@ -8,6 +8,7 @@ from .methods import (
     grouped_absmax,
     grouped_mse,
     import_encoded,
+    mxfp6_mse,
     nvfp4_mse,
     nvfp4_rht16_mse,
 )
@@ -824,6 +825,38 @@ def qwen3_8_flash_next_nvfp4_w4dense(model, recipe, sources):
         _fp4_local_vision(model, recipe, base)
 
 
+_QWEN4_HC_TARGETS = (
+    "/attn_hc/down",
+    "/attn_hc/inject",
+    "/attn_hc/up",
+    "/mlp_hc/down",
+    "/mlp_hc/inject",
+    "/mlp_hc/up",
+    "/final_mixer/down",
+    "/final_mixer/up",
+)
+_QWEN4_QSA_TARGETS = (
+    "/attention/query",
+    "/attention/gate",
+    "/attention/key",
+    "/attention/value",
+    "/attention/index_query",
+    "/attention/index_key",
+    "/attention/output",
+)
+_QWEN4_SHARED_TARGETS = (
+    "/moe/shared/gate",
+    "/moe/shared/up",
+    "/moe/shared/down",
+)
+_QWEN4_GDN_QKVZ_TARGETS = (
+    "/gdn/query",
+    "/gdn/key",
+    "/gdn/value",
+    "/gdn/z",
+)
+
+
 def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
     """Qwen4-35B-A3B FastQ-RHT16: ``qwen4_35b_a3b_nvfp4`` base (NVFP4 routed experts, bit-exact vision,
     Q8/Q4 MTP drafter, ``expert_a4_activations: optional``) with FastQ-RHT16 dense quantization:
@@ -833,40 +866,10 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
     ``block_scale_k16_m128x4_rht16_v1`` (``nvfp4_rht16_mse``, ``A16Only``) on outer layers."""
 
     qwen4_35b_a3b_nvfp4(model, recipe, sources)
-    hc_targets = (
-        "/attn_hc/down",
-        "/attn_hc/inject",
-        "/attn_hc/up",
-        "/mlp_hc/down",
-        "/mlp_hc/inject",
-        "/mlp_hc/up",
-        "/final_mixer/down",
-        "/final_mixer/up",
-    )
-    qsa_targets = (
-        "/attention/query",
-        "/attention/gate",
-        "/attention/key",
-        "/attention/value",
-        "/attention/index_query",
-        "/attention/index_key",
-        "/attention/output",
-    )
-    shared_targets = (
-        "/moe/shared/gate",
-        "/moe/shared/up",
-        "/moe/shared/down",
-    )
-    gdn_qkvz_targets = (
-        "/gdn/query",
-        "/gdn/key",
-        "/gdn/value",
-        "/gdn/z",
-    )
     for name, parameter in model.parameters.items():
         if not name.startswith("text/"):
             continue
-        if name == "text/output_head" or name.endswith(hc_targets):
+        if name == "text/output_head" or name.endswith(_QWEN4_HC_TARGETS):
             recipe.assign(
                 name,
                 format=Q8,
@@ -876,7 +879,7 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
             )
         elif not name.startswith("text/layers/"):
             continue
-        elif name.endswith(qsa_targets):
+        elif name.endswith(_QWEN4_QSA_TARGETS):
             recipe.assign(
                 name,
                 format=Q8,
@@ -884,7 +887,7 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
                 source=parameter.source,
                 activation_policy="A16Only",
             )
-        elif name.endswith(shared_targets) or name.endswith("/gdn/output"):
+        elif name.endswith(_QWEN4_SHARED_TARGETS) or name.endswith("/gdn/output"):
             recipe.assign(
                 name,
                 format="nvfp4",
@@ -892,7 +895,7 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
                 source=parameter.source,
                 activation_policy="A16Only",
             )
-        elif name.endswith(gdn_qkvz_targets):
+        elif name.endswith(_QWEN4_GDN_QKVZ_TARGETS):
             layer_idx = int(name.split("/")[2])
             if 12 <= layer_idx <= 27:
                 recipe.assign(
@@ -913,6 +916,113 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
                 )
 
 
+def qwen4_35b_a3b_dense8(model, recipe, sources):
+    """Qwen4-35B-A3B Dense8: ``qwen4_35b_a3b_nvfp4`` base (NVFP4 routed experts, bit-exact vision,
+    Q8/Q4 MTP drafter, ``expert_a4_activations: optional``, ``ple`` in ``bf16``) with all dense
+    linear projections (``text/output_head``, HC mixers, QSA, shared MoE experts, ``/gdn/output``,
+    and ``/gdn/{query,key,value,z}``) quantized to ``q8_g32_fp16`` (``grouped_mse``, ``A16Only``)."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    dense_layer_targets = _QWEN4_QSA_TARGETS + _QWEN4_SHARED_TARGETS + _QWEN4_GDN_QKVZ_TARGETS + ("/gdn/output",)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/"):
+            continue
+        if (
+            name == "text/output_head"
+            or name.endswith(_QWEN4_HC_TARGETS)
+            or (name.startswith("text/layers/") and name.endswith(dense_layer_targets))
+        ):
+            recipe.assign(
+                name,
+                format=Q8,
+                method=grouped_mse,
+                source=parameter.source,
+                activation_policy="A16Only",
+            )
+
+
+MXFP6_E3M2 = "mxfp6_e3m2_g32_e8m0"
+MXFP6_E2M3 = "mxfp6_e2m3_g32_e8m0"
+
+
+def _qwen4_35b_a3b_mxfp6(model, recipe, sources, mxfp6_format: str):
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    mxfp6_layer_targets = _QWEN4_SHARED_TARGETS + _QWEN4_GDN_QKVZ_TARGETS + ("/gdn/output",)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/"):
+            continue
+        if (
+            name == "text/output_head"
+            or name.endswith(_QWEN4_HC_TARGETS)
+            or (name.startswith("text/layers/") and name.endswith(_QWEN4_QSA_TARGETS))
+        ):
+            recipe.assign(
+                name,
+                format=Q8,
+                method=grouped_mse,
+                source=parameter.source,
+                activation_policy="A16Only",
+            )
+        elif name.startswith("text/layers/") and name.endswith(mxfp6_layer_targets):
+            recipe.assign(
+                name,
+                format=mxfp6_format,
+                method=mxfp6_mse,
+                source=parameter.source,
+                activation_policy="A16Only",
+            )
+
+
+def qwen4_35b_a3b_mxfp6_e3m2(model, recipe, sources):
+    """Qwen4-35B-A3B MXFP6-E3M2: ``qwen4_35b_a3b_nvfp4`` base with Q8 (``grouped_mse``, ``A16Only``)
+    on ``output_head``, HC mixers, and QSA projections, and native OCP MXFP6 E3M2 (``mxfp6_mse``,
+    ``A16Only``) on ``/gdn/{query,key,value,z,output}`` and ``/moe/shared/{gate,up,down}``."""
+
+    _qwen4_35b_a3b_mxfp6(model, recipe, sources, MXFP6_E3M2)
+
+
+def qwen4_35b_a3b_mxfp6_e2m3(model, recipe, sources):
+    """Qwen4-35B-A3B MXFP6-E2M3: ``qwen4_35b_a3b_nvfp4`` base with Q8 (``grouped_mse``, ``A16Only``)
+    on ``output_head``, HC mixers, and QSA projections, and native OCP MXFP6 E2M3 (``mxfp6_mse``,
+    ``A16Only``) on ``/gdn/{query,key,value,z,output}`` and ``/moe/shared/{gate,up,down}``."""
+
+    _qwen4_35b_a3b_mxfp6(model, recipe, sources, MXFP6_E2M3)
+
+
+def qwen4_35b_a3b_rht16_all(model, recipe, sources):
+    """Qwen4-35B-A3B RHT16-All: ``qwen4_35b_a3b_nvfp4`` base with Q8 (``grouped_mse``, ``A16Only``)
+    on ``output_head``, HC mixers, and QSA projections, and full-matrix ``nvfp4_rht16_mse``
+    (``block_scale_k16_m128x4_rht16_v1``, ``A16Only``) across all ``/gdn/{query,key,value,z}``
+    layers, ``/gdn/output``, and ``/moe/shared/{gate,up,down}``."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    rht16_layer_targets = _QWEN4_SHARED_TARGETS + _QWEN4_GDN_QKVZ_TARGETS + ("/gdn/output",)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/"):
+            continue
+        if (
+            name == "text/output_head"
+            or name.endswith(_QWEN4_HC_TARGETS)
+            or (name.startswith("text/layers/") and name.endswith(_QWEN4_QSA_TARGETS))
+        ):
+            recipe.assign(
+                name,
+                format=Q8,
+                method=grouped_mse,
+                source=parameter.source,
+                activation_policy="A16Only",
+            )
+        elif name.startswith("text/layers/") and name.endswith(rht16_layer_targets):
+            recipe.assign(
+                name,
+                format="nvfp4",
+                layout="block_scale_k16_m128x4_rht16_v1",
+                method=nvfp4_rht16_mse,
+                source=parameter.source,
+                activation_policy="A16Only",
+            )
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
@@ -927,6 +1037,10 @@ RECIPES = {
     "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
     "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
     "qwen4_35b_a3b_fastq_rht16": qwen4_35b_a3b_fastq_rht16,
+    "qwen4_35b_a3b_rht16_all": qwen4_35b_a3b_rht16_all,
+    "qwen4_35b_a3b_dense8": qwen4_35b_a3b_dense8,
+    "qwen4_35b_a3b_mxfp6_e3m2": qwen4_35b_a3b_mxfp6_e3m2,
+    "qwen4_35b_a3b_mxfp6_e2m3": qwen4_35b_a3b_mxfp6_e2m3,
     "qwen3_8_flash_next_nvfp4_bitexact": qwen3_8_flash_next_nvfp4_bitexact,
     "qwen3_8_flash_next_nvfp4_dense8": qwen3_8_flash_next_nvfp4_dense8,
     "qwen3_8_flash_next_nvfp4_orcarouter": qwen3_8_flash_next_nvfp4_orcarouter,

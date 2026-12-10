@@ -472,6 +472,71 @@ inline PackedQuantizedWeight make_mxfp8_weight(std::int32_t n, std::int32_t k, s
     return result;
 }
 
+namespace detail {
+static __global__ void fill_mxfp6_weight_kernel(std::uint8_t* codes, std::uint8_t* scales, std::uint64_t code_bytes,
+                                                std::uint64_t scale_bytes, std::uint64_t seed) {
+    for (auto i = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < code_bytes;
+         i += std::uint64_t(gridDim.x) * blockDim.x) {
+        codes[i] = static_cast<std::uint8_t>((i * 2654435761ULL ^ seed) & 0xFFU);
+    }
+    for (auto i = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < scale_bytes;
+         i += std::uint64_t(gridDim.x) * blockDim.x) {
+        scales[i] = static_cast<std::uint8_t>(120U + ((i + seed) % 15U));
+    }
+}
+} // namespace detail
+
+inline PackedQuantizedWeight make_mxfp6_weight(QType qtype, std::int32_t n, std::int32_t k, std::uint64_t seed = 0x62U) {
+    if (!is_mxfp6(qtype) || n <= 0 || k <= 0 || n % 16 || k % 32) {
+        throw std::invalid_argument("invalid benchmark MXFP6 weight shape");
+    }
+    const std::uint64_t row_bytes  = static_cast<std::uint64_t>((k / 4) * 3);
+    const std::uint64_t code_bytes = detail::checked_mul(static_cast<std::uint64_t>(n), row_bytes,
+                                                         "benchmark MXFP6 code size overflow");
+    const std::uint64_t scale_offset = detail::align_up(code_bytes, 256);
+    const std::uint64_t scale_bytes  = detail::checked_mul(static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k / 32),
+                                                           "benchmark MXFP6 scale size overflow");
+    const std::uint64_t payload_bytes = detail::checked_add(scale_offset, scale_bytes, "benchmark MXFP6 payload size");
+    PackedQuantizedWeight result{
+        DeviceBuffer(static_cast<std::size_t>(payload_bytes)), {}, code_bytes, 0, 0, scale_offset, scale_bytes,
+    };
+    auto* base = static_cast<std::uint8_t*>(result.storage.p);
+    detail::fill_mxfp6_weight_kernel<<<detail::launch_grid(code_bytes), 256>>>(base, base + scale_offset, code_bytes,
+                                                                               scale_bytes, seed);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const std::int32_t groups = k / 32;
+    Weight& w                 = result.weight;
+    w.payload                 = result.storage.p;
+    w.payload_bytes           = payload_bytes;
+    w.high_plane_bytes        = 0;
+    w.qtype                   = qtype;
+    w.layout                  = QuantLayout::G32ScaleRows16;
+    w.scale_dtype             = DType::U8;
+    w.group_size              = 32;
+    w.group                   = 32;
+    w.ndim                    = 2;
+    w.shape[0] = w.padded_shape[0] = n;
+    w.shape[1] = w.padded_shape[1] = k;
+    w.shape[2] = w.padded_shape[2] = 1;
+    w.shape[3] = w.padded_shape[3] = 1;
+    w.qdata                   = base;
+    w.qhigh                   = nullptr;
+    w.scales                  = base + scale_offset;
+    w.n                       = n;
+    w.k                       = k;
+    w.scale_ne[0]             = 16;
+    w.scale_ne[1]             = groups;
+    w.scale_ne[2]             = n / 16;
+    w.scale_ne[3]             = 1;
+    w.scale_nb[0]             = 1;
+    w.scale_nb[1]             = 16;
+    w.scale_nb[2]             = static_cast<std::int64_t>(groups) * 16;
+    w.scale_nb[3]             = w.scale_nb[2] * (n / 16);
+    return result;
+}
+
 inline Weight row_view(const Weight& parent, std::int32_t row_begin, std::int32_t rows) {
     if (parent.layout != QuantLayout::RowSplit || row_begin < 0 || rows <= 0 ||
         row_begin > parent.n - rows) {

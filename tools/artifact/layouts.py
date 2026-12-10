@@ -209,7 +209,7 @@ ROW_SCALE_V1 = Layout(
 G32_SCALE_ROWS16_V1 = Layout(
     "g32_scale_rows16_v1",
     256,
-    frozenset(("fp8_e4m3fn_g32_e8m0",)),
+    frozenset(("fp8_e4m3fn_g32_e8m0", "mxfp6_e3m2_g32_e8m0", "mxfp6_e2m3_g32_e8m0")),
 )
 
 NVFP4_EXPERT_RG16_V1 = Layout(
@@ -401,15 +401,18 @@ def row_scale_geometry(
 
 
 def group_scale_geometry(
-    format: str | Fp8GroupFormat, shape: Sequence[int]
+    format: str | Fp8GroupFormat | Mxfp6GroupFormat, shape: Sequence[int]
 ) -> GroupScaleGeometry:
+    from .formats import Mxfp6GroupFormat
+
     spec = _format(format)
-    if not isinstance(spec, Fp8GroupFormat):
-        raise ValueError("g32_scale_rows16_v1 requires a group-scaled FP8 format")
+    if not isinstance(spec, (Fp8GroupFormat, Mxfp6GroupFormat)):
+        raise ValueError("g32_scale_rows16_v1 requires a group-scaled FP8 or MXFP6 format")
     n, k = _shape(shape, rank=2)
     if n % 16 or k % spec.group:
         raise ValueError(f"g32_scale_rows16_v1 needs 16-row tiles and whole {spec.group}-element groups")
-    code_plane_bytes = n * k
+    code_bytes_per_row = (k // 4) * 3 if isinstance(spec, Mxfp6GroupFormat) else k
+    code_plane_bytes = n * code_bytes_per_row
     scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
     scale_plane_bytes = n * (k // spec.group)
     return GroupScaleGeometry(

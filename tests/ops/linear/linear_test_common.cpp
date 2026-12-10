@@ -263,6 +263,14 @@ quantized_weight::PackedWeight make_mxfp8_weight(std::int32_t n, std::int32_t k,
     return quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_G32_E8M0, n, k, seed);
 }
 
+quantized_weight::PackedWeight make_mxfp6_e3m2_weight(std::int32_t n, std::int32_t k, std::uint32_t seed) {
+    return quantized_weight::make_patterned_weight(QType::MXFP6_E3M2_G32_E8M0, n, k, seed);
+}
+
+quantized_weight::PackedWeight make_mxfp6_e2m3_weight(std::int32_t n, std::int32_t k, std::uint32_t seed) {
+    return quantized_weight::make_patterned_weight(QType::MXFP6_E2M3_G32_E8M0, n, k, seed);
+}
+
 quantized_weight::PackedWeight make_bf16_weight(std::int32_t n, std::int32_t k,
                                                 std::uint32_t seed) {
     const auto host = direct_bf16_weight::make_patterned(n, k, seed);

@@ -16,6 +16,8 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/fp8/fp8_geometry.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/mxfp6/mxfp6_dispatch.h"
+#include "ops/linear/mxfp6/mxfp6_format.h"
 #include "ops/linear/mxfp8/mxfp8_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
@@ -352,7 +354,8 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         if (weight.n != kRows || weight.k != kHidden) {
             throw std::invalid_argument("nvfp4 gdn_input_proj: unsupported weight shape");
         }
-        detail::launch_nvfp4_n12288_k2048_split(x, weight, qkv, z, stream, workspace);
+        detail::launch_nvfp4_n12288_k2048_split(x, weight, qkv, z, stream, policy, routes,
+                                                workspace);
         return;
     }
 
@@ -406,6 +409,23 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
             throw std::invalid_argument("fp8 gdn_input_proj: unsupported weight shape");
         }
         detail::fp8_gdn_input_dispatch(x, weight, qkv, z, policy, workspace, stream);
+        return;
+    }
+
+    if (is_mxfp6(weight.qtype)) {
+        const bool is_35b       = weight.k == 2048;
+        const std::int32_t kHidden  = is_35b ? 2048 : 2560;
+        const std::int32_t kQkvRows = is_35b ? 8192 : 10240;
+        const std::int32_t kZRows   = is_35b ? 4096 : 6144;
+        require_matrix(x, kHidden, cols, "x");
+        require_matrix(qkv, kQkvRows, cols, "qkv");
+        require_matrix(z, kZRows, cols, "z");
+        require_single_parent_nonoverlap(x, qkv, z);
+        detail::validate_mxfp6_weight(weight, "mxfp6 gdn_input_proj");
+        if (weight.n != kQkvRows + kZRows || weight.k != kHidden) {
+            throw std::invalid_argument("mxfp6 gdn_input_proj: unsupported weight shape");
+        }
+        detail::mxfp6_gdn_input_dispatch(x, weight, qkv, z, policy, routes, workspace, stream);
         return;
     }
 
@@ -471,7 +491,8 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     require_matrix(z, kZRows, cols, "z");
     require_single_parent_nonoverlap(x, qkv, z);
     require_q8_rowsplit(weight, kRows, "query/key/value/z weight");
-    detail::q8_gdn_input_dispatch(x, weight, qkv, z, stream, column_invariant(policy));
+    detail::q8_gdn_input_dispatch(x, weight, qkv, z, stream,
+                                  column_invariant(policy) || !has_route(routes, LinearRoutes::Q8SlicedK));
 }
 
 detail::Q4Q5GdnInputConvPlan resolve_q4_q5_conv_plan(std::int32_t tokens, std::int32_t batch_size,
@@ -896,6 +917,10 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
 bool gdn_input_proj_column_invariant_route(QType parent_qtype, std::int32_t parent_rows,
                                            std::int32_t input_rows) noexcept {
     if (parent_qtype == QType::Q8_G32_FP16) { return !(parent_rows == 16384 && input_rows == 2560); }
+    if (is_mxfp6(parent_qtype)) {
+        return (parent_rows == 12288 && input_rows == 2048) ||
+               (parent_rows == 16384 && input_rows == 2560);
+    }
     // MXFP8's one route is column-invariant at every width.
     return parent_qtype == QType::NVFP4 || is_fp8_row(parent_qtype) ||
            parent_qtype == QType::FP8_E4M3FN_G32_E8M0;
@@ -911,7 +936,14 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
     }
     if (parent_qtype == QType::NVFP4) {
         if (parent_rows == 12288 && input_rows == 2048) {
-            return static_cast<std::size_t>(max_tokens) * 2048U * sizeof(std::uint16_t);
+            const std::size_t pair =
+                !column_invariant(policy) && max_tokens >= 65
+                    ? detail::nvfp4_a4_workspace_capacity_bytes(
+                          max_tokens, 2048, detail::kNvfp4A4ResidualTerms, true)
+                    : 0;
+            const std::size_t rht16_a16 =
+                static_cast<std::size_t>(max_tokens) * 2048U * sizeof(std::uint16_t);
+            return std::max(pair, rht16_a16);
         }
         if (parent_rows == 16384 && input_rows == 2560 && !column_invariant(policy)) {
             const std::size_t pair =
@@ -935,6 +967,10 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         }
         return detail::fp8_gdn_input_workspace_capacity_bytes(policy, input_rows, min_tokens,
                                                               max_tokens);
+    }
+    if (is_mxfp6(parent_qtype) &&
+        ((parent_rows == 12288 && input_rows == 2048) || (parent_rows == 16384 && input_rows == 2560))) {
+        return detail::mxfp6_linear_workspace_capacity_bytes(parent_rows, input_rows, policy, min_tokens, max_tokens);
     }
     if (parent_qtype == QType::FP8_E4M3FN_G32_E8M0 && parent_rows == 16384 && input_rows == 2560) {
         // The exact route needs none; the f16-accumulate route (the query takes no route flags) its
@@ -1297,12 +1333,14 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot: unsupported route set");
     }
-    const bool qwen4_35b = query_key_value_z_weight.qtype == QType::NVFP4 &&
+    const bool qwen4_35b = (query_key_value_z_weight.qtype == QType::NVFP4 ||
+                            query_key_value_z_weight.qtype == QType::Q8_G32_FP16 ||
+                            is_mxfp6(query_key_value_z_weight.qtype)) &&
                            query_key_value_z_weight.k == 2048;
-    const std::int32_t kHidden    = qwen4_35b ? 2048 : 2560;
-    const std::int32_t kValueRows = qwen4_35b ? 4096 : 6144;
-    const std::int32_t kZRows     = qwen4_35b ? 4096 : 6144;
-    const std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
+    const std::int32_t kHidden     = qwen4_35b ? 2048 : 2560;
+    const std::int32_t kValueRows  = qwen4_35b ? 4096 : 6144;
+    const std::int32_t kZRows      = qwen4_35b ? 4096 : 6144;
+    const std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
     const std::int32_t kParentRows = kChannels + kZRows;
     if (query_key_value_z_weight.qtype == QType::NVFP4) {
         detail::validate_nvfp4_weight(query_key_value_z_weight, kOperation);
@@ -1310,6 +1348,14 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
             throw std::invalid_argument(std::string(kOperation) +
                                         ": invalid query/key/value/z weight");
         }
+    } else if (is_mxfp6(query_key_value_z_weight.qtype)) {
+        detail::validate_mxfp6_weight(query_key_value_z_weight, kOperation);
+        if (query_key_value_z_weight.n != kParentRows || query_key_value_z_weight.k != kHidden) {
+            throw std::invalid_argument(std::string(kOperation) +
+                                        ": invalid query/key/value/z weight");
+        }
+    } else if (qwen4_35b) {
+        require_q8_rowsplit(query_key_value_z_weight, kParentRows, "query/key/value/z weight");
     } else {
         require_q8_flash_next_parent(query_key_value_z_weight, kOperation);
     }
@@ -1350,10 +1396,22 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
     }
 
     const Tensor x_columns(x.data, x.dtype, {kHidden, batch});
-    if (qwen4_35b) {
+    if (is_mxfp6(parent.qtype)) {
+        detail::mxfp6_gdn_conv_snapshot_dispatch(x_columns, parent, conv_weight, conv_states,
+                                                 initial_state_slots, snapshot_base_slots, query,
+                                                 key, value, z, stream, routes);
+        return;
+    }
+    if (qwen4_35b && parent.qtype == QType::NVFP4) {
         detail::launch_nvfp4_n12288_k2048_conv_snapshot(
             x_columns, parent, conv_weight, conv_states, initial_state_slots, snapshot_base_slots,
             query, key, value, z, stream, workspace);
+        return;
+    }
+    if (qwen4_35b && parent.qtype == QType::Q8_G32_FP16) {
+        detail::q8_gdn_input_decode_conv_snapshot_columns_launch(
+            x_columns, parent, conv_weight, conv_states, initial_state_slots, snapshot_base_slots,
+            query, key, value, z, stream);
         return;
     }
     if (parent.qtype == QType::NVFP4) {

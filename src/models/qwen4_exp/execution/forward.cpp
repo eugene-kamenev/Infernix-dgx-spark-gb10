@@ -206,8 +206,12 @@ void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out
     // and verification widths, the tuned GEMM then SwiGLU beyond; NVFP4 on Qwen4-35B's [1024, 2048] at <= 32 tokens.
     if ((x.ne[0] == 2560 && out.ne[0] == 640 &&
          (gate_up.weight.qtype == QType::Q8_G32_FP16 || gate_up.weight.qtype == QType::Q4_G64_FP16 ||
-          (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) ||
-        (x.ne[0] == 2048 && out.ne[0] == 512 && gate_up.weight.qtype == QType::NVFP4 && x.ne[1] <= 32)) {
+          is_mxfp6(gate_up.weight.qtype) || (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) ||
+        (x.ne[0] == 2048 && out.ne[0] == 512 &&
+         ((gate_up.weight.qtype == QType::Q8_G32_FP16 &&
+           ops::has_route(routes, ops::LinearRoutes::Q8SlicedK)) ||
+          is_mxfp6(gate_up.weight.qtype) ||
+          (gate_up.weight.qtype == QType::NVFP4 && x.ne[1] <= 32)))) {
         ops::linear_swiglu(x, gate_up.weight, out, gate_up.policy, work, s, routes);
         return;
     }
@@ -929,8 +933,11 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     const bool fused_conv =
         fast_.gdn_conv_fused && decode &&
         ((H == 2560 && C + VW == 16384 &&
-          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4)) ||
-         (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4));
+          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4 ||
+           is_mxfp6(p.projection.weight.qtype))) ||
+         (H == 2048 && C + VW == 12288 &&
+          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4 ||
+           is_mxfp6(p.projection.weight.qtype))));
     Tensor qkv;
     if (!fused_conv) { qkv = batch.verify != nullptr ? records.conv.view({C, T}) : work_.alloc(DType::BF16, {C, T}); }
     Tensor z  = work_.alloc(DType::BF16, {VW, T});
@@ -968,8 +975,12 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         } else if ((H == 2560 && C + VW == 16384 &&
                     (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
                      p.projection.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 ||
+                     is_mxfp6(p.projection.weight.qtype) ||
                      p.projection.weight.qtype == QType::NVFP4)) ||
-                   (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4)) {
+                   (H == 2048 && C + VW == 12288 &&
+                    (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
+                     is_mxfp6(p.projection.weight.qtype) ||
+                     p.projection.weight.qtype == QType::NVFP4))) {
             // Q8 (Dense8), MXFP8 (FP4-Local) and NVFP4 (W4Dense): the projection writes q/k/v and z
             // to their destinations itself.
             ops::gdn_input_proj(x, p.projection.weight, qkv, z, p.projection.policy, work_, s, dense_routes());
@@ -1389,11 +1400,13 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         };
         // A linear's weights, at most `cap` bytes of them.
         const auto add_linear = [&](const LinearParameters& linear, std::int32_t k, std::size_t cap) {
-            if (linear.weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
-                // MXFP8: every stage of its route reads codes and group scales together, and the scale
-                // plane follows the codes, so it warms first (1/32 of the code bytes).
+            if (linear.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 || is_mxfp6(linear.weight.qtype)) {
+                // MXFP8 / MXFP6: every stage of its route reads codes and group scales together, and the scale
+                // plane follows the codes, so it warms first.
                 const std::size_t scale_bytes = static_cast<std::size_t>(linear.weight.n) * (linear.weight.k / 32);
-                const std::size_t code_bytes  = static_cast<std::size_t>(linear.weight.n) * linear.weight.k;
+                const std::size_t code_bytes =
+                    static_cast<std::size_t>(linear.weight.n) *
+                    (is_mxfp6(linear.weight.qtype) ? (linear.weight.k / 4) * 3 : linear.weight.k);
                 add(linear.weight.scales, std::min(scale_bytes, cap));
                 add(linear.weight.qdata, std::min(code_bytes, cap - std::min(scale_bytes, cap)));
                 return;

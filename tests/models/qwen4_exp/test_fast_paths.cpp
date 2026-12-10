@@ -347,6 +347,9 @@ int main() {
         failures += check(!q::fast_path_qualified(path, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}),
                           "a kernel path stays unqualified with 16-bit expert activations");
     }
+    failures += check(q::fast_path_qualified(FastPath::ExpertA4OmmaNarrow, {DenseKernels::Q8, true, KvCacheStorage::Int8Group64}) &&
+                          !q::fast_path_qualified(FastPath::ExpertA4OmmaNarrow, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}),
+                      "expert-a4-omma-narrow is qualified for DenseKernels::Q8 with 4-bit expert activations only");
     // fp8-a8-pair runs on recipe C (FP8 dense, 16-bit expert activations) where its own decode gate
     // passed; INT8, which fails its tail, by the owner's decision (2026-10-24).
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
@@ -736,6 +739,36 @@ int main() {
     for (const DenseKernels dense : {DenseKernels::Mxfp8, DenseKernels::Nvfp4}) {
         failures += check(!q::fast_path_qualified(FastPath::Mxfp8A8, {dense, false, KvCacheStorage::Int8Group64}),
                           "mxfp8-a8 stays opt-in until quality-gated");
+    }
+
+    // mxfp6-a8 serves prefill on MXFP6 dense weights only, sets LinearRoutes::Mxfp6A8 on prefill_routes
+    // only, couples requests across call boundaries, and stays candidate-only until quality-gated.
+    failures += check(q::fast_path_applies(FastPath::Mxfp6A8, {DenseKernels::Mxfp6, true, KvCacheStorage::Int8Group64}, options),
+                      "mxfp6-a8 applies to MXFP6 dense configurations");
+    for (const DenseKernels dense :
+         {DenseKernels::Bf16, DenseKernels::Ggml, DenseKernels::Fp8Row, DenseKernels::Q8, DenseKernels::Mxfp8, DenseKernels::Nvfp4}) {
+        failures += check(!q::fast_path_applies(FastPath::Mxfp6A8, {dense, false, KvCacheStorage::Int8Group64}, options),
+                          "mxfp6-a8 does not apply to non-MXFP6 dense configurations");
+    }
+    failures += check(!q::fast_path_applies(FastPath::Mxfp8A8, {DenseKernels::Mxfp6, true, KvCacheStorage::Int8Group64}, options),
+                      "mxfp8-a8 does not piggyback MXFP6 dense configurations");
+    failures += check(!infernix::ops::has_route(exact.prefill_routes, infernix::ops::LinearRoutes::Mxfp6A8),
+                      "the exact route keeps mxfp6-a8 disabled");
+    selection.paths = {FastPath::Mxfp6A8};
+    failures += check(selection.forward().prefill_routes == infernix::ops::LinearRoutes::Mxfp6A8 &&
+                          selection.forward().dense_routes == infernix::ops::LinearRoutes::Exact,
+                      "mxfp6-a8 sets its route flag for prefill calls only");
+    failures += check(!selection.request_invariant(), "mxfp6-a8 couples a prompt to its call boundaries");
+    failures += check(!q::fast_path_qualified(FastPath::Mxfp6A8, {DenseKernels::Mxfp6, true, KvCacheStorage::Int8Group64}),
+                      "mxfp6-a8 stays opt-in until quality-gated");
+    for (const bool a4 : {false, true}) {
+        const FastPathConfiguration mxfp6_cfg{DenseKernels::Mxfp6, a4, KvCacheStorage::Int8Group64};
+        failures += check(q::fast_path_qualified(FastPath::Q8SlicedK, mxfp6_cfg) &&
+                              q::fast_path_qualified(FastPath::GdnConvFused, mxfp6_cfg) &&
+                              q::fast_path_qualified(FastPath::RouterMma, mxfp6_cfg) &&
+                              q::fast_path_qualified(FastPath::ExpertA4OmmaNarrow, mxfp6_cfg) == a4 &&
+                              q::fast_path_qualified(FastPath::ExpertA4Residual, mxfp6_cfg) == !a4,
+                          "DenseKernels::Mxfp6 inherits standard non-prefill qualifications");
     }
 
     // screened-lm-head screens generation's BF16 and 8-bit heads (a GGUF head has no exact rescore), is

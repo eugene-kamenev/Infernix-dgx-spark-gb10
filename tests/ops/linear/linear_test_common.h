@@ -67,6 +67,8 @@ quantized_weight::PackedWeight make_fp8_weight(std::int32_t n, std::int32_t k, s
 // fp8_e4m3fn_row_f32 without a static activation scale (a per-token parent).
 quantized_weight::PackedWeight make_fp8_f32_weight(std::int32_t n, std::int32_t k, std::uint32_t seed);
 quantized_weight::PackedWeight make_mxfp8_weight(std::int32_t n, std::int32_t k, std::uint32_t seed);
+quantized_weight::PackedWeight make_mxfp6_e3m2_weight(std::int32_t n, std::int32_t k, std::uint32_t seed);
+quantized_weight::PackedWeight make_mxfp6_e2m3_weight(std::int32_t n, std::int32_t k, std::uint32_t seed);
 
 void cpu_linear_gemm_fp64(const float* weight, const float* activation, double* output,
                           std::int32_t n, std::int32_t k, std::int32_t t);

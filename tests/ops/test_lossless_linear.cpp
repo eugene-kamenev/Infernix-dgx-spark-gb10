@@ -550,6 +550,61 @@ GenMatrix gen_mxfp8(int n, int k, std::mt19937& rng) {
     return g;
 }
 
+int mxfp6_int_host(bool is_e3m2, std::uint8_t code) {
+    int w = 0;
+    if (is_e3m2) {
+        const int exp  = (code >> 2) & 0x7;
+        const int mant = code & 0x3;
+        w              = exp == 0 ? mant : ((4 | mant) << (exp - 1));
+    } else {
+        const int exp  = (code >> 3) & 0x3;
+        const int mant = code & 0x7;
+        w              = exp == 0 ? mant : ((8 | mant) << (exp - 1));
+    }
+    return (code & 0x20U) != 0 ? -w : w;
+}
+
+// MXFP6 [n][k]: 4 packed 6-bit codes per 3 bytes, UE8M0 scales in 16-row tiles; one row with extreme
+// admitted scales (5 -> 2^-122, 250 -> 2^123).
+GenMatrix gen_mxfp6(bool is_e3m2, int n, int k, std::mt19937& rng) {
+    GenMatrix g;
+    const int row_bytes = (k / 4) * 3;
+    g.row_bytes         = row_bytes;
+    g.codes.assign(static_cast<std::size_t>(n) * row_bytes, 0);
+    g.scales.assign(static_cast<std::size_t>((n + 15) / 16) * 16 * (k / 32), 127);
+    std::uniform_int_distribution<int> code6(0, 63), e8(118, 131);
+    HostWeight& h = g.h;
+    h.n           = n;
+    h.k           = k;
+    h.W.resize(static_cast<std::size_t>(n) * k);
+    h.wexp.resize(h.W.size());
+    for (int r = 0; r < n; ++r) {
+        std::vector<std::uint8_t> row_codes(static_cast<std::size_t>(k));
+        for (int col4 = 0; col4 < k / 4; ++col4) {
+            std::uint8_t c[4];
+            for (int i = 0; i < 4; ++i) {
+                c[i]                                           = static_cast<std::uint8_t>(code6(rng));
+                row_codes[static_cast<std::size_t>(col4 * 4 + i)] = c[i];
+            }
+            const std::size_t off = static_cast<std::size_t>(r) * row_bytes + static_cast<std::size_t>(col4) * 3;
+            g.codes[off + 0]      = static_cast<std::uint8_t>(c[0] | ((c[1] & 0x03U) << 6));
+            g.codes[off + 1]      = static_cast<std::uint8_t>((c[1] >> 2) | ((c[2] & 0x0FU) << 4));
+            g.codes[off + 2]      = static_cast<std::uint8_t>((c[2] >> 4) | (c[3] << 2));
+        }
+        for (int gr = 0; gr < k / 32; ++gr) {
+            int e = e8(rng);
+            if (r == n / 2) { e = gr % 2 == 0 ? 5 : 250; }
+            g.scales[(static_cast<std::size_t>(r / 16) * (k / 32) + gr) * 16 + r % 16] = static_cast<std::uint8_t>(e);
+            for (int j = 0; j < 32; ++j) {
+                const std::size_t at = static_cast<std::size_t>(r) * k + gr * 32 + j;
+                h.W[at]              = mxfp6_int_host(is_e3m2, row_codes[gr * 32 + j]);
+                h.wexp[at]           = e - (is_e3m2 ? 131 : 130);
+            }
+        }
+    }
+    return g;
+}
+
 // nvfp4_expert_rg16_v1 [n][k] (n a multiple of 16): 144-byte units, positive E4M3 scales; the sum times
 // alpha[r & 1] (FP32 bits).
 GenMatrix gen_rg16(int n, int k, std::mt19937& rng, const std::uint32_t (&alpha)[2]) {
@@ -645,6 +700,28 @@ HostWeight make_mxfp8(int n, int k, std::mt19937& rng) {
     h.payload.copy_from_host(g.scales.data(), g.scales.size(), scale_at);
     Weight w{};
     w.qtype    = QType::FP8_E4M3FN_G32_E8M0;
+    w.layout   = QuantLayout::G32ScaleRows16;
+    w.ndim     = 2;
+    w.n        = n;
+    w.k        = k;
+    w.shape[0] = w.padded_shape[0] = n;
+    w.shape[1] = w.padded_shape[1] = k;
+    w.qdata    = h.payload.p;
+    w.scales   = static_cast<const std::uint8_t*>(h.payload.p) + scale_at;
+    h.weight   = w;
+    return h;
+}
+
+HostWeight make_mxfp6(bool is_e3m2, int n, int k, std::mt19937& rng) {
+    GenMatrix g  = gen_mxfp6(is_e3m2, n, k, rng);
+    HostWeight h = std::move(g.h);
+    h.name       = is_e3m2 ? "mxfp6_e3m2" : "mxfp6_e2m3";
+    const std::size_t scale_at = (g.codes.size() + 255) / 256 * 256;
+    h.payload = DeviceBuffer(scale_at + g.scales.size());
+    h.payload.copy_from_host(g.codes.data(), g.codes.size(), 0);
+    h.payload.copy_from_host(g.scales.data(), g.scales.size(), scale_at);
+    Weight w{};
+    w.qtype    = is_e3m2 ? QType::MXFP6_E3M2_G32_E8M0 : QType::MXFP6_E2M3_G32_E8M0;
     w.layout   = QuantLayout::G32ScaleRows16;
     w.ndim     = 2;
     w.n        = n;
@@ -1412,8 +1489,10 @@ INFERNIX_OP_TEST(lossless_linear) {
             const auto x = make_columns(w.k, 70, rng, 1);
             run_noise("noise twin nvfp4 k=17408 T=70 bf16", w, x, 70, true);
         }
-        // MXFP8 (FP4-Local's dense projections) and GGUF blocks (the GGUF imports' dense projections).
+        // MXFP8 / MXFP6 dense projections and GGUF blocks.
         suite(make_mxfp8(200, 640, rng), rng);
+        suite(make_mxfp6(true, 208, 640, rng), rng);
+        suite(make_mxfp6(false, 208, 640, rng), rng);
         {
             const struct {
                 QType q;

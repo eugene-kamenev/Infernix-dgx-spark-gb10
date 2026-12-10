@@ -17,6 +17,7 @@ import torch
 
 from tools.artifact.formats import (
     DirectFormat,
+    Mxfp6GroupFormat,
     QuantFormat,
     get_format,
     valid_positive_fp32_word,
@@ -26,6 +27,7 @@ from tools.artifact.tensor_output import TensorOutput
 
 from .quantization.fp8_row import quantize_bf16_rows
 from .quantization.groupwise import quantize_matrix, quantize_matrix_mse, quantize_matrix_mse_norm
+from .quantization.mxfp6 import quantize_mxfp6
 from .quantization.nvfp4 import E2M1_MAX, quantize_nvfp4, quantize_nvfp4_mse, weight_divisor
 from .sources.logical import EncodedRows, LogicalSource
 
@@ -342,7 +344,14 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
 
 
 _IMPORT_FORMATS = (
-    "nvfp4", "nvfp4_mul", "fp8_e4m3fn_row_bf16", "fp8_e4m3fn_row_f32", "fp8_e4m3fn_g32_e8m0", "q8_g32_fp16",
+    "nvfp4",
+    "nvfp4_mul",
+    "fp8_e4m3fn_row_bf16",
+    "fp8_e4m3fn_row_f32",
+    "fp8_e4m3fn_g32_e8m0",
+    "mxfp6_e3m2_g32_e8m0",
+    "mxfp6_e2m3_g32_e8m0",
+    "q8_g32_fp16",
 )
 
 
@@ -425,7 +434,12 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
     n = request.target.shape[0]
     if request.target.format == "nvfp4":
         chunk = max(128, request.rows_per_chunk // 128 * 128)
-    elif request.target.format in ("fp8_e4m3fn_g32_e8m0", "nvfp4_mul"):
+    elif request.target.format in (
+        "fp8_e4m3fn_g32_e8m0",
+        "mxfp6_e3m2_g32_e8m0",
+        "mxfp6_e2m3_g32_e8m0",
+        "nvfp4_mul",
+    ):
         chunk = max(16, request.rows_per_chunk // 16 * 16)  # whole 16-row scale tiles / row groups
     else:
         chunk = request.rows_per_chunk
@@ -593,6 +607,37 @@ def nvfp4_rht16_mse(request: PrepareRequest) -> PreparedMethod:
     return _nvfp4_quantized(request, quantize_nvfp4_mse, _NVFP4_MSE_DIVISOR_TARGET, rht16=True)
 
 
+def _mxfp6_quantized(request: PrepareRequest, *, mse: bool) -> PreparedMethod:
+    fmt = get_format(request.target.format)
+    if not isinstance(fmt, Mxfp6GroupFormat) or len(request.target.shape) != 2:
+        raise ValueError("MXFP6 quantization requires an mxfp6_*_g32_e8m0 matrix target")
+    if request.target.layout != "g32_scale_rows16_v1":
+        raise ValueError("MXFP6 quantization requires layout 'g32_scale_rows16_v1'")
+    _preflight(request)
+    n = request.target.shape[0]
+    k = request.target.shape[1]
+    rows = max(16, request.rows_per_chunk // 16 * 16)
+
+    def produce(output):
+        for begin in range(0, n, rows):
+            end = min(n, begin + rows)
+            values = request.values(begin * k, end * k).reshape(end - begin, k).to(request.device)
+            encoded = quantize_mxfp6(values, fmt.name, mse=mse)
+            output.write_codes(begin, encoded.codes, encoded.scales)
+
+    return request.job(produce=produce)
+
+
+def mxfp6_mse(request: PrepareRequest) -> PreparedMethod:
+    """MXFP6 (e3m2 or e2m3) with block-32 UE8M0 power-of-two scale minimizing squared error."""
+    return _mxfp6_quantized(request, mse=True)
+
+
+def mxfp6_absmax(request: PrepareRequest) -> PreparedMethod:
+    """MXFP6 (e3m2 or e2m3) with tightest block-32 UE8M0 scale covering group absmax."""
+    return _mxfp6_quantized(request, mse=False)
+
+
 METHODS: dict[str, Method] = {
     "cast_direct": cast_direct,
     "grouped_absmax": grouped_absmax,
@@ -604,4 +649,6 @@ METHODS: dict[str, Method] = {
     "nvfp4_absmax": nvfp4_absmax,
     "nvfp4_mse": nvfp4_mse,
     "nvfp4_rht16_mse": nvfp4_rht16_mse,
+    "mxfp6_mse": mxfp6_mse,
+    "mxfp6_absmax": mxfp6_absmax,
 }

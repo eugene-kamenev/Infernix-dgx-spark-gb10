@@ -30,6 +30,15 @@ void nvfp4_linear_a16_gemv(const Tensor& x, const Weight& w, Tensor& y, cudaStre
                              LinearIdentityEpilogue{}, stream);
 }
 
+template <class Geometry, class Schedule>
+void nvfp4_linear_a16_gemv_rht16(const Tensor& x, const Weight& w, Tensor& y,
+                                 cudaStream_t stream) {
+    using S = Nvfp4ScheduleInstance<Schedule, Geometry::kInputRows>;
+    launch_nvfp4_a16_gemv<S, LinearBf16Output, LinearIdentityEpilogue, Nvfp4IdentityRows, true>(
+        nvfp4_a16_operands(x, w), LinearBf16Output{static_cast<__nv_bfloat16*>(y.data), w.n},
+        LinearIdentityEpilogue{}, stream);
+}
+
 template <class Geometry, int Capacity, class Schedule, bool Full = false>
 void nvfp4_linear_a16_simt(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream) {
     using S = Nvfp4ScheduleInstance<Schedule, Geometry::kInputRows, Capacity, Full>;

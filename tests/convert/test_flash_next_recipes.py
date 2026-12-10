@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tools.convert.methods import cast_direct, grouped_absmax, grouped_mse, import_encoded
+from tools.convert.methods import cast_direct, grouped_absmax, grouped_mse, import_encoded, mxfp6_mse
 from tools.convert.model import Model, Parameter
 from tools.convert.official_recipes import (
     qwen3_8_flash_next_dflash2,
@@ -15,6 +15,9 @@ from tools.convert.official_recipes import (
     qwen3_8_flash_next_nvfp4,
     qwen3_8_flash_next_nvfp4_dense8,
     qwen3_8_flash_next_nvfp4_orcarouter,
+    qwen4_35b_a3b_dense8,
+    qwen4_35b_a3b_mxfp6_e2m3,
+    qwen4_35b_a3b_mxfp6_e3m2,
 )
 from tools.convert.expert_banks import ExpertBankSource, import_expert_bank
 from tools.convert.qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
@@ -397,3 +400,94 @@ def test_dflash2_companion_recipe_refuses_other_models() -> None:
     # An external Use names a parameter of the target, never one of the companion's own.
     with pytest.raises(ValueError, match="external Use"):
         Recipe(_companion(external_uses=(("dflash2/feature_projection", "dflash2/final_hidden"),)))
+
+
+def test_qwen4_35b_a3b_dense8_and_mxfp6_recipes_use_a16only_and_pack_groups() -> None:
+    qsa = (
+        f"{LAYER}/attention/query",
+        f"{LAYER}/attention/key",
+        f"{LAYER}/attention/value",
+        f"{LAYER}/attention/index_query",
+        f"{LAYER}/attention/output",
+    )
+    hc = (
+        f"{LAYER}/attn_hc/down",
+        f"{LAYER}/attn_hc/inject",
+        f"{LAYER}/attn_hc/up",
+        f"{LAYER}/mlp_hc/down",
+        f"{LAYER}/mlp_hc/inject",
+        f"{LAYER}/mlp_hc/up",
+        "text/final_mixer/down",
+        "text/final_mixer/up",
+    )
+    gdn_and_shared = (
+        f"{LAYER}/gdn/query",
+        f"{LAYER}/gdn/key",
+        f"{LAYER}/gdn/value",
+        f"{LAYER}/gdn/z",
+        f"{LAYER}/gdn/output",
+        f"{LAYER}/moe/shared/gate",
+        f"{LAYER}/moe/shared/up",
+        f"{LAYER}/moe/shared/down",
+    )
+
+    def build_35b_model() -> Model:
+        base = _model()
+        m = Model(base.components)
+        m.packing_groups = [
+            (f"{LAYER}/gdn/query", f"{LAYER}/gdn/key", f"{LAYER}/gdn/value", f"{LAYER}/gdn/z"),
+            (f"{LAYER}/moe/shared/gate", f"{LAYER}/moe/shared/up"),
+        ]
+        for p in base.parameters.values():
+            shape = (16, 64) if len(p.shape) == 2 else (2, 16, 64)
+            src = array_source(torch.ones(shape, dtype=torch.bfloat16), p.name)
+            m.add(Parameter(p.name, shape, src, inputs=p.inputs))
+        return m
+
+    # Dense8: Q8 grouped_mse A16Only across output_head, HC, QSA, GDN, and shared expert
+    m_d8 = build_35b_model()
+    r_d8 = Recipe(m_d8)
+    qwen4_35b_a3b_dense8(m_d8, r_d8, {})
+    for name in ("text/output_head", *hc, *qsa, *gdn_and_shared):
+        sel = _only(r_d8.selections, name)
+        assert (sel.format, sel.method) == (Q8, grouped_mse), name
+        assert r_d8.policies[(name, "input")] == "A16Only", name
+
+    # MXFP6 E3M2 and E2M3: Q8 on output_head/HC/QSA, MXFP6 mxfp6_mse A16Only on GDN + shared expert,
+    # and automatic packing_groups fusion produces contiguous parent specs.
+    for fn, expected_fmt in (
+        (qwen4_35b_a3b_mxfp6_e3m2, "mxfp6_e3m2_g32_e8m0"),
+        (qwen4_35b_a3b_mxfp6_e2m3, "mxfp6_e2m3_g32_e8m0"),
+    ):
+        m_fp6 = build_35b_model()
+        r_fp6 = Recipe(m_fp6)
+        fn(m_fp6, r_fp6, {})
+        for name in ("text/output_head", *hc, *qsa):
+            sel = _only(r_fp6.selections, name)
+            assert (sel.format, sel.method) == (Q8, grouped_mse), name
+            assert r_fp6.policies[(name, "input")] == "A16Only", name
+        for name in gdn_and_shared:
+            sel = _only(r_fp6.selections, name)
+            assert (sel.format, sel.method) == (expected_fmt, mxfp6_mse), name
+            assert r_fp6.policies[(name, "input")] == "A16Only", name
+        # Reassign synthetic BANK to cast_direct so full prepare() validates MXFP6 packing_groups fusion.
+        r_fp6.assign(BANK, format="bf16", layout="contiguous_le_v1", method=cast_direct, source=m_fp6.parameters[BANK].source)
+        plan = r_fp6.prepare(device="cpu")
+        gdn_objs = {plan.bindings[f"{LAYER}/gdn/{part}"]["parts"][0]["object"] for part in ("query", "key", "value", "z")}
+        shared_objs = {plan.bindings[f"{LAYER}/moe/shared/{part}"]["parts"][0]["object"] for part in ("gate", "up")}
+        assert len(gdn_objs) == 1
+        assert len(shared_objs) == 1
+
+    # Full-dense RHT-16 NVFP4 recipe: all GDN and shared MoE targets use nvfp4 + block_scale_k16_m128x4_rht16_v1.
+    from tools.convert.official_recipes import nvfp4_rht16_mse, qwen4_35b_a3b_rht16_all
+
+    m_rht = build_35b_model()
+    r_rht = Recipe(m_rht)
+    qwen4_35b_a3b_rht16_all(m_rht, r_rht, {})
+    for name in ("text/output_head", *hc, *qsa):
+        sel = _only(r_rht.selections, name)
+        assert (sel.format, sel.method) == (Q8, grouped_mse), name
+    for name in gdn_and_shared:
+        sel = _only(r_rht.selections, name)
+        assert (sel.format, sel.layout, sel.method) == ("nvfp4", "block_scale_k16_m128x4_rht16_v1", nvfp4_rht16_mse), name
+        assert r_rht.policies[(name, "input")] == "A16Only", name

@@ -1098,6 +1098,9 @@ public:
             if (ops::has_route(o.fast_paths.prefill_routes, ops::LinearRoutes::Mxfp8A8)) {
                 bytes += ops::linear_mxfp8_a8_workspace_bytes(dim(k), std::max(columns, lanes * W));
             }
+            if (ops::has_route(o.fast_paths.prefill_routes, ops::LinearRoutes::Mxfp6A8)) {
+                bytes += ops::linear_mxfp6_a8_workspace_bytes(dim(k), std::max(columns, lanes * W));
+            }
         }
         if (W > 1) {
             std::size_t accept =

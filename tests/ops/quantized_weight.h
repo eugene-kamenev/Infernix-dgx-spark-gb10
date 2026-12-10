@@ -126,6 +126,23 @@ inline double decode_e2m1(std::uint8_t word) {
     return (word & 0x08U) == 0 ? magnitude : -magnitude;
 }
 
+inline double decode_mxfp6(QType qtype, std::uint8_t word) {
+    const bool negative = (word & 0x20U) != 0;
+    double mag          = 0.0;
+    if (qtype == QType::MXFP6_E3M2_G32_E8M0) {
+        const std::uint32_t exp  = (word >> 2) & 0x7U;
+        const std::uint32_t mant = word & 0x3U;
+        mag = exp == 0 ? static_cast<double>(mant) * 0.0625
+                       : (1.0 + static_cast<double>(mant) * 0.25) * std::ldexp(1.0, static_cast<int>(exp) - 3);
+    } else {
+        const std::uint32_t exp  = (word >> 3) & 0x3U;
+        const std::uint32_t mant = word & 0x7U;
+        mag = exp == 0 ? static_cast<double>(mant) * 0.125
+                       : (1.0 + static_cast<double>(mant) * 0.125) * std::ldexp(1.0, static_cast<int>(exp) - 1);
+    }
+    return negative ? -mag : mag;
+}
+
 inline double decode_e4m3fn(std::uint8_t word) {
     const bool negative   = (word & 0x80U) != 0;
     const std::uint32_t e = (word >> 3) & 0x0fU;
@@ -373,6 +390,71 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
             }
         }
         packed.weight.qtype            = QType::FP8_E4M3FN_G32_E8M0;
+        packed.weight.layout           = QuantLayout::G32ScaleRows16;
+        packed.weight.scale_dtype      = DType::U8;
+        packed.weight.payload          = packed.payload.data();
+        packed.weight.payload_bytes    = packed.payload.size();
+        packed.weight.high_plane_bytes = 0;
+        packed.weight.qdata            = packed.payload.data();
+        packed.weight.qhigh            = nullptr;
+        packed.weight.scales           = packed.payload.data() + packed.scale_plane_offset;
+        packed.weight.group_size       = 32;
+        packed.weight.group            = 32;
+        packed.weight.ndim             = 2;
+        packed.weight.shape[0] = packed.weight.padded_shape[0] = n;
+        packed.weight.shape[1] = packed.weight.padded_shape[1] = k;
+        packed.weight.shape[2] = packed.weight.padded_shape[2] = 1;
+        packed.weight.shape[3] = packed.weight.padded_shape[3] = 1;
+        packed.weight.scale_ne[0] = 16;
+        packed.weight.scale_ne[1] = groups;
+        packed.weight.scale_ne[2] = n / 16;
+        packed.weight.scale_ne[3] = 1;
+        packed.weight.scale_nb[0] = 1;
+        packed.weight.scale_nb[1] = 16;
+        packed.weight.scale_nb[2] = static_cast<std::int64_t>(groups) * 16;
+        packed.weight.scale_nb[3] = packed.weight.scale_nb[2] * (n / 16);
+        packed.weight.n           = n;
+        packed.weight.k           = k;
+        return packed;
+    }
+    if (is_mxfp6(qtype)) {
+        if (n % 16 || k % 32 || options.weight_scale_divisor != 0.0F || options.input_scale_divisor != 0.0F) {
+            throw std::invalid_argument("quantized-weight fixture: MXFP6 needs N%16, K%32 and no divisors");
+        }
+        PackedWeight packed;
+        const std::int32_t groups   = k / 32;
+        const std::int32_t row_bytes = (k / 4) * 3;
+        packed.code_plane_bytes      = static_cast<std::uint64_t>(n) * row_bytes;
+        packed.scale_plane_offset    = detail::align_up_size(static_cast<std::size_t>(packed.code_plane_bytes), 256);
+        packed.scale_plane_bytes     = static_cast<std::uint64_t>(n) * groups;
+        packed.payload.assign(static_cast<std::size_t>(packed.scale_plane_offset + packed.scale_plane_bytes), 0);
+        for (std::int32_t row = 0; row < n; ++row) {
+            for (std::int32_t col4 = 0; col4 < k / 4; ++col4) {
+                std::uint8_t c[4];
+                for (int i = 0; i < 4; ++i) {
+                    const std::int32_t column = col4 * 4 + i;
+                    c[i] = static_cast<std::uint8_t>(
+                        detail::mix64((static_cast<std::uint64_t>(seed) << 40) ^ (static_cast<std::uint64_t>(row) << 20) ^
+                                      static_cast<std::uint64_t>(column)) &
+                        0x3FU);
+                }
+                const std::size_t off    = static_cast<std::size_t>(row) * row_bytes + static_cast<std::size_t>(col4) * 3;
+                packed.payload[off + 0] = static_cast<std::uint8_t>(c[0] | ((c[1] & 0x03U) << 6));
+                packed.payload[off + 1] = static_cast<std::uint8_t>((c[1] >> 2) | ((c[2] & 0x0FU) << 4));
+                packed.payload[off + 2] = static_cast<std::uint8_t>((c[2] >> 4) | (c[3] << 2));
+            }
+            for (std::int32_t group = 0; group < groups; ++group) {
+                const std::uint32_t word =
+                    111U + static_cast<std::uint32_t>(detail::mix64((static_cast<std::uint64_t>(seed) << 32) ^
+                                                                    (static_cast<std::uint64_t>(row) << 12) ^
+                                                                    static_cast<std::uint64_t>(group)) %
+                                                      16U);
+                packed.payload[packed.scale_plane_offset + static_cast<std::size_t>(row / 16) * groups * 16 +
+                               static_cast<std::size_t>(group) * 16 + static_cast<std::size_t>(row % 16)] =
+                    static_cast<std::uint8_t>(word);
+            }
+        }
+        packed.weight.qtype            = qtype;
         packed.weight.layout           = QuantLayout::G32ScaleRows16;
         packed.weight.scale_dtype      = DType::U8;
         packed.weight.payload          = packed.payload.data();
@@ -770,6 +852,27 @@ inline double logical_weight_fp64(const PackedWeight& packed, std::int32_t row,
         const float decoded =
             static_cast<float>(detail::decode_e4m3fn(code)) * detail::bf16_to_f32(scale_bits);
         return static_cast<double>(decoded);
+    }
+
+    if (is_mxfp6(weight.qtype)) {
+        if (weight.layout != QuantLayout::G32ScaleRows16 || weight.scale_dtype != DType::U8 || weight.group != 32) {
+            throw std::invalid_argument("quantized-weight fixture: invalid MXFP6 metadata");
+        }
+        const std::size_t row_bytes = static_cast<std::size_t>((weight.k / 4) * 3);
+        const std::size_t off       = static_cast<std::size_t>(row) * row_bytes + static_cast<std::size_t>(column / 4) * 3;
+        const std::uint32_t b0      = packed.payload[off + 0];
+        const std::uint32_t b1      = packed.payload[off + 1];
+        const std::uint32_t b2      = packed.payload[off + 2];
+        const int r                 = column & 3;
+        const std::uint8_t code     = static_cast<std::uint8_t>(
+            r == 0 ? (b0 & 0x3FU)
+            : r == 1 ? ((b0 >> 6) | ((b1 & 0x0FU) << 2))
+            : r == 2 ? ((b1 >> 4) | ((b2 & 0x03U) << 4))
+                     : (b2 >> 2));
+        const std::size_t scale_offset = packed.scale_plane_offset +
+                                         static_cast<std::size_t>(row / 16) * (weight.k / 32) * 16 +
+                                         static_cast<std::size_t>(column / 32) * 16 + static_cast<std::size_t>(row % 16);
+        return std::ldexp(detail::decode_mxfp6(weight.qtype, code), static_cast<int>(packed.payload[scale_offset]) - 127);
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {

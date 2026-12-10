@@ -2,6 +2,8 @@
 #include "infernix/ops/linear_swiglu.h"
 
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/mxfp6/mxfp6_dispatch.h"
+#include "ops/linear/mxfp6/mxfp6_format.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear_swiglu/bf16/bf16_linear_swiglu_kernels.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
@@ -37,6 +39,7 @@ void validate_policy(LinearPolicy policy) {
 bool linear_swiglu_column_invariant_route(QType qtype, std::int32_t gate_up_rows,
                                           std::int32_t input_rows) noexcept {
     if (qtype == QType::FP8_E4M3FN_ROW_F32) { return gate_up_rows == 2048 && input_rows == 3072; }
+    if (is_mxfp6(qtype)) { return (gate_up_rows % 32) == 0 && (input_rows % 32) == 0; }
     return qtype == QType::Q4_G64_FP16 || qtype == QType::NVFP4 ||
            qtype == QType::FP8_E4M3FN_ROW_BF16;
 }
@@ -92,6 +95,16 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     }
     // Qwen3.5-122B-A10B's FP8 shared expert: A16 routes, no workspace.
     if (qtype == QType::FP8_E4M3FN_ROW_F32 && gate_up_rows == 2048 && input_rows == 3072) { return 0; }
+    if (is_mxfp6(qtype)) {
+        if ((gate_up_rows % 32) != 0) {
+            throw std::invalid_argument("linear_swiglu workspace: MXFP6 requires gate_up_rows % 32 == 0");
+        }
+        if (has_route(routes, LinearRoutes::Mxfp6A8) && !column_invariant(policy) &&
+            max_tokens > detail::kMxfp6A8MinTokens && (input_rows % 128) == 0) {
+            return linear_mxfp6_a8_workspace_bytes(input_rows, max_tokens);
+        }
+        return detail::mxfp6_linear_workspace_capacity_bytes(gate_up_rows, input_rows, policy, min_tokens, max_tokens);
+    }
     throw std::invalid_argument("linear_swiglu workspace: unsupported weight format");
 }
 
@@ -166,6 +179,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         detail::bf16_linear_swiglu_stream_pair_launch(x, gate_up_weight, out, stream);
         return;
     }
+    if (is_mxfp6(gate_up_weight.qtype)) {
+        detail::mxfp6_linear_swiglu_dispatch(x, gate_up_weight, out, policy, routes, &ws, stream);
+        return;
+    }
 
     const bool common_row_split =
         gate_up_weight.layout == QuantLayout::RowSplit &&
@@ -180,7 +197,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
                            gate_up_weight.group_size == 64 && gate_up_weight.group == 64 &&
                            common_row_split;
     const bool q8_weight =
-        (q8_shape || large_shape) && gate_up_weight.qtype == QType::Q8_G32_FP16 &&
+        (q8_shape || large_shape || shared_35b) && gate_up_weight.qtype == QType::Q8_G32_FP16 &&
         gate_up_weight.group_size == 32 && gate_up_weight.group == 32 &&
         gate_up_weight.qhigh == nullptr && gate_up_weight.high_plane_bytes == 0 && common_row_split;
     const bool nvfp4_weight =
@@ -213,7 +230,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     }
 
     if (q8_weight) {
-        detail::q8_linear_swiglu_dispatch(x, gate_up_weight, out, stream);
+        const bool qwen4_35b_invariant =
+            shared_35b && (column_invariant(policy) || !has_route(routes, LinearRoutes::Q8SlicedK));
+        detail::q8_linear_swiglu_dispatch(x, gate_up_weight, out, stream, qwen4_35b_invariant);
     } else {
         detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, ws, stream, routes, column_invariant(policy));
     }

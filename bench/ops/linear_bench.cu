@@ -250,6 +250,10 @@ const char* qtype_name(QType qtype) {
         return "FP8";
     case QType::FP8_E4M3FN_ROW_F32:
         return "FP8F32";
+    case QType::MXFP6_E3M2_G32_E8M0:
+        return "MXFP6_E3M2";
+    case QType::MXFP6_E2M3_G32_E8M0:
+        return "MXFP6_E2M3";
     default:
         break;
     }
@@ -274,6 +278,10 @@ QType parse_qtype(std::string_view text) {
     if (value == "nvfp4") { return QType::NVFP4; }
     if (value == "fp8" || value == "fp8_e4m3fn_row_bf16") { return QType::FP8_E4M3FN_ROW_BF16; }
     if (value == "fp8f32" || value == "fp8_e4m3fn_row_f32") { return QType::FP8_E4M3FN_ROW_F32; }
+    if (value == "mxfp6" || value == "mxfp6_e3m2" || value == "mxfp6_e3m2_g32_e8m0") {
+        return QType::MXFP6_E3M2_G32_E8M0;
+    }
+    if (value == "mxfp6_e2m3" || value == "mxfp6_e2m3_g32_e8m0") { return QType::MXFP6_E2M3_G32_E8M0; }
     throw std::invalid_argument("unknown qtype: " + std::string(text));
 }
 
@@ -381,7 +389,9 @@ Options parse_args(int argc, char** argv) {
                              ? infernix::ops::LinearRoutes::Q8SlicedK |
                                    infernix::ops::LinearRoutes::Fp8A8Pair |
                                    infernix::ops::LinearRoutes::Q4W4A8 |
-                                   infernix::ops::LinearRoutes::Nvfp4A4Pair
+                                   infernix::ops::LinearRoutes::Nvfp4A4Pair |
+                                   infernix::ops::LinearRoutes::Mxfp8A8 |
+                                   infernix::ops::LinearRoutes::Mxfp6A8
                              : infernix::ops::LinearRoutes::Exact;
         } else if (arg == "--n") {
             opt.n      = parse_i32(next("N"), "N");
@@ -567,6 +577,11 @@ LinearBenchWeight make_weight(QType qtype, std::int32_t n, std::int32_t k) {
         const std::uint64_t model_bytes     = packed.model_weight_bytes();
         return {std::move(packed.storage), packed.weight, model_bytes};
     }
+    if (is_mxfp6(qtype)) {
+        bench::PackedQuantizedWeight packed = bench::make_mxfp6_weight(qtype, n, k);
+        const std::uint64_t model_bytes     = packed.model_weight_bytes();
+        return {std::move(packed.storage), packed.weight, model_bytes};
+    }
     const std::uint64_t padded_k_u64 = align_up(static_cast<std::uint64_t>(k), 128);
     if (padded_k_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::overflow_error("padded K does not fit int32");
@@ -632,6 +647,17 @@ double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profi
             profile = "BF16_F32ACC";
             return kBf16Fp32AccumulateTFLOPs;
         }
+    }
+    if (is_mxfp6(point.qtype)) {
+        if (point.t > 64 &&
+            (point.policy == LinearPolicy::A8Only ||
+             infernix::ops::has_route(point.routes, infernix::ops::LinearRoutes::Mxfp6A8)) &&
+            !infernix::ops::column_invariant(point.policy) && point.k % 128 == 0) {
+            profile = "MXFP6_F32ACC";
+            return kMxFp8Fp32AccumulateTFLOPs;
+        }
+        profile = "BF16_F32ACC";
+        return kBf16Fp32AccumulateTFLOPs;
     }
     if ((point.qtype == QType::Q8_G32_FP16 || point.qtype == QType::Q6_G64_FP16 ||
          point.qtype == QType::Q5_G64_FP16 || point.qtype == QType::Q4_G64_FP16) &&
@@ -772,8 +798,12 @@ std::vector<Result> run_group(const PointGroup& group, const Options& opt,
     LinearBenchWeight weight = make_weight(group.qtype, group.n, group.k);
     DeviceBuffer x(checked_mul(x_elements, 2, "activation allocation bytes"));
     DeviceBuffer out(checked_mul(out_elements, 2, "output allocation bytes"));
-    const std::size_t workspace_capacity = ops::linear_workspace_capacity_bytes(
+    std::size_t workspace_capacity = ops::linear_workspace_capacity_bytes(
         group.qtype, group.n, group.k, group.policy, min_t, max_t);
+    if (is_mxfp6(group.qtype) && infernix::ops::has_route(group.routes, infernix::ops::LinearRoutes::Mxfp6A8) &&
+        group.k % 128 == 0) {
+        workspace_capacity = std::max(workspace_capacity, ops::linear_mxfp6_a8_workspace_bytes(group.k, max_t));
+    }
     DeviceArena workspace(std::max<std::size_t>(workspace_capacity, 256));
     fill_activation(x, x_elements, stream);
     CUDA_CHECK(cudaMemsetAsync(out.p, 0, out.bytes, stream));
@@ -829,8 +859,12 @@ void run_profile(const BenchPoint& point, const Options& opt, bench::L2FlushBuff
     LinearBenchWeight weight = make_weight(point.qtype, point.n, point.k);
     DeviceBuffer x(checked_mul(x_elements, 2, "activation allocation bytes"));
     DeviceBuffer out(checked_mul(out_elements, 2, "output allocation bytes"));
-    const std::size_t workspace_capacity = ops::linear_workspace_capacity_bytes(
+    std::size_t workspace_capacity = ops::linear_workspace_capacity_bytes(
         point.qtype, point.n, point.k, point.policy, point.t, point.t);
+    if (is_mxfp6(point.qtype) && infernix::ops::has_route(point.routes, infernix::ops::LinearRoutes::Mxfp6A8) &&
+        point.k % 128 == 0) {
+        workspace_capacity = std::max(workspace_capacity, ops::linear_mxfp6_a8_workspace_bytes(point.k, point.t));
+    }
     DeviceArena workspace(std::max<std::size_t>(workspace_capacity, 256));
     fill_activation(x, x_elements, stream);
     CUDA_CHECK(cudaMemsetAsync(out.p, 0, out.bytes, stream));

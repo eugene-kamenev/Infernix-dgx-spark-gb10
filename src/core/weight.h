@@ -47,11 +47,20 @@ enum class QType : std::uint16_t {
     // GGUF Q8_0 blocks (an FP16 scale, then 32 int8 codes): the block geometry of Q8_0 PLE n-gram rows
     // (ops::ple_embed_q8_0), never a stored Weight format; Q8_0 matrices are imported as Q8_G32_FP16.
     GGML_Q8_0 = 24,
+    // OCP MXFP6 weights in g32_scale_rows16_v1: 6-bit codes packed 4-to-3 bytes along K with one UE8M0
+    // power-of-two scale per 32 K elements of a row (tools/artifact/codecs/mxfp6_g32.py).
+    MXFP6_E3M2_G32_E8M0 = 25,
+    MXFP6_E2M3_G32_E8M0 = 26,
 };
 
 // Whether `format` is a row-scaled FP8 format (row_scale_v1: BF16 or FP32 row multipliers).
 [[nodiscard]] constexpr bool is_fp8_row(QType format) noexcept {
     return format == QType::FP8_E4M3FN_ROW_BF16 || format == QType::FP8_E4M3FN_ROW_F32;
+}
+
+// Whether `format` is a packed OCP MXFP6 group-32 format (g32_scale_rows16_v1).
+[[nodiscard]] constexpr bool is_mxfp6(QType format) noexcept {
+    return format == QType::MXFP6_E3M2_G32_E8M0 || format == QType::MXFP6_E2M3_G32_E8M0;
 }
 
 enum class QuantLayout : std::uint16_t {

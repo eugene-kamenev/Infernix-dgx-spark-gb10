@@ -3,7 +3,9 @@
 
 #include "core/device.h"
 #include "ops/gdn_input_proj/gdn_conv.cuh"
+#include "ops/gdn_input_proj/q8/q8_gdn_conv_columns.cuh"
 #include "ops/linear/q8/q8_gemv_launch.cuh"
+#include "ops/linear/q8/q8_stream_launch.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -80,6 +82,35 @@ void q8_gdn_input_decode_conv_snapshot_launch(
     };
     launch_q8_a16_gemv<Q8A16GemvSchedule<kRowsPerCta, 1, 4, 2048>>(
         q8_linear_operands(x, weight), ignored_output, epilogue, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void q8_gdn_input_decode_conv_snapshot_columns_launch(
+    const Tensor& x, const Weight& weight, const Tensor& conv_weight, Tensor& conv_states,
+    const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
+    Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+    const Q8LinearOperands operands = q8_linear_operands(x, weight);
+    if (operands.tokens < 1 || operands.tokens > 8) {
+        throw std::invalid_argument("Q8 [12288,2048] fused GDN convolution covers 1..8 sequences");
+    }
+    const GdnConvSnapshotColumnsOutputT<2048, 2048, 4096, 4096> output{
+        static_cast<const __nv_bfloat16*>(conv_weight.data),
+        static_cast<__nv_bfloat16*>(conv_states.data),
+        static_cast<const std::int32_t*>(initial_state_slots.data),
+        static_cast<const std::int32_t*>(snapshot_base_slots.data),
+        static_cast<__nv_bfloat16*>(query.data),
+        static_cast<__nv_bfloat16*>(key.data),
+        static_cast<__nv_bfloat16*>(value.data),
+        static_cast<__nv_bfloat16*>(z.data),
+    };
+    const GdnConvSnapshotRowEpilogue epilogue{};
+    using Stream4 = Q8A16StreamSchedule<2048, 2, 1, 8, 4, 4, Q8StreamX::Global, 1>;
+    using Stream8 = Q8A16StreamSchedule<2048, 2, 1, 8, 8, 8, Q8StreamX::Global, 1>;
+    if (operands.tokens <= 4) {
+        launch_q8_a16_stream<Stream4>(operands, output, epilogue, stream);
+    } else {
+        launch_q8_a16_stream<Stream8>(operands, output, epilogue, stream);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,4 +1,5 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
+#include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_format.h"
@@ -100,12 +101,47 @@ bool uses_a4(std::int32_t, std::int32_t) { return false; }
 } // namespace
 
 const Nvfp4LinearShape kNvfp4N12288K2048{
-    12288, 2048, launch_a16, nullptr, uses_a4, nullptr, 0};
+    12288,
+    2048,
+    launch_a16,
+    nullptr,
+    uses_a4,
+    launch_nvfp4_a4_pair,
+    65,
+    nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
 
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
-                                     cudaStream_t stream, WorkspaceArena* workspace) {
+                                     cudaStream_t stream, LinearPolicy policy, LinearRoutes routes,
+                                     WorkspaceArena* workspace) {
     const LinearBf16SegmentedOutput<8192, 4096> output{
         {static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}};
+    if ((allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
+        x.ne[1] >= 65 && workspace != nullptr) {
+        auto scope = workspace->scope();
+        const auto scratch =
+            allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, kNvfp4A4ResidualTerms, true);
+        launch_nvfp4_a4_quantize(x, weight, scratch, Nvfp4ScaleLayout::Tiled128, stream);
+        const auto operands =
+            nvfp4_a4_operands(weight, scratch, x.ne[1], Nvfp4ScaleLayout::Tiled128);
+        if (x.ne[1] <= 128) {
+            using TmaSched64 = Nvfp4ScheduleInstance<
+                Nvfp4A4TmaMmaSchedule<128, 3, 1, kNvfp4A4TmaWeightCodeL2_128B,
+                                      kNvfp4A4ResidualTerms, 64>,
+                Geometry::kInputRows>;
+            launch_nvfp4_a4_tma_mma<TmaSched64>(operands, output, LinearIdentityEpilogue{}, stream,
+                                                Nvfp4IdentityRows{},
+                                                pdl::Dependency::Programmatic);
+        } else {
+            using TmaSched128 = Nvfp4ScheduleInstance<
+                Nvfp4A4TmaMmaSchedule<128, 3, 1, kNvfp4A4TmaWeightCodeL2_128B,
+                                      kNvfp4A4ResidualTerms, 128>,
+                Geometry::kInputRows>;
+            launch_nvfp4_a4_tma_mma<TmaSched128>(operands, output, LinearIdentityEpilogue{}, stream,
+                                                 Nvfp4IdentityRows{},
+                                                 pdl::Dependency::Programmatic);
+        }
+        return;
+    }
     if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
         if (x.ne[1] == 1) {
             launch_decode_routes<true>(nvfp4_a16_operands(x, weight), output,

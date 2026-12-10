@@ -5,12 +5,23 @@ import struct
 import pytest
 import torch
 
-from tools.artifact.layouts import (
-    block_scale_geometry,
-)
 from tools.artifact.codecs.direct import decode_direct, encode_direct
+from tools.artifact.codecs.mxfp6_g32 import (
+    MAX_SCALE_WORD,
+    MIN_SCALE_WORD,
+    decode_mxfp6_group_scaled_words,
+    dequantize_mxfp6_group_scaled,
+    encode_mxfp6_group_scaled,
+    fp6_lut,
+    pack_mxfp6_codes,
+    unpack_mxfp6_codes,
+)
 from tools.artifact.codecs.nvfp4 import decode_nvfp4_words, encode_nvfp4
 from tools.artifact.codecs.row_split import decode_row_split_codes, encode_row_split
+from tools.artifact.layouts import (
+    block_scale_geometry,
+    group_scale_geometry,
+)
 
 
 def _signed_word(word: int, bits: int) -> int:
@@ -197,3 +208,67 @@ def test_nvfp4_known_vector_geometry_swizzle_tail_and_round_trip():
     assert torch.equal(decoded_packed, packed)
     assert torch.equal(decoded_scales, scales)
     assert bytes(decoded_divisor.reshape(1).view(torch.uint8).numpy()) == divisor
+
+
+@pytest.mark.parametrize("format_name", ["mxfp6_e3m2_g32_e8m0", "mxfp6_e2m3_g32_e8m0"])
+def test_mxfp6_pack_unpack_rows16_geometry_bounds_and_dequantize(format_name: str) -> None:
+    # Known 4-code -> 3-byte little-endian bit layout: [0x2A, 0x15, 0x3C, 0x07]
+    known = torch.tensor([[0x2A, 0x15, 0x3C, 0x07]], dtype=torch.uint8)
+    packed_known = pack_mxfp6_codes(known)
+    assert bytes(packed_known.numpy()) == bytes(
+        [
+            (0x2A & 0x3F) | ((0x15 & 0x03) << 6),
+            ((0x15 >> 2) & 0x0F) | ((0x3C & 0x0F) << 4),
+            ((0x3C >> 4) & 0x03) | ((0x07 & 0x3F) << 2),
+        ]
+    )
+    assert torch.equal(unpack_mxfp6_codes(packed_known), known)
+
+    with pytest.raises(ValueError, match="\\[0, 63\\]"):
+        pack_mxfp6_codes(torch.tensor([[0, 1, 2, 64]], dtype=torch.uint8))
+
+    shape = (32, 64)
+    geometry = group_scale_geometry(format_name, shape)
+    assert (
+        geometry.code_plane_bytes,
+        geometry.scale_plane_offset,
+        geometry.scale_plane_bytes,
+        geometry.payload_bytes,
+    ) == (32 * 48, 1536, 64, 1600)
+
+    all_codes = (torch.arange(32 * 64, dtype=torch.int64) % 64).to(torch.uint8).reshape(32, 64)
+    packed = pack_mxfp6_codes(all_codes)
+    scales = torch.full((32, 2), 127, dtype=torch.uint8)
+    scales[0, 0] = MIN_SCALE_WORD
+    scales[15, 1] = MAX_SCALE_WORD
+    scales[16, 0] = 120
+    scales[31, 1] = 134
+
+    payload = encode_mxfp6_group_scaled(packed, scales, shape, format_name)
+    assert len(payload) == 1600
+    # Verify g32_scale_rows16_v1 scale tiling: [N/16][K/32][16]
+    for r, g in ((0, 0), (15, 1), (16, 0), (31, 1)):
+        off = geometry.scale_plane_offset + ((r // 16) * 2 + g) * 16 + (r % 16)
+        assert payload[off] == int(scales[r, g])
+
+    dec_packed, dec_scales = decode_mxfp6_group_scaled_words(payload, shape, format_name)
+    assert torch.equal(dec_packed, packed)
+    assert torch.equal(dec_scales, scales)
+
+    lut = fp6_lut(format_name, dtype=torch.float64)
+    expected = lut[all_codes.long()].reshape(32, 2, 32) * torch.ldexp(
+        torch.ones((32, 2, 1), dtype=torch.float64), scales.to(torch.int32)[..., None] - 127
+    )
+    deq = dequantize_mxfp6_group_scaled(payload, shape, format_name)
+    assert torch.equal(deq, expected.reshape(32, 64))
+    # Every nonzero value at [MIN_SCALE_WORD, MAX_SCALE_WORD] must be normal finite in BF16.
+    bf16_vals = deq.to(torch.bfloat16)
+    assert bool(torch.isfinite(bf16_vals).all())
+    nonzero_mask = deq != 0
+    assert bool((bf16_vals[nonzero_mask].abs() >= 2.0**-126).all())
+
+    for bad_scale in (0, MIN_SCALE_WORD - 1, MAX_SCALE_WORD + 1, 255):
+        bad = scales.clone()
+        bad[0, 0] = bad_scale
+        with pytest.raises(ValueError, match="UE8M0"):
+            encode_mxfp6_group_scaled(packed, bad, shape, format_name)

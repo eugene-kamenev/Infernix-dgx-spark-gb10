@@ -7,6 +7,7 @@
 #include "ops/linear/f16acc/f16acc_plan.h"
 #include "ops/linear/fp8/fp8_a8_plan.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
+#include "ops/linear/mxfp6/mxfp6_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
@@ -121,6 +122,10 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::FP8_E4M3FN_G32_E8M0:
         detail::mxfp8_dispatch(x, w, out, policy, routes, workspace, stream);
         return;
+    case QType::MXFP6_E3M2_G32_E8M0:
+    case QType::MXFP6_E2M3_G32_E8M0:
+        detail::mxfp6_dispatch(x, w, out, policy, routes, workspace, stream);
+        return;
     case QType::NVFP4_MUL:
         // A dense nvfp4_rg16_v1 matrix (the 122B head, FP4-Local's vision MLP and merger): the
         // canonical W4A16 projection (exact sums), every policy.
@@ -140,7 +145,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
 bool linear_fp32_output(QType qtype) noexcept {
     return qtype == QType::Q6_G64_FP16 || qtype == QType::Q8_G32_FP16 || qtype == QType::BF16 ||
            qtype == QType::BF16_P12 || qtype == QType::FP8_E4M3FN_ROW_BF16 ||
-           qtype == QType::FP8_E4M3FN_ROW_F32 || qtype == QType::NVFP4_MUL;
+           qtype == QType::FP8_E4M3FN_ROW_F32 || qtype == QType::NVFP4_MUL || is_mxfp6(qtype);
 }
 
 bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
@@ -152,6 +157,7 @@ bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
     // nvfp4_rg16_v1 sums exactly: every route is column-invariant.
     if (qtype == QType::NVFP4_MUL) { return true; }
     if (qtype == QType::BF16_P12) { return true; }
+    if (is_mxfp6(qtype)) { return true; }
     return false;
 }
 
@@ -164,6 +170,10 @@ std::size_t linear_fp8_a8_pair_block32_workspace_bytes(std::int32_t input_rows, 
 }
 
 std::size_t linear_mxfp8_a8_workspace_bytes(std::int32_t input_rows, std::int32_t tokens) {
+    return detail::fp8_a8_block32_workspace_capacity_bytes(tokens, input_rows);
+}
+
+std::size_t linear_mxfp6_a8_workspace_bytes(std::int32_t input_rows, std::int32_t tokens) {
     return detail::fp8_a8_block32_workspace_capacity_bytes(tokens, input_rows);
 }
 
@@ -224,6 +234,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
                                                            min_tokens, max_tokens);
     case QType::FP8_E4M3FN_G32_E8M0:
         return detail::mxfp8_linear_workspace_capacity_bytes(output_rows, input_rows, policy, min_tokens, max_tokens);
+    case QType::MXFP6_E3M2_G32_E8M0:
+    case QType::MXFP6_E2M3_G32_E8M0:
+        return detail::mxfp6_linear_workspace_capacity_bytes(output_rows, input_rows, policy, min_tokens, max_tokens);
     case QType::NVFP4_MUL:
         // The encoded activations grow with the columns.
         return rg16_linear_workspace_bytes(output_rows, input_rows, max_tokens);

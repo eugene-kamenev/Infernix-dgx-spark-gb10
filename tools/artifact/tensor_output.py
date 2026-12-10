@@ -11,6 +11,7 @@ import torch
 from .codecs.direct import encode_direct
 from .codecs.fp8_g32 import rows16_scale_plane, validate_fp8_group_words
 from .codecs.fp8_row import encode_fp8_row_scaled
+from .codecs.mxfp6_g32 import validate_mxfp6_group_words
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.nvfp4_expert import encode_nvfp4_rg16_rows
 from .codecs.row_split import encode_row_split, split_row_planes
@@ -18,6 +19,7 @@ from .formats import (
     DirectFormat,
     Fp8GroupFormat,
     Fp8RowFormat,
+    Mxfp6GroupFormat,
     Nvfp4Format,
     Nvfp4MulFormat,
     QuantFormat,
@@ -70,7 +72,7 @@ class TensorOutput:
         elif isinstance(self.format, Fp8RowFormat):
             g = row_scale_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
-        elif isinstance(self.format, Fp8GroupFormat):
+        elif isinstance(self.format, (Fp8GroupFormat, Mxfp6GroupFormat)):
             g = group_scale_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
@@ -131,6 +133,21 @@ class TensorOutput:
                 self._divisor = bytes(weight_multiplier)
             elif self._divisor != weight_multiplier:
                 raise ValueError(f"{obj.id}: weight multiplier changed between row blocks")
+        elif isinstance(self.format, Mxfp6GroupFormat):
+            if row_begin % 16 or rows % 16:
+                raise ValueError(f"{obj.id}: group-scaled MXFP6 output needs whole 16-row tiles")
+            g = group_scale_geometry(self.format, obj.shape)
+            row_bytes = (k // 4) * 3
+            if tuple(codes.shape) != (rows, row_bytes) or codes.dtype != torch.uint8:
+                raise TypeError(f"{obj.id}: group-scaled MXFP6 packed codes must be uint8 [{rows}, {row_bytes}]")
+            if tuple(scales.shape) != (rows, g.groups) or scales.dtype != torch.uint8:
+                raise TypeError(f"{obj.id}: group-scaled MXFP6 scales must be uint8 [{rows}, {g.groups}]")
+            codes, scales = codes.contiguous().cpu(), scales.contiguous().cpu()
+            validate_mxfp6_group_words(codes, scales)
+            self.write_bytes(row_begin * row_bytes, codes.numpy().tobytes())
+            self.write_bytes(
+                g.scale_plane_offset + row_begin * g.groups, rows16_scale_plane(scales).numpy().tobytes()
+            )
         elif isinstance(self.format, Fp8GroupFormat):
             # Whole 16-row tiles: a tile's scale run is contiguous, so a block of tiles is one run.
             if row_begin % 16 or rows % 16:

@@ -28,8 +28,14 @@ void launch(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaStream_t stream
 void launch_nvfp4_a4_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                 cudaStream_t stream) {
     switch (p.k) {
+    case 2048:
+        launch<2048, 64, 3>(p, output, stream);
+        return;
     case 2560:
         launch<2560, 64, 3>(p, output, stream);
+        return;
+    case 4096:
+        launch<4096, 64, 3>(p, output, stream);
         return;
     case 5120:
         launch<5120, 64, 3>(p, output, stream);
@@ -53,8 +59,14 @@ void launch_nvfp4_a4_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
 void launch_nvfp4_a4_tma_linear_narrow(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                        cudaStream_t stream) {
     switch (p.k) {
+    case 2048:
+        launch<2048, 128, 4>(p, output, stream);
+        return;
     case 2560:
         launch<2560, 128, 4>(p, output, stream);
+        return;
+    case 4096:
+        launch<4096, 128, 4>(p, output, stream);
         return;
     case 5120:
         launch<5120, 128, 4>(p, output, stream);
@@ -122,8 +134,14 @@ void launch_residual_r64(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaSt
 void launch_nvfp4_a4_residual_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                          cudaStream_t stream) {
     switch (p.k) {
+    case 2048:
+        launch_residual<2048>(p, output, stream);
+        return;
     case 2560:
         launch_residual<2560>(p, output, stream);
+        return;
+    case 4096:
+        launch_residual<4096>(p, output, stream);
         return;
     case 5120:
         launch_residual<5120>(p, output, stream);
@@ -141,8 +159,14 @@ void launch_nvfp4_a4_residual_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16
 void launch_nvfp4_a4_residual_tma_linear_r64(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                              cudaStream_t stream) {
     switch (p.k) {
+    case 2048:
+        launch_residual_r64<2048>(p, output, stream);
+        return;
     case 2560:
         launch_residual_r64<2560>(p, output, stream);
+        return;
+    case 4096:
+        launch_residual_r64<4096>(p, output, stream);
         return;
     case 5120:
         launch_residual_r64<5120>(p, output, stream);

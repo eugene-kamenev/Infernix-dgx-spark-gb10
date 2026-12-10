@@ -62,6 +62,8 @@ void launch_route(const Call& c, Route route, int first, int count, std::uint8_t
     case Route::Fp8RowF32: launch_chunk_stage<Fp8RowF32Format>(c, first, count, base, l, stream, stage); break;
     case Route::Bf16: launch_chunk_stage<Bf16GridFormat>(c, first, count, base, l, stream, stage); break;
     case Route::Mxfp8: launch_chunk_stage<Mxfp8Format>(c, first, count, base, l, stream, stage); break;
+    case Route::Mxfp6E3M2: launch_chunk_stage<Mxfp6Format<true>>(c, first, count, base, l, stream, stage); break;
+    case Route::Mxfp6E2M3: launch_chunk_stage<Mxfp6Format<false>>(c, first, count, base, l, stream, stage); break;
     case Route::Rg16: launch_chunk_stage<Rg16Format>(c, first, count, base, l, stream, stage); break;
     case Route::Fp8B128: launch_chunk_stage<Fp8B128Format>(c, first, count, base, l, stream, stage); break;
     case Route::Mxfp8Rg16: launch_chunk_stage<Mxfp8Rg16Format>(c, first, count, base, l, stream, stage); break;

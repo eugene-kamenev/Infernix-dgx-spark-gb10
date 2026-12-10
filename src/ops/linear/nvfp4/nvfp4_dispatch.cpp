@@ -67,6 +67,10 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
     }
     if (!allows_a4(policy) || !shape.uses_a4(x.ne[1], x.ne[1])) {
         if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
+            if (x.ne[1] == 1 && shape.a16_rht16_decode != nullptr) {
+                shape.a16_rht16_decode(x, weight, out, stream);
+                return;
+            }
             if (workspace == nullptr)
                 throw std::invalid_argument("nvfp4 RHT-16 A16 linear requires caller workspace");
             auto scope   = workspace->scope();

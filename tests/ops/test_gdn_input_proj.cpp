@@ -1016,6 +1016,29 @@ int run_nvfp4_qwen4_35b() {
                 std::cerr << "gdn qkv/z" << suffix << ": " << mismatches << " values differ from linear\n";
                 ++failures;
             }
+            if (tokens >= 65) {
+                ops::gdn_input_proj(x, parent.view(), qkv_out, z_out, ops::LinearPolicy::A16Only,
+                                    workspace, nullptr, ops::LinearRoutes::Nvfp4A4Pair);
+                ops::linear(x, parent.view(), packed_out, ops::LinearPolicy::A16Only, workspace, nullptr,
+                            ops::LinearRoutes::Nvfp4A4Pair);
+                cuda_synchronize();
+                const std::vector<std::uint16_t> p_lin = linear_packed.bits(), p_qkv = qkv.bits(),
+                                                 p_z = z.bits();
+                std::int64_t p_mismatches = 0;
+                for (std::int32_t t = 0; t < tokens; ++t) {
+                    for (std::int32_t row = 0; row < kRows; ++row) {
+                        const std::uint16_t actual =
+                            row < kChannels ? p_qkv[static_cast<std::size_t>(t) * kChannels + row]
+                                            : p_z[static_cast<std::size_t>(t) * kZRows + row - kChannels];
+                        p_mismatches += actual != p_lin[static_cast<std::size_t>(t) * kRows + row];
+                    }
+                }
+                if (p_mismatches != 0) {
+                    std::cerr << "gdn qkv/z" << suffix << " (Nvfp4A4Pair): " << p_mismatches
+                              << " values differ from linear\n";
+                    ++failures;
+                }
+            }
         }
 
         // Fused conv_snapshot routes form for [12288, 2048]: B = 1, 4, 8 (in-place and distinct, + graph replay at B=1).

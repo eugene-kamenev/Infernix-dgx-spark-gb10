@@ -436,6 +436,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The FP8 sites of the Qwen3.8-27B recipes already permit single-term A8 at prefill widths.
     case FastPath::Fp8A8Pair:
     case FastPath::Mxfp8A8:
+    case FastPath::Mxfp6A8:
     case FastPath::Fp8A8PairBlock32:
     case FastPath::Nvfp4A4Pair: return false;
     // The W4A8 gate/up kernel runs only on groupwise Q4 weights (the text MLP's linear_swiglu).

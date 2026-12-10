@@ -41,6 +41,8 @@
 //  - FP8 row (E4M3 times the row's BF16 scale): W = E4M3 value times 2^9 (|W| < 2^18, three planes),
 //    one group per 64-element block without a scale, and the finished sum multiplied by the row scale.
 //  - MXFP8 (g32_scale_rows16_v1): W = E4M3 value times 2^9, scale 2^(e8 - 136) per 32.
+//  - MXFP6 (g32_scale_rows16_v1): E3M2 W = value times 2^4 (two planes), scale 2^(e8 - 131) per 32;
+//    E2M3 W = value times 2^3 (one plane), scale 2^(e8 - 130) per 32.
 //  - Block FP8 (fp8_expert_b128_v1 records): W = E4M3 value times 2^9, the 128 x 128 tile's BF16 scale
 //    per 64-element group.
 //  - NVFP4 expert records (nvfp4_expert_rg16_v1): as NVFP4 in 144-byte row-group units, the finished
@@ -566,6 +568,85 @@ struct Mxfp8Format {
         scale(w, row, k / kGroup, m, e);
         W    = e4m3_integer(w.codes[static_cast<std::size_t>(row) * w.k + k]);
         wexp = e - 136;
+    }
+};
+
+// Signed integer significand of an OCP MXFP6 code: E3M2 value times 2^4 (|W| <= 448), or E2M3 value
+// times 2^3 (|W| <= 60).
+template <bool IsE3M2>
+__device__ __forceinline__ int mxfp6_integer(std::uint32_t code) {
+    int w = 0;
+    if constexpr (IsE3M2) {
+        const int exp  = static_cast<int>((code >> 2) & 0x7U);
+        const int mant = static_cast<int>(code & 0x3U);
+        w              = exp == 0 ? mant : ((4 | mant) << (exp - 1));
+    } else {
+        const int exp  = static_cast<int>((code >> 3) & 0x3U);
+        const int mant = static_cast<int>(code & 0x7U);
+        w              = exp == 0 ? mant : ((8 | mant) << (exp - 1));
+    }
+    return (code & 0x20U) != 0U ? -w : w;
+}
+
+// MXFP6 (mxfp6_{e3m2,e2m3}_g32_e8m0 in g32_scale_rows16_v1): 4 packed 6-bit codes per 3 bytes,
+// 32-element UE8M0 group scales 2^(e8 - 127).
+template <bool IsE3M2>
+struct Mxfp6Format {
+    static constexpr int kPlanes    = IsE3M2 ? 2 : 1;
+    static constexpr int kGroup     = 32;
+    static constexpr int kShiftTop  = 64;
+    static constexpr int kUnitBias  = 155 + (IsE3M2 ? 131 : 130) + kShiftTop;
+    static constexpr bool kScaled   = true;
+    static constexpr bool kWeightLo = false;
+    static constexpr Factor kFactor = Factor::None;
+    static constexpr int kWide      = kFp8Words;
+    static constexpr int kWideBase  = kMxfp8Bias;
+    static constexpr bool kOffset   = false;
+    static constexpr bool kSplit    = false;
+
+    __device__ static void decode16(const WeightView& w, int row, int b, int q, std::int8_t* dst, int plane, bool) {
+        const int k0     = b * kBlockK + 16 * q;
+        const auto* src  = reinterpret_cast<const std::uint32_t*>(
+            w.codes + static_cast<std::size_t>(row) * w.row_bytes + (k0 / 4) * 3);
+        const std::uint32_t w0 = src[0], w1 = src[1], w2 = src[2];
+        const std::uint32_t groups[4] = {w0, (w0 >> 24) | (w1 << 8), (w1 >> 16) | (w2 << 16), w2 >> 8};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j = 4 * g + i;
+                const int W = mxfp6_integer<IsE3M2>((groups[g] >> (6 * i)) & 0x3FU);
+                if constexpr (IsE3M2) {
+                    const int d0   = ((W + 64) & 127) - 64;
+                    dst[j]         = static_cast<std::int8_t>(d0);
+                    dst[plane + j] = static_cast<std::int8_t>((W - d0) >> 7);
+                } else {
+                    dst[j] = static_cast<std::int8_t>(W);
+                }
+            }
+        }
+    }
+
+    __device__ static void scale(const WeightView& w, int row, int group, int& m, int& e) {
+        m = 1;
+        e = static_cast<const std::uint8_t*>(w.scales)[(static_cast<std::size_t>(row / 16) * (w.k / 32) + group) * 16 +
+                                                       row % 16];
+    }
+
+    __device__ static void element(const WeightView& w, int row, int k, int& W, int& wexp) {
+        int m = 1, e = 0;
+        scale(w, row, k / kGroup, m, e);
+        if (e == 255) {
+            W    = 0;
+            wexp = kSpecialExp;
+            return;
+        }
+        const std::uint8_t* p = w.codes + static_cast<std::size_t>(row) * w.row_bytes + (k / 4) * 3;
+        const std::uint32_t bits24 =
+            static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+            (static_cast<std::uint32_t>(p[2]) << 16);
+        W    = mxfp6_integer<IsE3M2>((bits24 >> (6 * (k & 3))) & 0x3FU);
+        wexp = e - (IsE3M2 ? 131 : 130);
     }
 };
 
@@ -1885,7 +1966,26 @@ void launch_chunk(const Call& c, std::int32_t first, std::int32_t columns, std::
     }
 }
 
-enum class Route { None, Q2, Q4, Q5, Q6, Q8, Nvfp4, Nvfp4Mul, Fp8Row, Fp8RowF32, Bf16, Mxfp8, Ggml, Rg16, Fp8B128, Mxfp8Rg16 };
+enum class Route {
+    None,
+    Q2,
+    Q4,
+    Q5,
+    Q6,
+    Q8,
+    Nvfp4,
+    Nvfp4Mul,
+    Fp8Row,
+    Fp8RowF32,
+    Bf16,
+    Mxfp8,
+    Mxfp6E3M2,
+    Mxfp6E2M3,
+    Ggml,
+    Rg16,
+    Fp8B128,
+    Mxfp8Rg16
+};
 
 // The GGUF formats' launches (lossless_linear_ggml_k.cu: the K-quants and IQ4; lossless_linear_ggml_i.cu:
 // IQ2/IQ3 and Q2_0).
@@ -1935,6 +2035,12 @@ inline Route route_of(const Weight& w) noexcept {
     case QType::BF16: return w.layout == QuantLayout::Contiguous ? Route::Bf16 : Route::None;
     case QType::FP8_E4M3FN_G32_E8M0:
         return w.layout == QuantLayout::G32ScaleRows16 && w.k % 32 == 0 ? Route::Mxfp8 : Route::None;
+    case QType::MXFP6_E3M2_G32_E8M0:
+        return w.layout == QuantLayout::G32ScaleRows16 && (w.n % 16) == 0 && (w.k % 64) == 0 ? Route::Mxfp6E3M2
+                                                                                            : Route::None;
+    case QType::MXFP6_E2M3_G32_E8M0:
+        return w.layout == QuantLayout::G32ScaleRows16 && (w.n % 16) == 0 && (w.k % 64) == 0 ? Route::Mxfp6E2M3
+                                                                                            : Route::None;
     default: return is_ggml_format(w.qtype) && is_ggml_matrix_layout(w.layout) ? Route::Ggml : Route::None;
     }
 }
@@ -1975,6 +2081,8 @@ inline WeightView view_of(const Weight& weight, Route route) {
         break;
     }
     case Route::Mxfp8: v.row_bytes = weight.k; break;
+    case Route::Mxfp6E3M2:
+    case Route::Mxfp6E2M3: v.row_bytes = (weight.k / 4) * 3; break;
     case Route::Ggml:
         v.row_bytes = static_cast<int>(ggml_row_bytes(weight.qtype, weight.k));
         v.tiles16   = weight.layout == QuantLayout::GgmlTiles16 ? 1 : 0;

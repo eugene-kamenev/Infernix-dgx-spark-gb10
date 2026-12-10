@@ -10,10 +10,13 @@
 #
 # Examples:
 #   ./tools/run_qwen4_35b.sh
+#   ./tools/run_qwen4_35b.sh --variant mxfp6-e2m3
+#   ./tools/run_qwen4_35b.sh --variant rht16-all
 #   ./tools/run_qwen4_35b.sh --port 8000 --max-concurrency 8
 #   NGRAM_RESIDENCY=volume ./tools/run_qwen4_35b.sh
 #
 # Options:
+#   --variant NAME        Artifact variant: fastq-rht16 (default), rht16-all, mxfp6-e2m3, dense8
 #   --port PORT           Listen port (default: 8000)
 #   --host HOST           Listen host (default: 0.0.0.0)
 #   --model-id ID         Explicit model ID override (default: extracted commit hash)
@@ -23,13 +26,14 @@
 #   -h, --help            Show this help message and exit
 #
 # Environment overrides:
+#   MODEL_VARIANT (default: fastq-rht16; values: fastq-rht16, rht16-all, mxfp6-e2m3, dense8)
 #   MODEL_PATH / DRAFT_PATH / NGRAM_PATH / NGRAM_RESIDENCY (default: ram) / NGRAM_CACHE_MIB (default: 16384)
-#   KV_DTYPE (default: int8), KV_CAPACITY (default: 524288), PREFILL_CHUNK (default: 16384)
+#   KV_DTYPE (default: bf16), KV_CAPACITY (default: 524288), PREFILL_CHUNK (default: 16384)
 #   HOST_CONTEXT_MIB (default: 4096)
 #   VISION (default: 1)
 #   SPEC_BACKEND (default: mtp; set dflash2 to use DFlash2), DRAFT_TOKENS (default: auto), NGRAM_DRAFT_TOKENS (default: 31), NGRAM_MIN_MATCH (default: 8)
 #   INFERNIX_NGRAM_WIDTH_COST (optional override)
-#   THINKING_FLAG (default: empty), REASONING_EFFORT (default: high), REASONING_LOOP (default: conclude)
+#   THINKING_FLAG (default: empty), REASONING_EFFORT (default: high), REASONING_LOOP (default: off)
 #   RESTORE_TOOL_REASONING (default: 1), CHAT_TEMPLATE_PATH (default: tools/chat_templates/qwen4_35b-a3b.jinja)
 #   EXPERT_TAIL_SKIP (default: 0)
 #   INFERNIX_DRAFT_EXPERT_PRUNE (default: 0.10; set 0.0 for exact top-8 draft verify)
@@ -42,14 +46,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MODELS_DIR="/opt/etc/models"
-MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
-MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix}"
+MODEL_VARIANT="${MODEL_VARIANT:-fastq-rht16}"
+MODEL_PATH="${MODEL_PATH:-}"
 DRAFT_PATH="${DRAFT_PATH:-${MODELS_DIR}/Qwen4-35B-A3B-Dflash2/Qwen4-35B-A3B-DFlash2-Infernix.infernix}"
 NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram}"
 NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-ram}"
 NGRAM_CACHE_MIB="${NGRAM_CACHE_MIB:-16384}"
 
-KV_DTYPE="${KV_DTYPE:-int8}"
+KV_DTYPE="${KV_DTYPE:-bf16}"
 NGRAM_DRAFT_TOKENS="${NGRAM_DRAFT_TOKENS:-31}"
 NGRAM_MIN_MATCH="${NGRAM_MIN_MATCH:-8}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-16384}"
@@ -57,7 +61,7 @@ KV_CAPACITY="${KV_CAPACITY:-524288}"
 HOST_CONTEXT_MIB="${HOST_CONTEXT_MIB:-4096}"
 THINKING_FLAG="${THINKING_FLAG:-}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
-REASONING_LOOP="${REASONING_LOOP:-conclude}"
+REASONING_LOOP="${REASONING_LOOP:-off}"
 RESTORE_TOOL_REASONING="${RESTORE_TOOL_REASONING:-1}"
 CHAT_TEMPLATE_PATH="${CHAT_TEMPLATE_PATH:-${REPO_ROOT}/tools/chat_templates/qwen4_35b-a3b.jinja}"
 
@@ -77,6 +81,10 @@ INFERNIX_TMP_NGRAM_PARALLEL_GATHER=1
 # Parse options
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --variant)
+            MODEL_VARIANT="$2"
+            shift 2
+            ;;
         --port)
             PORT="$2"
             shift 2
@@ -111,6 +119,31 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -z "${MODEL_PATH}" ]]; then
+    case "${MODEL_VARIANT}" in
+        fastq-rht16)
+            MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
+            MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix"
+            ;;
+        rht16-all)
+            MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-RHT16-All-Infernix"
+            MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-RHT16-All-Infernix.infernix"
+            ;;
+        mxfp6-e2m3)
+            MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-MXFP6-E2M3-Infernix"
+            MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-MXFP6-E2M3-Infernix.infernix"
+            ;;
+        dense8)
+            MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-Dense8-Infernix"
+            MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix"
+            ;;
+        *)
+            echo "Error: Unknown MODEL_VARIANT '${MODEL_VARIANT}' (expected: fastq-rht16, rht16-all, mxfp6-e2m3, dense8)." >&2
+            exit 1
+            ;;
+    esac
+fi
 
 if [[ ! -f "${MODEL_PATH}" ]]; then
     echo "Error: Model weights not found: ${MODEL_PATH}" >&2
@@ -154,6 +187,7 @@ echo "==========================================================================
 echo " INFERNIX SERVER LAUNCHER (Qwen4-35B-A3B-NVFP4, GB10 sm_121a)"
 echo "========================================================================================"
 echo " Binary          : ${BINARY_PATH}"
+echo " Model Variant   : ${MODEL_VARIANT}"
 echo " Model ID        : ${MODEL_ID}"
 echo " Model Weights   : ${MODEL_PATH}"
 if [[ "${SPEC_BACKEND}" == "dflash2" ]]; then
@@ -231,18 +265,18 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --ngram-draft-tokens "${NGRAM_DRAFT_TOKENS}" \
     --ngram-min-match "${NGRAM_MIN_MATCH}" \
     --temperature 1.0 \
-    --top-p 0.9 \
-    --min-p 0.1 \
+    --top-p 0.95 \
     --top-k 20 \
     --lm-head-draft \
     --prefill-chunk "${PREFILL_CHUNK}" \
     --kv-capacity "${KV_CAPACITY}" \
-    --default-max-tokens 32768 \
+    --default-max-tokens 65536 \
     --preserve-thinking \
     "${CHAT_TEMPLATE_ARGS[@]}" \
     "${RESTORE_ARGS[@]}" \
     "${THINKING_ARGS[@]}" \
     "${REASONING_ARGS[@]}" \
+    --no-thinking-answer-room \
     --reasoning-loop "${REASONING_LOOP}" \
     --host-context-mib "${HOST_CONTEXT_MIB}" \
     --tolerant-tool-calls \
