@@ -3704,9 +3704,14 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
     }
     if (source.activation == moe::ExpertActivation::kA16) {
         auto* h_plane = reinterpret_cast<std::uint16_t*>(layout.h_rows);
-        if (source.narrow_a16 == moe::NarrowA16::kA4Residual) { // Flash-Next's geometry (moe_experts checks)
-            launch_expert_pass_a4r(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane, outputs, stream,
-                                   phase, part);
+        if (source.narrow_a16 == moe::NarrowA16::kA4Residual) {
+            if (source.shape == moe::kQwen4_35BShape) {
+                launch_expert_pass_a4r_omma(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane,
+                                            outputs, stream, phase, part);
+            } else {
+                launch_expert_pass_a4r(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane, outputs,
+                                       stream, phase, part);
+            }
             return;
         }
         moe::with_expert_geometry(source.shape, [&]<class G>() {
@@ -5050,9 +5055,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                 (source.staging_slots == 0 || source.staging_base != nullptr),
             "experts source is incomplete");
     require(source.narrow_a16 != moe::NarrowA16::kA4Residual ||
-                (source.activation == moe::ExpertActivation::kA16 && !ggml && source.shape == moe::kFlashNextShape &&
+                (source.activation == moe::ExpertActivation::kA16 && !ggml &&
+                 (source.shape == moe::kFlashNextShape || source.shape == moe::kQwen4_35BShape) &&
                  source.wide_a16 != moe::WideA16::kLossless),
-            "experts: the two-term A4 narrow route needs an NVFP4 W4A16 bank of Flash-Next's geometry");
+            "experts: the two-term A4 narrow route needs an NVFP4 W4A16 bank of Flash-Next or Qwen4-35B geometry");
     require(source.narrow_a16 != moe::NarrowA16::kA8 ||
                 (source.activation == moe::ExpertActivation::kA16 && !ggml && source.wide_a16 != moe::WideA16::kLossless),
             "experts: the 8-bit activation route (--a8-activations) takes NVFP4 W4A16 banks off the lossless route");
@@ -5218,9 +5224,12 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     MoeExpertSource unlanded = source; // landing is for forked calls only
     unlanded.landing         = nullptr;
     unlanded.landing_slots   = 0;
+    const bool a4r_35b_direct =
+        source.activation == moe::ExpertActivation::kA16 && source.narrow_a16 == moe::NarrowA16::kA4Residual &&
+        source.shape == moe::kQwen4_35BShape;
     const bool unstaged_direct =
         source.staging_slots == 0 && source.fetch.request == nullptr &&
-        source.activation == moe::ExpertActivation::kA4 && !ggml &&
+        (source.activation == moe::ExpertActivation::kA4 || a4r_35b_direct) && !ggml &&
         source.ggml.gate_up_format != QType::FP8_E4M3FN_B128;
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);

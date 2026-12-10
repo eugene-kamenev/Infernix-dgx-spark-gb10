@@ -466,18 +466,21 @@ int main() {
                           "expert-a4-residual is qualified on W4Dense (--a16-experts) with every KV format");
         failures += check(q::fast_path_qualified(FastPath::ExpertA4ResidualDecode, {DenseKernels::Nvfp4, false, kv}),
                           "expert-a4-residual-decode is qualified on W4Dense (--a16-experts) with every KV format");
+        failures += check(q::fast_path_qualified(FastPath::ExpertA4Residual, {DenseKernels::Q8, false, kv}),
+                          "expert-a4-residual is qualified on Dense8 (16-bit experts) with every KV format");
     }
     failures += check(!q::fast_path_applies(FastPath::ExpertA4Residual,
                                             {DenseKernels::Mxfp8, true, KvCacheStorage::Int8Group64}, options),
                       "expert-a4-residual does not apply to FP4-Local's 4-bit expert activations");
-    failures += check(!q::fast_path_qualified(FastPath::ExpertA4Residual,
+    failures += check(!q::fast_path_qualified(FastPath::ExpertA4ResidualDecode,
                                               {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}),
-                      "expert-a4-residual is qualified only where its kernels were gated and timed");
+                      "expert-a4-residual-decode stays candidate-only on Dense8 (16-bit experts)");
     // expert-a4-residual-decode, the narrow form (GPU narrow kernels and the CPU engine), serves the same
     // banks, sets its own flag and couples a request to its round (an expert's route follows its column
-    // count). It stays a candidate except on W4Dense, which registers it (task T8, 2026-11-07; its
-    // W4Dense checks are above).
-    for (const auto& configuration : {recipe_c, dense8, FastPathConfiguration{DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64},
+    // count). It stays a candidate except on W4Dense and Mxfp6, which register it (its W4Dense/Mxfp6 checks
+    // are above).
+    for (const auto& configuration : {recipe_c, dense8, FastPathConfiguration{DenseKernels::Mxfp6, false, KvCacheStorage::Int8Group64},
+                                      FastPathConfiguration{DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64},
                                       FastPathConfiguration{DenseKernels::Mxfp8, true, KvCacheStorage::Int8Group64},
                                       FastPathConfiguration{DenseKernels::Ggml, false, KvCacheStorage::Int8Group64}}) {
         failures += check(q::fast_path_applies(FastPath::ExpertA4ResidualDecode, configuration, options) ==
@@ -1086,6 +1089,67 @@ int main() {
         selection.paths         = {FastPath::UniverTrees};
         failures += check(selection.request_invariant(), "univer-trees stays request-invariant");
         failures += check(infernix::parse_fast_path("univer-trees") == FastPath::UniverTrees, "univer-trees parses");
+    }
+
+    // Geometry and device-residency gating for expert-a4-residual-decode in select_fast_paths():
+    // Flash-Next (2560, 640) supports both CPU-offloaded and device-resident execution; Qwen4-35B (2048, 512)
+    // requires device_experts=true (no 35B CPU A4R engine); arbitrary/synthetic geometries support neither.
+    {
+        infernix::models::qwen4_exp::TextConfig flash_next{};
+        flash_next.hidden_size      = 2560;
+        flash_next.moe.intermediate = 640;
+        infernix::models::qwen4_exp::TextConfig qwen4_35b{};
+        qwen4_35b.hidden_size      = 2048;
+        qwen4_35b.moe.intermediate = 512;
+        infernix::models::qwen4_exp::TextConfig synthetic{};
+        synthetic.hidden_size      = 1024;
+        synthetic.moe.intermediate = 256;
+
+        infernix::models::LoadOptions offloaded{};
+        offloaded.device_experts = false;
+        infernix::models::LoadOptions resident{};
+        resident.device_experts = true;
+
+        const FastPathConfiguration mxfp6{DenseKernels::Mxfp6, false, KvCacheStorage::BFloat16};
+        const FastPathConfiguration nvfp4{DenseKernels::Nvfp4, false, KvCacheStorage::BFloat16};
+        const FastPathConfiguration q8_cfg{DenseKernels::Q8, false, KvCacheStorage::BFloat16};
+
+        infernix::EngineOptions auto_opts = options;
+        auto_opts.fast_paths              = true;
+        auto_opts.fast_path_candidates.clear();
+        infernix::EngineOptions cand_opts = options;
+        cand_opts.fast_paths              = false;
+        cand_opts.fast_path_candidates    = {FastPath::ExpertA4ResidualDecode};
+
+        failures += check(q::select_fast_paths(mxfp6, flash_next, offloaded, false, auto_opts)
+                              .selected(FastPath::ExpertA4ResidualDecode),
+                          "expert-a4-residual-decode auto-selects for offloaded Flash-Next on Mxfp6");
+        failures += check(q::select_fast_paths(nvfp4, flash_next, offloaded, false, auto_opts)
+                              .selected(FastPath::ExpertA4ResidualDecode),
+                          "expert-a4-residual-decode auto-selects for offloaded Flash-Next on Nvfp4 a16");
+        failures += check(!q::select_fast_paths(mxfp6, qwen4_35b, offloaded, false, auto_opts)
+                               .selected(FastPath::ExpertA4ResidualDecode),
+                          "expert-a4-residual-decode is gated off for offloaded Qwen4-35B (!device_experts)");
+        failures += check(q::select_fast_paths(mxfp6, qwen4_35b, resident, false, auto_opts)
+                              .selected(FastPath::ExpertA4ResidualDecode),
+                          "expert-a4-residual-decode auto-selects for device-resident Qwen4-35B on Mxfp6");
+        failures += check(q::select_fast_paths(nvfp4, qwen4_35b, resident, false, auto_opts)
+                              .selected(FastPath::ExpertA4ResidualDecode),
+                          "expert-a4-residual-decode auto-selects for device-resident Qwen4-35B on Nvfp4 a16");
+        failures += check(q::select_fast_paths(q8_cfg, qwen4_35b, resident, false, cand_opts)
+                              .selected(FastPath::ExpertA4ResidualDecode),
+                          "expert-a4-residual-decode candidate succeeds for device-resident Qwen4-35B on Dense8");
+        failures += check(!q::select_fast_paths(mxfp6, synthetic, resident, false, auto_opts)
+                               .selected(FastPath::ExpertA4ResidualDecode),
+                          "expert-a4-residual-decode does not auto-select for unsupported geometry");
+        failures += check(refuses_with<std::invalid_argument>(
+                              [&] { (void)q::select_fast_paths(q8_cfg, qwen4_35b, offloaded, false, cand_opts); },
+                              "device-resident Qwen4-35B"),
+                          "expert-a4-residual-decode candidate rejects offloaded Qwen4-35B");
+        failures += check(refuses_with<std::invalid_argument>(
+                              [&] { (void)q::select_fast_paths(mxfp6, synthetic, resident, false, cand_opts); },
+                              "Flash-Next or device-resident Qwen4-35B"),
+                          "expert-a4-residual-decode candidate rejects unsupported geometry");
     }
 
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Qwen3.8-Flash-Next fast-path selection\n";

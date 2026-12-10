@@ -87,6 +87,13 @@ constexpr std::array kQualified{
     Qualification{FastPath::ExpertA4OmmaNarrow, {DenseKernels::Q8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::ExpertA4OmmaNarrow, {DenseKernels::Q8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::ExpertA4OmmaNarrow, {DenseKernels::Q8, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value}},
     // Recipe C (FP8 dense, W4A16 experts): two-term A4 expert activations. Prefill (quick corpus,
     // 896 and 7,168 tokens) on every format, decode (MTP at concurrency 2, 256 segments) on INT8, the
     // passing format with the lowest floor; the path leaves attention and the KV cache alone, so the
@@ -1068,7 +1075,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::ExpertA4ResidualDecode:
         return !configuration.a4_experts &&
                (configuration.dense == DenseKernels::Fp8Row || configuration.dense == DenseKernels::Mxfp8 ||
-                configuration.dense == DenseKernels::Nvfp4 || configuration.dense == DenseKernels::Mxfp6);
+                configuration.dense == DenseKernels::Nvfp4 || configuration.dense == DenseKernels::Mxfp6 ||
+                configuration.dense == DenseKernels::Q8);
     case FastPath::ExpertA4OmmaNarrow:
         return configuration.a4_experts && configuration.dense != DenseKernels::Ggml;
     // Its more precise three-term form stays on the two gated configurations; W4Dense registers the
@@ -1182,16 +1190,30 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
             .router_mma        = selected(FastPath::RouterMma)};
 }
 
-FastPathSelection select_fast_paths(const execution::Parameters& parameters, const EngineOptions& options) {
-    FastPathSelection out{.configuration = fast_path_configuration(parameters, options), .paths = {}};
+bool expert_a4_residual_decode_supported(const TextConfig& text, const models::LoadOptions& load) noexcept {
+    // Two-term narrow W4A16 decode kernels & CPU miss engines exist only for Flash-Next (2560, 640),
+    // and device-resident GPU-only OMMA kernels for Qwen4-35B (2048, 512) with device_experts=true.
+    const bool flash_next_experts = text.hidden_size == 2560 && text.moe.intermediate == 640;
+    const bool qwen4_35b_device_experts =
+        text.hidden_size == 2048 && text.moe.intermediate == 512 && load.device_experts;
+    return flash_next_experts || qwen4_35b_device_experts;
+}
+
+FastPathSelection select_fast_paths(const FastPathConfiguration& configuration, const TextConfig& text,
+                                      const models::LoadOptions& load, bool has_output_head_screen,
+                                      const EngineOptions& options) {
+    FastPathSelection out{.configuration = configuration, .paths = {}};
+    const bool a4r_decode_supported = expert_a4_residual_decode_supported(text, load);
     for (const FastPath path : options.fast_path_candidates) {
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
                                         " does not apply to " + describe(out.configuration));
         }
+        if (path == FastPath::ExpertA4ResidualDecode && !a4r_decode_supported) {
+            throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
+                                        " requires Flash-Next or device-resident Qwen4-35B experts");
+        }
     }
-    const bool flash_next_experts = parameters.model.config().text.hidden_size == 2560 &&
-                                    parameters.model.config().text.moe.intermediate == 640;
     for (const FastPath path : kFastPaths) {
         const bool candidate = std::find(options.fast_path_candidates.begin(),
                                          options.fast_path_candidates.end(),
@@ -1200,14 +1222,19 @@ FastPathSelection select_fast_paths(const execution::Parameters& parameters, con
         // --screen-heads); without it the configuration keeps the exact head.
         const bool qualified = options.fast_paths && fast_path_applies(path, out.configuration, options) &&
                                fast_path_qualified(path, out.configuration) &&
-                               (path != FastPath::ScreenedLmHead || parameters.output_head_screen.has_value()) &&
-                               (flash_next_experts || path != FastPath::ExpertA4ResidualDecode);
+                               (path != FastPath::ScreenedLmHead || has_output_head_screen) &&
+                               (path != FastPath::ExpertA4ResidualDecode || a4r_decode_supported);
         if (candidate || qualified) { out.paths.push_back(path); }
     }
     if (out.selected(FastPath::Bf16GdnState) && out.selected(FastPath::Fp16GdnState)) {
         throw std::invalid_argument("bf16-gdn-state and fp16-gdn-state cannot both be selected");
     }
     return out;
+}
+
+FastPathSelection select_fast_paths(const execution::Parameters& parameters, const EngineOptions& options) {
+    return select_fast_paths(fast_path_configuration(parameters, options), parameters.model.config().text,
+                             parameters.model.options(), parameters.output_head_screen.has_value(), options);
 }
 
 A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType expert_format,

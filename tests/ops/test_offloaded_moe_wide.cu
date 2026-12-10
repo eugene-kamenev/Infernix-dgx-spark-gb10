@@ -1273,6 +1273,185 @@ void test_w4a4_35b(const char* name, int experts, int columns, int top_k, std::u
     cudaFreeHost(host);
 }
 
+void test_w4a16_a4r_35b(const char* name, int experts, int columns, int top_k, std::uint32_t seed,
+                        moe::WideA16 wide_route = moe::WideA16::kA4Residual, int staging_slots = 0,
+                        bool fork = false, bool edge_cases = false) {
+    using G = moe::Qwen4_35BExperts;
+    std::printf("test 35B W4A16 A4R (%s): experts=%d T=%d top_k=%d\n", name, experts, columns, top_k);
+    std::mt19937 rng(seed);
+    const std::size_t stride = moe::kShapeOf<G>.record_bytes();
+    std::vector<fixtures::Expert> bank;
+    std::vector<moe::ExpertScales> scales;
+    for (int e = 0; e < experts; ++e) {
+        bank.push_back(fixtures::random_a16_expert(rng, moe::kQwen4_35BShape));
+        scales.push_back(bank.back().scales);
+    }
+    std::uint8_t* host = nullptr;
+    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * experts, cudaHostAllocMapped), "cudaHostAlloc");
+    for (int e = 0; e < experts; ++e) {
+        std::memcpy(host + stride * e, bank[static_cast<std::size_t>(e)].record.data(), stride);
+    }
+    std::uint8_t* host_device = nullptr;
+    cuda_check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_device), host, 0), "cudaHostGetDevicePointer");
+    std::vector<std::uint8_t> frame_bytes;
+    std::vector<std::int32_t> frames(static_cast<std::size_t>(experts), -1);
+    int resident = 0;
+    for (int e = 0; e < experts; e += 2) {
+        frames[static_cast<std::size_t>(e)] = resident++;
+        frame_bytes.insert(frame_bytes.end(), bank[static_cast<std::size_t>(e)].record.begin(),
+                           bank[static_cast<std::size_t>(e)].record.end());
+    }
+    auto* d_frame_base = device_copy(frame_bytes);
+    auto* d_frames     = device_copy(frames);
+    auto* d_scales     = device_copy(scales);
+    const std::vector<double> pop(static_cast<std::size_t>(experts), 1.0);
+    const auto logits = routing_logits(rng, experts, columns, top_k, pop);
+    auto* d_logits    = device_copy(logits);
+
+    const int entries = columns * top_k;
+    std::int32_t* d_ids = nullptr;
+    float *d_weights = nullptr, *d_shared_gate = nullptr;
+    cuda_check(cudaMalloc(&d_ids, sizeof(std::int32_t) * entries), "cudaMalloc");
+    cuda_check(cudaMalloc(&d_weights, sizeof(float) * entries), "cudaMalloc");
+    cuda_check(cudaMalloc(&d_shared_gate, sizeof(float) * columns), "cudaMalloc");
+    infernix::ops::MoeRouting routing{Tensor(d_ids, DType::I32, {top_k, columns}),
+                                      Tensor(d_weights, DType::FP32, {top_k, columns}),
+                                      Tensor(d_shared_gate, DType::FP32, {columns})};
+    infernix::ops::moe_route(Tensor(d_logits, DType::FP32, {experts + 1, columns}), top_k, routing, nullptr);
+    void* d_dispatch = nullptr;
+    cuda_check(cudaMalloc(&d_dispatch, infernix::ops::moe_dispatch_bytes(experts, entries)), "cudaMalloc");
+    auto dispatch = infernix::ops::carve_moe_dispatch(d_dispatch, experts, entries);
+    infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "dispatch");
+
+    auto x         = fixtures::wide_range_activations(rng, columns, G::kHidden);
+    if (edge_cases) {
+        std::fill(x.begin(), x.begin() + G::kHidden, std::uint16_t{0});
+        if (columns >= 2) { x[static_cast<std::size_t>(G::kHidden) + 5] = 0x7F80U; } // +Inf in col 1
+    }
+    auto* d_x      = device_copy(x);
+    const auto ids = host_copy(d_ids, static_cast<std::size_t>(entries));
+    const int jobs = std::min(experts, entries);
+    std::uint8_t* d_staging = nullptr;
+    if (staging_slots > 0) {
+        cuda_check(cudaMalloc(&d_staging, stride * staging_slots), "cudaMalloc staging");
+        cuda_check(cudaMemset(d_staging, 0, stride * staging_slots), "cudaMemset staging");
+    }
+    cudaStream_t side = nullptr;
+    cudaEvent_t events[2] = {};
+    if (fork) {
+        cuda_check(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "cudaStreamCreate");
+        for (auto& event : events) { cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "event"); }
+    }
+    void* d_ws     = nullptr;
+    cuda_check(cudaMalloc(&d_ws, infernix::ops::moe_experts_workspace_bytes(
+                                     moe::kQwen4_35BShape, jobs, entries, columns, moe::ExpertActivation::kA16,
+                                     wide_route)),
+               "cudaMalloc");
+    const std::size_t out_elements = static_cast<std::size_t>(G::kHidden) * entries;
+    std::uint16_t* d_out           = nullptr;
+    cuda_check(cudaMalloc(&d_out, out_elements * sizeof(std::uint16_t)), "cudaMalloc");
+    cuda_check(cudaMemset(d_out, 0xFF, out_elements * sizeof(std::uint16_t)), "cudaMemset");
+
+    infernix::ops::MoeExpertSource src{.frame_base    = d_frame_base,
+                                       .frames        = d_frames,
+                                       .host_records  = host_device,
+                                       .record_stride = stride,
+                                       .scales        = d_scales};
+    src.shape         = moe::kQwen4_35BShape;
+    src.activation    = moe::ExpertActivation::kA16;
+    src.narrow_a16    = moe::NarrowA16::kA4Residual;
+    src.wide_a16      = wide_route;
+    src.staging_base  = d_staging;
+    src.staging_slots = staging_slots;
+    if (fork) {
+        src.fork_stream    = side;
+        src.fork_events[0] = events[0];
+        src.fork_events[1] = events[1];
+    }
+    Tensor tx(d_x, DType::BF16, {G::kHidden, columns});
+    Tensor tout(d_out, DType::BF16, {G::kHidden, entries});
+    infernix::ops::moe_experts(tx, dispatch, src, top_k, jobs, d_ws, tout, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "moe_experts 35B w4a16 a4r");
+    const auto got = host_copy(d_out, out_elements);
+
+    double sum_err = 0.0, worst = 0.0;
+    long over = 0;
+    auto fp64_a16_col = [&](const fixtures::Expert& e, const std::uint16_t* xv) {
+        const std::uint8_t* gate_up = e.record.data();
+        const std::uint8_t* down    = e.record.data() + G::kGateUpBytes;
+        auto dot_row = [](const std::uint8_t* mat, int blocks, int row, const std::uint16_t* v, double alpha) {
+            DecodedRow w{};
+            decode_row(mat, blocks, row, w);
+            double sum = 0.0;
+            for (int b = 0; b < blocks; ++b) {
+                double block_dot = 0.0;
+                for (int k = 0; k < 16; ++k) {
+                    block_dot += (0.5 * w.c2[16 * b + k]) * bf16_value(v[16 * b + k]);
+                }
+                sum += block_dot * (static_cast<double>(w.scale[b]) / 512.0);
+            }
+            return sum * alpha;
+        };
+        std::vector<std::uint16_t> h(G::kIntermediate);
+        for (int i = 0; i < G::kIntermediate; ++i) {
+            const double gb = bf16_value(bf16_of_double(dot_row(gate_up, G::kGateUpBlocks, 2 * i, xv, e.scales.alpha_gate)));
+            const double ub = bf16_value(bf16_of_double(dot_row(gate_up, G::kGateUpBlocks, 2 * i + 1, xv, e.scales.alpha_up)));
+            h[static_cast<std::size_t>(i)] = bf16_of_double(gb / (1.0 + std::exp(-gb)) * ub);
+        }
+        std::vector<double> y(G::kHidden);
+        for (int r = 0; r < G::kHidden; ++r) {
+            y[static_cast<std::size_t>(r)] = dot_row(down, G::kDownBlocks, r, h.data(), e.scales.alpha_down);
+        }
+        return y;
+    };
+    long zero_bad = 0, inf_bad = 0, checked_finite = 0;
+    for (int entry = 0; entry < entries; ++entry) {
+        const int e      = ids[static_cast<std::size_t>(entry)];
+        const int col    = entry / top_k;
+        const std::uint16_t* got_col = &got[static_cast<std::size_t>(entry) * G::kHidden];
+        if (edge_cases && col == 0) {
+            for (int r = 0; r < G::kHidden; ++r) { zero_bad += got_col[r] != 0x0000U; }
+            continue;
+        }
+        if (edge_cases && col == 1) {
+            for (int r = 0; r < G::kHidden; ++r) { inf_bad += got_col[r] != 0x7FC0U; }
+            continue;
+        }
+        const auto ref   = fp64_a16_col(bank[static_cast<std::size_t>(e)], &x[static_cast<std::size_t>(col) * G::kHidden]);
+        const double err = error_against(got_col, ref).relative_l2;
+        sum_err += err;
+        worst = std::max(worst, err);
+        if (err > 1.5e-2) { ++over; }
+        ++checked_finite;
+    }
+    std::printf("   35B W4A16 A4R mean=%.3e worst=%.3e over1.5e-2=%ld\n",
+                checked_finite > 0 ? sum_err / checked_finite : 0.0, worst, over);
+    check(over == 0, "Qwen4-35B W4A16 A4R: every entry within 1.5e-2 relative L2 of FP64 oracle");
+    if (edge_cases) {
+        check(zero_bad == 0, "Qwen4-35B W4A16 A4R: all-zero input column produces exact zero");
+        check(inf_bad == 0, "Qwen4-35B W4A16 A4R: non-finite input column produces canonical NaN");
+    }
+
+    if (fork) {
+        for (auto event : events) { cudaEventDestroy(event); }
+        cudaStreamDestroy(side);
+    }
+    if (d_staging != nullptr) { cudaFree(d_staging); }
+    cudaFree(d_out);
+    cudaFree(d_ws);
+    cudaFree(d_x);
+    cudaFree(d_dispatch);
+    cudaFree(d_shared_gate);
+    cudaFree(d_weights);
+    cudaFree(d_ids);
+    cudaFree(d_logits);
+    cudaFree(d_scales);
+    cudaFree(d_frames);
+    cudaFree(d_frame_base);
+    cudaFreeHost(host);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(offloaded_moe_wide) {
@@ -1310,6 +1489,14 @@ INFERNIX_OP_TEST(offloaded_moe_wide) {
         }
         test_w4a4_35b("mixed wide+narrow T=12", 12, 12, 8, 212U);
         test_w4a4_35b("wide TMA T=32", 4, 32, 4, 232U);
+        for (const int t : {1, 2, 4, 8}) {
+            const std::string label = "A4R OMMA T=" + std::to_string(t);
+            test_w4a16_a4r_35b(label.c_str(), 12, t, 8, 300U + static_cast<std::uint32_t>(t));
+        }
+        test_w4a16_a4r_35b("A4R mixed wide+narrow T=12", 12, 12, 8, 312U);
+        test_w4a16_a4r_35b("A4R mixed narrow+exact wide T=12", 12, 12, 8, 313U, moe::WideA16::kExact);
+        test_w4a16_a4r_35b("A4R zero+Inf edges T=4", 12, 4, 8, 314U, moe::WideA16::kA4Residual, 0, false, true);
+        test_w4a16_a4r_35b("A4R staged fork T=4", 12, 4, 8, 315U, moe::WideA16::kA4Residual, 16, true, false);
         // The cases above run the 32-token warp tiles; two experts of 600 columns each (nine full tiles and
         // a partial one) run the 64-token ones (kWarpTile64MinColumns on average).
         static_assert(2 * 600 / 2 >= wide::kWarpTile64MinColumns && 4 * 300 / 20 < wide::kWarpTile64MinColumns);

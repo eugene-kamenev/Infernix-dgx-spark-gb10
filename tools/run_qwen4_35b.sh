@@ -48,6 +48,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MODELS_DIR="/opt/etc/models"
 MODEL_VARIANT="${MODEL_VARIANT:-fastq-rht16}"
 MODEL_PATH="${MODEL_PATH:-}"
+EXPLICIT_MODEL_PATH="${MODEL_PATH}"
 DRAFT_PATH="${DRAFT_PATH:-${MODELS_DIR}/Qwen4-35B-A3B-Dflash2/Qwen4-35B-A3B-DFlash2-Infernix.infernix}"
 NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram}"
 NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-ram}"
@@ -74,7 +75,8 @@ SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
 DRAFT_TOKENS="${DRAFT_TOKENS:-auto}"
 VISION="${VISION:-1}"
 EXPERT_TAIL_SKIP="${EXPERT_TAIL_SKIP:-0}"
-EXPERT_A4="${EXPERT_A4:-1}"
+EXPERT_A4_SET="${EXPERT_A4+1}"
+EXPERT_A4="${EXPERT_A4:-}"
 INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.10}"
 INFERNIX_TMP_NGRAM_PARALLEL_GATHER=1
 
@@ -125,18 +127,22 @@ if [[ -z "${MODEL_PATH}" ]]; then
         fastq-rht16)
             MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
             MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix"
+            if [[ -z "${EXPERT_A4_SET}" ]]; then EXPERT_A4=1; fi
             ;;
         rht16-all)
             MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-RHT16-All-Infernix"
             MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-RHT16-All-Infernix.infernix"
+            if [[ -z "${EXPERT_A4_SET}" ]]; then EXPERT_A4=0; fi
             ;;
         mxfp6-e2m3)
             MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-MXFP6-E2M3-Infernix"
             MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-MXFP6-E2M3-Infernix.infernix"
+            if [[ -z "${EXPERT_A4_SET}" ]]; then EXPERT_A4=0; fi
             ;;
         dense8)
             MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-Dense8-Infernix"
             MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix"
+            if [[ -z "${EXPERT_A4_SET}" ]]; then EXPERT_A4=0; fi
             ;;
         *)
             echo "Error: Unknown MODEL_VARIANT '${MODEL_VARIANT}' (expected: fastq-rht16, rht16-all, mxfp6-e2m3, dense8)." >&2
@@ -144,6 +150,7 @@ if [[ -z "${MODEL_PATH}" ]]; then
             ;;
     esac
 fi
+EXPERT_A4="${EXPERT_A4:-0}"
 
 if [[ ! -f "${MODEL_PATH}" ]]; then
     echo "Error: Model weights not found: ${MODEL_PATH}" >&2
@@ -253,6 +260,31 @@ if [[ "${SPEC_BACKEND}" == "dflash2" ]]; then
     SPEC_ARGS+=(--draft-model "${DRAFT_PATH}")
 fi
 
+FAST_PATH_ARGS=()
+if [[ "${MODEL_VARIANT}" == "dense8" && -z "${EXPLICIT_MODEL_PATH}" ]]; then
+    FAST_PATH_ARGS+=(
+        --fast-path "q8-sliced-k"
+        --fast-path "gdn-conv-fused"
+        --fast-path "router-mma"
+        --fast-path "free-cache-resume"
+        --fast-path "preemption"
+    )
+    if [[ "${SPEC_BACKEND}" == "mtp" ]]; then
+        FAST_PATH_ARGS+=(--fast-path "adaptive-speculation" --fast-path "sampled-mtp-drafts" --fast-path "block-verification")
+    elif [[ "${SPEC_BACKEND}" == "dflash2" ]]; then
+        FAST_PATH_ARGS+=(--fast-path "dflash2-pairs" --fast-path "block-verification")
+    fi
+    if [[ "${KV_DTYPE}" != "vq2" && "${KV_DTYPE}" != "k4v2" ]]; then
+        FAST_PATH_ARGS+=(--fast-path "qsa-prepare-fused")
+        if [[ "${SPEC_BACKEND}" == "mtp" || "${SPEC_BACKEND}" == "dflash2" ]]; then
+            FAST_PATH_ARGS+=(--fast-path "univer-trees")
+        fi
+    fi
+    if [[ "${EXPERT_A4}" == "0" ]]; then
+        FAST_PATH_ARGS+=(--fast-path "expert-a4-residual" --fast-path "expert-a4-residual-decode")
+    fi
+fi
+
 exec "${BINARY_PATH}" "${MODEL_PATH}" \
     "${EXPERT_TAIL_SKIP_ARGS[@]}" \
     "${EXPERT_A4_ARGS[@]}" \
@@ -282,6 +314,7 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --tolerant-tool-calls \
     --max-context "${MAX_CONTEXT}" \
     --max-concurrency "${MAX_CONCURRENCY}" \
+    "${FAST_PATH_ARGS[@]}" \
     --host "${HOST}" \
     --port "${PORT}" \
     --model-id "${MODEL_ID}" \
