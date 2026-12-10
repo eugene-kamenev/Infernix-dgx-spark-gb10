@@ -310,6 +310,11 @@ The request `model` must equal the public model ID: the artifact `metadata.name`
 (falling back to its architecture name when absent), or the explicit `--model-id` override.
 Reasoning is returned separately as `reasoning_content`; answer text remains in `content`.
 
+Reasoning delimiters and separators follow the selected chat template. Qwen4's bare
+`<think>` / `</think>` framing and directly joined consecutive tool calls are preserved through
+streaming publication, thinking-budget closure and assistant-history reconstruction; Qwen3.5
+newline framing remains the default for templates that do not identify another supported form.
+
 For non-strict tools, a direct top-level tool-parameter
 `type`, or an `anyOf`/`oneOf` composed entirely of explicit primitive types, guides conversion of
 Qwen's untyped parameter text. It does not decide whether structurally complete markup is a tool
@@ -378,9 +383,13 @@ unsupported schema assertions therefore remain usable. Repeated parameter names 
 value, retaining the first key position; the published JSON object contains each key once.
 `strict:true` additionally enforces the parameter contract below.
 
-Top-level `tool_constraints:"auto"` opts into request-driven constraints: ordinary non-strict
-`tool_choice:"auto"` then uses free generation. Strict tools, selection/count restrictions, and
-`tool_choice:"none"` still enforce their requirements. `tool_constraints:"basic"` is the default.
+Top-level `tool_constraints:"auto"` opts into request-driven constraints. Qwen uses its lazy
+tool grammar for ordinary non-strict `tool_choice:"auto"`: normal text is permitted, while
+a started call follows the model framing. Inkling's unconstrained automatic mode keeps free
+generation. Serving resolves output presentation from the loaded architecture, not the public
+model alias, so Qwen's lazy grammar does not conflict with special-token preservation. Strict
+tools, selection/count restrictions, and `tool_choice:"none"` still enforce their requirements.
+`tool_constraints:"basic"` is the default.
 
 With JSON object/schema output, `auto` permits either a JSON answer or a complete tool-call sequence.
 Required/named choices permit calls for that turn; after supplying the tool result, use `auto` for
@@ -403,7 +412,7 @@ representations. Unsupported schemas fail with HTTP 400 before generation.
 For `auto` without JSON output, text can precede the first call. Required/named choices start directly with calls
 (after thinking, if enabled). Once a constrained call starts, the suffix consists of complete calls
 and model EOS. Active tool constraints require model EOS and reject custom stop strings.
-For ordinary non-strict auto calls that need custom stops, select `tool_constraints:"auto"`.
+Custom stops are rejected when a Qwen tool grammar is active, including Automatic lazy mode.
 Token limits and cancellation can still stop generation: only completed calls are published.
 A later call truncated by the token limit keeps `length`/`max_tokens`/Responses `incomplete` as the
 terminal status. Streaming publishes each completed call in the terminal event sequence;

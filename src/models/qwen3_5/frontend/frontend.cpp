@@ -45,8 +45,7 @@ namespace fi = frontend;
 
 constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
-    "thinking directly now.\n</think>\n\n";
-static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
+    "thinking directly now.";
 
 // The output phases are marked by the identity of these added tokens, so the tokenizer must hold
 // each as an ordinary (non-special) added token: generation and constraints read them as text.
@@ -692,14 +691,18 @@ public:
             }
             defaults.token_ids.push_back(token);
         }
-        std::string control_suffix(kThinkingControl);
+        const auto& reasoning = chat_template.reasoning_format();
+        std::string control_suffix = std::string(kThinkingControl) + reasoning.close;
         const char* control_name = "canonical thinking control suffix";
         if (!options.thinking_budget_message.empty()) {
             control_name = "thinking budget message";
             control_suffix = options.thinking_budget_message;
-            if (!control_suffix.ends_with(fi::kCanonicalReasoningCloseSerialization)) {
-                control_suffix += fi::kCanonicalReasoningCloseSerialization;
+            const std::size_t last = control_suffix.rfind(fi::kReasoningCloseMarker);
+            if (last != std::string::npos &&
+                control_suffix.find_first_not_of(" \t\r\n", last + fi::kReasoningCloseMarker.size()) == std::string::npos) {
+                control_suffix.resize(last > 0 && control_suffix[last - 1] == '\n' ? last - 1 : last);
             }
+            control_suffix += reasoning.close;
         }
         std::vector<TokenId> encoded = tokenizer->encode(control_suffix);
         if (encoded.empty()) {
@@ -717,7 +720,7 @@ public:
         }
         if (std::find(close + 1, encoded.end(), markers.reasoning_close) != encoded.end() ||
             tokenizer->decode(std::span<const int>(close + 1, encoded.end())) !=
-                fi::kReasoningCloseSeparator) {
+                reasoning.separator()) {
             throw std::invalid_argument(std::string(control_name) +
                                         " may contain </think> only as its final close");
         }
@@ -1307,7 +1310,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                 .close_token    = prompt.data_->starts_in_reasoning
                                       ? std::optional<std::int32_t>(impl_->markers.reasoning_close)
                                       : std::nullopt,
-                .separator      = fi::kReasoningCloseSeparator,
+                .separator      = impl_->chat_template.reasoning_format().separator(),
                 .withheld_token = (prompt.data_->starts_in_reasoning && tool_constraint)
                                       ? std::optional<std::int32_t>(impl_->markers.tool_call)
                                       : std::nullopt};
@@ -1341,7 +1344,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, std::move(tool_contract),
                          std::move(matcher), prompt.data_->continuation_content, combined,
-                         constraint.has_value());
+                         constraint.has_value(), impl_->chat_template.reasoning_format());
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

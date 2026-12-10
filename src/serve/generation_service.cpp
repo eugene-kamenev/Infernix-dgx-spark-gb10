@@ -450,7 +450,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     prepared.tool_schema_params             = tool_declaration_params(request);
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     infernix::RequestOptions request_options  = to_request_options(
-        request, options_, semantics, cache_participation == CacheParticipation::ReadWrite);
+        request, options_, semantics, cache_participation == CacheParticipation::ReadWrite,
+        engine_->load_summary().architecture);
     request_options.ngram_session = request.ngram_session;
     prepared.thinking_budget      = request_options.execution.thinking.budget;
     prepared.reasoning_effort     = semantics.reasoning_effort;

@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernix::serve {
@@ -47,10 +48,11 @@ std::vector<std::string> tool_declaration_params(const GenerationRequest& req);
 // sampler is resolved from the request's SamplingParams over the server defaults;
 // --greedy on the server forces exact argmax regardless of the request. Prefix-reuse
 // participation is resolved by GenerationService and supplied explicitly because
-// operational requests do not inherit the external-traffic policy.
+// operational requests do not inherit the external-traffic policy. Architecture is the loaded
+// Engine's identity (not its serving alias); Qwen's Automatic tool mode has a lazy grammar.
 infernix::RequestOptions to_request_options(const GenerationRequest& req, const ServeOptions& server,
                                           const ResolvedPromptSemantics& semantics,
-                                          bool allow_prefix_reuse);
+                                          bool allow_prefix_reuse, std::string_view architecture = {});
 
 // The output tokens a request can emit: its requested limit, or the room its prompt leaves in
 // max_context when that is less (the last output token needs no context position). Engine

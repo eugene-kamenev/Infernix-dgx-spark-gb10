@@ -19,6 +19,7 @@ namespace infernix::models::qwen3_5 {
 namespace frontend {
 class Tokenizer;
 struct ToolCallOutputContract;
+struct ReasoningFormat;
 
 // The added tokens whose identity marks a turn's phases: `</think>` ends the reasoning and
 // `<tool_call>` opens a call. The same spellings from ordinary text tokens are text.
@@ -114,9 +115,9 @@ private:
                   bool starts_in_reasoning, ThinkingControlOptions thinking,
                   std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
-                  std::unique_ptr<text::GrammarSession> grammar = {},
-                  std::string_view continuation = {}, bool combined = false,
-                  bool content_constrained = false);
+                  std::unique_ptr<text::GrammarSession> grammar,
+                  std::string_view continuation, bool combined,
+                  bool content_constrained, const frontend::ReasoningFormat& reasoning);
     std::unique_ptr<Impl> impl_;
 
     friend class Frontend;

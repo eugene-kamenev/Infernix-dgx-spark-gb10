@@ -19,7 +19,7 @@ namespace infernix::models::qwen3_5 {
 namespace {
 namespace fi                                = frontend;
 constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
-constexpr std::string_view kCloseSeparator  = fi::kReasoningCloseSeparator;
+
 
 std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
@@ -117,33 +117,37 @@ struct PrefixExecutionTracker {
             return false;
         case Phase::Reasoning:
             if (reasoning_close) {
-                phase   = line_break ? Phase::Separator : Phase::Off;
+                if (line_break != format.line_break()) { phase = Phase::Off; return false; }
                 matched = 0;
+                if (format.separator().empty()) { phase = Phase::Off; return true; }
+                phase = Phase::Separator;
             } else if (!bytes.empty()) {
                 line_break = bytes.back() == '\n';
             }
             return false;
         case Phase::Separator:
             for (const char byte : bytes) {
-                if (matched == kCloseSeparator.size() || byte != kCloseSeparator[matched]) {
+                if (matched == format.separator().size() || byte != format.separator()[matched]) {
                     phase = Phase::Off;
                     return false;
                 }
                 ++matched;
             }
-            if (matched != kCloseSeparator.size()) { return false; }
+            if (matched != format.separator().size()) { return false; }
             phase = Phase::Off;
             return true;
         }
         return false;
     }
 
+    fi::ReasoningFormat format;
     Phase phase         = Phase::Off;
     std::size_t matched = 0;
     bool line_break     = false;
 };
 
 struct DecoderState {
+    fi::ReasoningFormat format;
     std::string utf8_pending;
     std::array<std::string, 2> stop_pending;
     // Bytes fed to each channel's stream, publication order (tool-call token offsets).
@@ -264,7 +268,7 @@ void feed_content(DecoderState& state, std::string_view text, const StopPolicy& 
     std::size_t begin = 0;
     // Exact framing: the separator the grammar requires after the close token is framing.
     while (state.separator_pending != 0 && begin < text.size()) {
-        if (text[begin] != kCloseSeparator[kCloseSeparator.size() - state.separator_pending]) {
+        if (text[begin] != state.format.separator()[state.format.separator().size() - state.separator_pending]) {
             state.separator_pending = 0;
             break;
         }
@@ -310,7 +314,7 @@ void feed_reasoning(DecoderState& state, std::string_view text, const StopPolicy
                     PublishedOutput& emitted, std::uint32_t committed_tokens,
                     StopMatch* best_match) {
     if (text.empty()) { return; }
-    if (!state.exact_reasoning_framing ||
+    if (!state.exact_reasoning_framing || !state.format.line_break() ||
         (!state.reasoning_line_break_held && text.back() != '\n')) {
         feed_channel(state, OutputChannel::Reasoning, text, policy, emitted, committed_tokens,
                      best_match);
@@ -349,9 +353,9 @@ void close_reasoning(DecoderState& state, const StopPolicy& policy, PublishedOut
     close_channel(state, OutputChannel::Reasoning, emitted);
     state.in_reasoning = false;
     if (state.exact_reasoning_framing) {
-        state.separator_pending = kCloseSeparator.size();
+        state.separator_pending = state.format.separator().size();
     }
-    if (!state.content_constrained) {
+    if (!state.content_constrained && !state.format.separator().empty()) {
         state.strip_content_leading = true;
     }
 }
@@ -415,7 +419,7 @@ public:
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_, std::string_view continuation,
-         bool combined_, bool content_constrained_)
+         bool combined_, bool content_constrained_, const fi::ReasoningFormat& reasoning)
         : tokenizer(std::move(tokenizer_)), markers(markers_), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -433,6 +437,8 @@ public:
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
+        state.format = reasoning;
+        prefix_execution.format = reasoning;
         state.in_reasoning            = split_reasoning;
         state.exact_reasoning_framing = grammar != nullptr;
         state.content_constrained     = content_constrained_;
@@ -604,12 +610,12 @@ OutputSession::OutputSession(
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
     std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined,
-    bool content_constrained)
+    bool content_constrained, const frontend::ReasoningFormat& reasoning)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
                                    std::move(grammar), continuation, combined,
-                                   content_constrained)) {}
+                                   content_constrained, reasoning)) {}
 
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
 

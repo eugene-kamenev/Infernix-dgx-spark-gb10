@@ -6,6 +6,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include <infernix/types.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -24,6 +25,40 @@ inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</t
 static_assert(kCanonicalReasoningCloseSerialization.substr(1, kReasoningCloseMarker.size()) ==
                   kReasoningCloseMarker &&
               kCanonicalReasoningCloseSerialization.ends_with(kReasoningCloseSeparator));
+
+inline constexpr std::string_view kReasoningOpenMarker = "<think>";
+inline constexpr std::size_t kMaxReasoningSeparator = 8;
+
+// Backported from upstream58d443e61: template-owned reasoning framing.
+struct ReasoningFormat {
+    std::string open  = "<think>\n";
+    std::string close = "\n</think>\n\n";
+
+    // The format these bytes spell, or none when they are not one.
+    [[nodiscard]] static std::optional<ReasoningFormat> read(std::string_view open, std::string_view close) {
+        const auto white = [](std::string_view bytes) {
+            return std::all_of(bytes.begin(), bytes.end(),
+                               [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; });
+        };
+        if (open != kReasoningOpenMarker && open != std::string(kReasoningOpenMarker) + "\n") return std::nullopt;
+        const std::size_t at = close.find(kReasoningCloseMarker);
+        if (at == std::string_view::npos || at > 1 || (at == 1 && close[0] != '\n')) return std::nullopt;
+        const std::string_view after = close.substr(at + kReasoningCloseMarker.size());
+        if (after.size() > kMaxReasoningSeparator || !white(after)) return std::nullopt;
+        return ReasoningFormat{.open = std::string(open), .close = std::string(close)};
+    }
+
+    // The close's bytes after the close token: the separator the answer starts after.
+    [[nodiscard]] std::string_view separator() const noexcept {
+        const std::string_view all(close);
+        const std::size_t at = all.find(kReasoningCloseMarker);
+        return at == std::string_view::npos ? std::string_view() : all.substr(at + kReasoningCloseMarker.size());
+    }
+    // Whether the close begins with the line break the reasoning ends on.
+    [[nodiscard]] bool line_break() const noexcept { return close.starts_with('\n'); }
+
+    bool operator==(const ReasoningFormat&) const = default;
+};
 
 struct ToolCall {
     std::string id;
@@ -153,6 +188,9 @@ public:
     // see ChatTemplateRoleSupport in the public types.
     [[nodiscard]] ChatTemplateRoleSupport role_support() const noexcept { return role_support_; }
 
+    [[nodiscard]] const ReasoningFormat& reasoning_format() const noexcept { return reasoning_format_; }
+    [[nodiscard]] bool calls_joined() const noexcept { return calls_joined_; }
+
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
         : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
@@ -165,6 +203,8 @@ private:
     std::uint8_t accepted_efforts_ = 0x3f;
     // Measured by rendering each instruction position once at resolve; see role_support().
     ChatTemplateRoleSupport role_support_;
+    ReasoningFormat reasoning_format_;
+    bool calls_joined_ = false;
 };
 
 // Rewrites the instruction roles the active template cannot render where they arrived: a leading

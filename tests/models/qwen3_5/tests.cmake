@@ -72,7 +72,7 @@ infernix_add_test(infernix_qwen3_5_loading_test
 infernix_add_test(infernix_qwen3_5_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend.cpp"
   NEEDS_SOURCE_DIR
-  LIBRARIES infernix_engine infernix_core infernix::json)
+  LIBRARIES infernix_serve infernix_core infernix::json)
 
 # The reasoning-loop guard's repeated-passage measure (CPU only).
 infernix_add_test(infernix_qwen3_5_reasoning_loop_test
