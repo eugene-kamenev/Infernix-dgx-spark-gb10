@@ -46,7 +46,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MODELS_DIR="/opt/etc/models"
-MODEL_VARIANT="${MODEL_VARIANT:-fastq-rht16}"
+MODEL_VARIANT="${MODEL_VARIANT:-dense8}"
 MODEL_PATH="${MODEL_PATH:-}"
 EXPLICIT_MODEL_PATH="${MODEL_PATH}"
 DRAFT_PATH="${DRAFT_PATH:-${MODELS_DIR}/Qwen4-35B-A3B-Dflash2/Qwen4-35B-A3B-DFlash2-Infernix.infernix}"
