@@ -410,3 +410,87 @@ Rules:
   name can exist.
 - Prefer the tool's native completion notification for background commands; use `tail --pid` only
   when a synchronous wait on an already-running process is required.
+
+## Converting artifacts for speed and quality
+
+Use the maintainer converter environment (`/opt/etc/Infernix/.venv-convert/bin/python3 -m tools.convert`)
+with recipes in `tools/convert/official_recipes.py`. Always qualify any new quantization recipe
+with KL divergence (`infernix-perplexity --kl-reference`) against the checkpoint's faithful base
+conversion before adopting it as a default.
+
+### 1. Precision tiers and uniform packing rules
+
+Single-stream decode on GB10 is memory-bandwidth-bound, while quality regressions concentrate in
+a few sensitive projection families and runtime approximations. Choose formats per tensor family:
+
+- **Routed MoE experts (`text/layers/*/moe/experts`)**: Import NVIDIA ModelOpt NVFP4 experts
+  verbatim as `nvfp4_mul` in `nvfp4_expert_rg16_v1` with `activation_policy="AllowA4"` and
+  `model.config["expert_a4_activations"] = "optional"`. This lets one artifact serve exact
+  **W4A16** by default and opt-in **W4A4** via `--expert-a4-activations` (W4A4 adds ~8–10% decode
+  speed on `Qwen4-35B-A3B` but degrades long-context retrieval/reasoning; keep W4A16 as the
+  quality-preserving default).
+- **Sensitive dense layers (`A16Only` W8A16, `q8_g32_fp16` with `grouped_mse`)**: Use 8-bit
+  group-32 weights (1.06 B/weight) for layers with high outlier/routing sensitivity:
+  `text/output_head`, hyper-connection mixers (`/attn_hc/*`, `/mlp_hc/*`, `/final_mixer/*`),
+  QSA projections (`/attention/{query,gate,key,value,index_query,index_key,output}`), and any
+  GDN or shared-expert family that shows elevated KL under 4-bit quantization.
+- **Bandwidth-heavy dense projections (`A16Only` W4A16, `nvfp4` / RHT-16)**: Only demote dense
+  projections (`/gdn/output`, `/gdn/{query,key,value,z}`, `/moe/shared/{gate,up,down}`) to
+  `nvfp4` (`nvfp4_mse`) or rotated `nvfp4` (`layout="block_scale_k16_m128x4_rht16_v1"`,
+  `method=nvfp4_rht16_mse`) after per-group KL ablation confirms acceptable drift. Reassign every
+  member of a fused packing group uniformly (e.g., all of `gdn/{query,key,value,z}` together on
+  a given layer; all of `moe/shared/{gate,up,down}` together).
+- **Keep lossless (`bf16` / `fp32`)**: Norms, routers, shared-expert gates, GDN `a`/`b` and conv
+  weights, embeddings, and the vision tower (or ModelOpt vision MLPs via `_fp4_local_vision`).
+- **Drafter & auxiliary heads**: Re-quantize only the MTP drafter (`q8_g32_fp16` dense, `q4_g64_fp16`
+  or `q2_g64_fp16` experts) and optional `--proposal` (`q4_g64_fp16`) / `--screen-heads`
+  (`q2_g64_fp16` — note `ScreenedLmHead` is disabled at runtime by default). Because the main
+  model verifies every draft token, drafter precision affects acceptance rate, not target logits.
+
+### 2. KL-divergence & ablation workflow (`infernix-perplexity`)
+
+Before writing a full multi-component artifact, isolate each dense group's KL contribution on
+text-only builds (`--components text --ngram-reuse <existing.ngram>`):
+
+```bash
+# 1. Record the faithful base reference (BF16 KV, W4A16 experts)
+INFERNIX_EXPERTS_ON_GPU=1 ./build-native/apps/infernix-perplexity \
+  <base_nvfp4.infernix> \
+  --corpus eval/corpora/perplexity-1m/manifest.json --quick \
+  --kv-dtype bf16 --save-top-tokens /tmp/ppl_ref.bin --output /tmp/ppl_ref
+
+# 2. Score each candidate conversion (keep W4A16 + BF16 KV to isolate weight loss first)
+INFERNIX_EXPERTS_ON_GPU=1 ./build-native/apps/infernix-perplexity \
+  <candidate.infernix> \
+  --corpus eval/corpora/perplexity-1m/manifest.json --quick \
+  --kv-dtype bf16 --kl-reference /tmp/ppl_ref.bin --output /tmp/ppl_cand
+
+# 3. Separately measure runtime approximations (--expert-a4-activations, --kv-dtype int8)
+```
+
+- Start from the all-Q8 dense baseline (`Dense8`) vs the faithful base (`qwen4_35b_a3b_nvfp4`),
+  then test demoting one dense group at a time (`/moe/shared/*`, `/gdn/output`, `/gdn/{q,k,v,z}`)
+  to `nvfp4` / `nvfp4_rht16_mse`. Promote any high-KL group back to `q8_g32_fp16` (or `bf16`).
+- Measure weight quantization (`--kv-dtype bf16`, W4A16) separately from runtime approximations
+  (`--expert-a4-activations`, `--kv-dtype int8`, `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`), since
+  stacking W4A4 + `int8` KV on top of W4 dense weights compounds long-context degradation.
+
+### 3. Full production conversion & runtime validation
+
+Once the recipe passes KL and perplexity gates, emit the full artifact (`text,vision,mtp`) reusing
+the existing PLE n-gram volume when converting the same base model:
+
+```bash
+/opt/etc/Infernix/.venv-convert/bin/python3 -m tools.convert \
+  --model /opt/etc/models/<SourceCheckpoint> \
+  --recipe <qualified_recipe> \
+  --components text,vision,mtp \
+  --proposal --screen-heads \
+  --ngram-reuse /opt/etc/models/<ExistingArtifact>/<model>.infernix.ngram \
+  --out /opt/etc/models/<TargetDir>/<model>.infernix
+```
+
+When validating converted artifacts on end-to-end agentic/reasoning benchmarks (such as Victor's
+Werkbank), keep serving-side distortions off (`--reasoning-loop off --no-thinking-answer-room
+--min-p 0.0`) so model/quantization quality is measured without premature thinking truncation or
+unrequested sampler clipping.
