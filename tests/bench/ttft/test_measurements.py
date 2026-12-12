@@ -13,7 +13,7 @@ from tools.bench.ttft.execution import CaseContext, RequestHandle
 from tools.bench.ttft.render import render_csv, render_markdown, render_request_analysis_csv
 from tools.bench.ttft.report import CampaignData, PlannedRun, load_campaign, summarize_campaign
 from tools.infernix_serve.client import ProtocolEvent, ProtocolRequest, ServeExchangeResult
-from tools.infernix_serve.openai_chat import ChatStreamAdapter
+from tools.infernix_serve.openai_chat import ChatStreamAdapter, chat_request
 from tools.streaming_http.client import HttpExchangeResult, HttpResponseHead
 from tools.streaming_http.sse import SseDecoder
 
@@ -68,7 +68,7 @@ def output(at, text="x"):
 
 def test_stream_keeps_all_nonempty_events_and_distinguishes_terminal_from_eof():
     events = [
-        ProtocolEvent("accepted", "assistant_role", 3_000_000, response_id="chatcmpl_a"),
+        ProtocolEvent("accepted", "prompt_progress", 3_000_000, response_id="chatcmpl_a"),
         output(4_000_000, ""),
         output(5_000_000, "你"),
         output(5_000_000, "好"),
@@ -124,6 +124,23 @@ def test_anthropic_usage_is_cumulative_and_partial_metadata_is_preserved():
     ], protocol="anthropic_messages")
     assert result["usage"] == {"input_tokens": 20, "output_tokens": 5}
     assert result["events"][-2]["metadata"]["stop_reason"] == "max_tokens"
+
+
+def test_chat_admission_precedes_combined_role_and_output():
+    adapter = ChatStreamAdapter()
+    decoder = SseDecoder()
+    events = []
+    for when, payload in [
+        (3_000_000, {"choices": [{"delta": {}}], "prompt_progress": {"processed": 0}}),
+        (5_000_000, {"choices": [{"delta": {}}], "prompt_progress": {"processed": 12}}),
+        (8_000_000, {"choices": [{"delta": {"role": "assistant", "content": "yes"}}]}),
+    ]:
+        frame, = decoder.feed(f"data: {json.dumps(payload)}\n\n".encode(), when)
+        events.extend(adapter.consume(frame))
+    assert [(e.kind, e.received_ns) for e in events if e.kind != "metadata"] == [
+        ("accepted", 3_000_000), ("model_output", 8_000_000)
+    ]
+    assert chat_request("test", [], 1).payload["return_progress"] is True
 
 
 def test_fragmented_utf8_and_multiple_frames_keep_completion_timestamp():

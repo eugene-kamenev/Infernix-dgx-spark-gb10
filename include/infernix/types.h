@@ -283,9 +283,14 @@ enum class FastPath : std::uint8_t {
     // within rounding of the walk, not bit-identical; records unchanged.
     GdnTreeClosedForm,
     GumbelSampling,
+    // Qwen4-35B-A3B's MTP rounds of two or more rows (--spec mtp, one MTP chain per row): every row drafts one
+    // chain length chosen before drafting from the rows' per-position acceptance against the measured cost of
+    // such rounds; a plain round where drafting does not pay. The shared length couples the rows, so a request's
+    // tokens depend on the rows it shares its rounds with. Without it rounds of two or more rows decode plain.
+    MtpRows,
 };
 
-inline constexpr std::array<FastPath, 44> kFastPaths{
+inline constexpr std::array<FastPath, 45> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -309,7 +314,7 @@ inline constexpr std::array<FastPath, 44> kFastPaths{
     FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
     FastPath::Bf16GdnState,        FastPath::BlockVerification,
     FastPath::UniverTrees,         FastPath::GdnTreeClosedForm,
-    FastPath::GumbelSampling};
+    FastPath::GumbelSampling, FastPath::MtpRows};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -357,6 +362,7 @@ inline constexpr std::array<FastPath, 44> kFastPaths{
     case FastPath::UniverTrees: return "univer-trees";
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
+    case FastPath::MtpRows: return "mtp-rows";
     }
     return "unknown";
 }
@@ -751,6 +757,23 @@ struct EngineOptions {
     std::uint32_t decision_lanes       = 0;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
+    // Decode share between a long prompt's prefill units and the other lanes' decode (runtime/engine/
+    // scheduler.h): after an ordinary prefill unit of wall time P that leaves at least
+    // decode_share_min_remaining_tokens of its prompt while another lane waits to decode, prefill
+    // turns yield until Control/Decode work has had decode_share * P of wall time, so decode keeps
+    // decode_share / (1 + decode_share) of the clock. Only whole units interleave, so every output
+    // bit is unchanged. 0 keeps one Control/Decode batch per prefill unit; [0, 1]. infernix-serve
+    // exposes it as --decode-share and defaults it to 0.5 when max_concurrency > 1.
+    double decode_share = 0.0;
+    // A prefill unit earns no decode share once its prompt has fewer tokens than this left.
+    std::uint32_t decode_share_min_remaining_tokens = 0;
+
+    // Layer-stepped prefill (Qwen4Exp): a prefill call runs this many decoder layers per Engine unit, so
+    // decode_share can interleave the other lanes' decode every few layers instead of only between a
+    // prompt's calls (a long prompt otherwise holds one unit for its whole call). 0: a whole call per
+    // unit. Measured on GB10 with 8: a 22k-token prompt's neighbour gap falls 4.2 s -> 0.75 s with
+    // bit-identical output; single-request prefill cost is within a few percent.
+    std::uint32_t prefill_layer_steps = 0;
     // Prompt tokens per prefill call, a multiple of 128; 0 takes the model's default: 16,384 for
     // Qwen3.8-Flash-Next (its exact-route prefill measured identical across chunks), 1,024
     // otherwise.
@@ -852,6 +875,13 @@ struct SamplingPreset {
     float min_p             = 0.0F;
     float presence_penalty  = 0.0F;
     float frequency_penalty = 0.0F;
+    // DRY (Don't Repeat Yourself): a sequence-aware repetition penalty. 0 disables it; otherwise a
+    // token that would continue an n-gram repeated earlier is penalized by
+    // multiplier * base^(match - allowed_length) (llama.cpp's DRY).
+    float dry_multiplier    = 0.0F;
+    float dry_base          = 1.75F;
+    std::int32_t dry_allowed_length = 2;
+    std::int32_t dry_penalty_last_n = -1; // -1: the whole output history
 };
 
 struct ModelSamplingDefaults {
@@ -873,6 +903,10 @@ struct SamplingOverrides {
     std::optional<float> min_p;
     std::optional<float> presence_penalty;
     std::optional<float> frequency_penalty;
+    std::optional<float> dry_multiplier;
+    std::optional<float> dry_base;
+    std::optional<std::int32_t> dry_allowed_length;
+    std::optional<std::int32_t> dry_penalty_last_n;
     std::optional<std::uint64_t> seed;
 };
 
@@ -884,6 +918,10 @@ struct ResolvedSamplingParameters {
     float min_p             = 0.0F;
     float presence_penalty  = 0.0F;
     float frequency_penalty = 0.0F;
+    float dry_multiplier    = 0.0F;
+    float dry_base          = 1.75F;
+    std::int32_t dry_allowed_length = 2;
+    std::int32_t dry_penalty_last_n = -1;
     std::uint64_t seed      = 0;
 };
 
@@ -921,6 +959,10 @@ struct ThinkingControlOptions {
     // not this model-origin budget.
     std::optional<std::uint32_t> budget;
     ReasoningLoopAction loop = ReasoningLoopAction::Off;
+    // The content (answer) stream's degeneration guard: a run of the same non-alphanumeric character
+    // (a long dash/equals/whitespace period) stops the request instead of running on. The same word
+    // measure also catches a repeated content passage. Off by default.
+    ReasoningLoopAction content_guard = ReasoningLoopAction::Off;
     bool end_turn_in_thinking = false;
 };
 
@@ -2140,7 +2182,8 @@ struct RuntimeHostWorkStats {
 };
 
 // Monotonic execution counters, boundary-consistent current gauges, and explicitly named last
-// decision observations. Consumers derive interval counters by subtracting two snapshots.
+// decision observations. Consumers derive interval counters by subtracting two snapshots. A finished
+// request's counters are in the snapshot before its result is returned.
 struct RuntimeStats {
     RuntimeHostWorkStats host_work;
     RuntimeExecutionLatency execution;

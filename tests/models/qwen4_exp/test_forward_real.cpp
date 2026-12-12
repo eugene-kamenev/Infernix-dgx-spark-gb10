@@ -8,6 +8,7 @@
 //       [--dump-from P] [TOKENS --dump-logits OUT.bin [--chunk N] [--kv KV] [--dump-from P]]...
 //   infernix_qwen4_exp_forward_real_test TOKENS --cpu-columns [--kv KV]
 //   infernix_qwen4_exp_forward_real_test TOKENS --decode-widths [--kv KV]
+//   infernix_qwen4_exp_forward_real_test TOKENS --layer-steps K [--kv KV]
 //   infernix_qwen4_exp_forward_real_test TOKENS --screened-heads [--kv KV]
 //
 // KV is a KV-cache storage: bf16 (default), int8, fp8, nvfp4 or k8v4.
@@ -20,7 +21,10 @@
 // (decode widths, and prefill calls up to 255 columns with the assist) give the GPU route's logits
 // bit for bit (check_cpu_columns). With --decode-widths it checks that a decode row's bits do not
 // depend on how many rows share the call, 1 to 8, in every block and the logits
-// (check_decode_widths).
+// (check_decode_widths). With --layer-steps K the same prefill runs twice on separate state/KV
+// harnesses, once as one Forward::run and once as K-layer steps with a device synchronize and a
+// workspace reset at every step boundary, and the two logit rows must be bit identical
+// (check_layer_steps): the composition the layer-stepped prefill (CU1b) will use on resident experts.
 // TOKENS is a comma-separated id list, or @FILE holding ids separated by commas or whitespace; the
 // options after a TOKENS apply to it. With --dump-logits the test scores the text teacher-forced
 // instead: it prefills it in chunks of N (default 256) with FP32 logits at every position, writes
@@ -353,6 +357,31 @@ void run_call(Harness& harness, DeviceContext& device, const q4::execution::Forw
     device.synchronize();
 }
 
+// The same call in K-layer steps: Forward::run's composition, with a device synchronize and a
+// workspace reset (begin_call) at every step boundary, as a layer-stepped prefill will do.
+void run_call_steps(Harness& harness, DeviceContext& device, const q4::execution::ForwardBatch& batch,
+                    Tensor& logits, std::int32_t layers_per_step) {
+    auto& forward = *harness.forward;
+    const auto& c = harness.config;
+    if (layers_per_step <= 0 || static_cast<std::uint32_t>(layers_per_step) > c.num_hidden_layers) {
+        throw std::invalid_argument("layer steps must be in [1, hidden layers]");
+    }
+    forward.begin_call(batch, &logits);
+    DeviceBuffer backing(static_cast<std::size_t>(c.residual_width()) * batch.ids.ne[0] * 2);
+    Tensor residual(backing.p, DType::BF16, {static_cast<std::int32_t>(c.residual_width()), batch.ids.ne[0]});
+    forward.embed(batch, residual);
+    for (std::uint32_t first = 0; first < c.num_hidden_layers; first += layers_per_step) {
+        const std::uint32_t end = std::min<std::uint32_t>(c.num_hidden_layers, first + layers_per_step);
+        if (first != 0) {
+            device.synchronize();      // the engine's unit boundary
+            forward.begin_call(batch, &logits); // a program step's workspace reset
+        }
+        for (std::uint32_t l = first; l < end; ++l) { forward.layer(l, batch, residual, nullptr); }
+    }
+    forward.finish(batch, residual, &logits);
+    device.synchronize();
+}
+
 // Device copies of one call's inputs.
 struct Call {
     DeviceBuffer buffer;
@@ -659,6 +688,68 @@ bool check_decode_widths(const q4::execution::Parameters& parameters, DeviceCont
 // four ranks (ops::screened_head_top, the MTP drafter's screened head) against the exact proposal
 // head's; the normalizer's error is reported. The policy is the Forward's (margin 5, 64 rows). Fails
 // when either agreement is below 99.5 % (Basalt reports 99.93 % for its draft screen).
+// --layer-steps K: the same prefill as one Forward::run and as K-layer steps on separate state/KV
+// harnesses. The stepped composition -- begin_call, embed into a caller-owned residual, every layer's
+// Forward::layer, finish -- is what a layer-stepped prefill will run for resident experts, with a
+// workspace reset and a device synchronize at each engine-unit boundary; its logits must be the whole
+// call's bits.
+bool check_layer_steps(const q4::execution::Parameters& parameters, DeviceContext& device,
+                       q4::NgramVolume& volume, const std::vector<std::int32_t>& tokens,
+                       std::int32_t context, KvCacheStorage kv, std::int32_t layers_per_step) {
+    const auto& c    = parameters.model.config().text;
+    const auto n     = static_cast<std::int32_t>(tokens.size());
+    const auto vocab = static_cast<std::size_t>(c.vocab_size);
+    if (layers_per_step <= 0 || static_cast<std::uint32_t>(layers_per_step) > c.num_hidden_layers) {
+        throw std::invalid_argument("--layer-steps must be in [1, hidden layers]");
+    }
+    // One discarded call so the timings below are warm: the first call of a fresh process pays the
+    // kernels' first-use cost (about 1.7 s on the GB10 artifact), not the stepping.
+    Harness warmup(parameters, device, context, n, 1, kv);
+    auto warm_call = make_call(c, volume, {tokens}, 0, n, {0}, {0});
+    DeviceBuffer warm_backing(vocab * sizeof(float));
+    Tensor warm_logits(warm_backing.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
+    run_call(warmup, device, warm_call.batch, warm_logits);
+    device.synchronize();
+    std::printf("layer steps: warm-up call done\n");
+    Harness whole(parameters, device, context, n, 1, kv);
+    Harness stepped(parameters, device, context, n, 1, kv);
+    auto call_whole   = make_call(c, volume, {tokens}, 0, n, {0}, {0});
+    auto call_stepped = make_call(c, volume, {tokens}, 0, n, {0}, {0});
+    DeviceBuffer backing_whole(vocab * sizeof(float)), backing_stepped(vocab * sizeof(float));
+    Tensor whole_logits(backing_whole.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
+    Tensor stepped_logits(backing_stepped.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
+    const auto t0 = std::chrono::steady_clock::now();
+    run_call(whole, device, call_whole.batch, whole_logits);
+    device.synchronize();
+    const double whole_seconds = seconds_since(t0);
+    const auto t1 = std::chrono::steady_clock::now();
+    run_call_steps(stepped, device, call_stepped.batch, stepped_logits, layers_per_step);
+    device.synchronize();
+    const double stepped_seconds = seconds_since(t1);
+    const auto a = to_float(backing_whole, vocab);
+    const auto b = to_float(backing_stepped, vocab);
+    std::size_t differing = 0;
+    double max_diff       = 0.0;
+    std::int32_t first_at = -1;
+    for (std::size_t v = 0; v < vocab; ++v) {
+        if (a[v] != b[v]) {
+            ++differing;
+            if (first_at < 0) { first_at = static_cast<std::int32_t>(v); }
+            max_diff = std::max(max_diff, std::abs(double(a[v]) - double(b[v])));
+        }
+    }
+    const auto top_whole   = top(a, 0, vocab, 1);
+    const auto top_stepped = top(b, 0, vocab, 1);
+    std::printf("prefill %d tokens: whole call %.1f ms, %d-layer steps %.1f ms; logits differing: %zu",
+                n, whole_seconds * 1e3, layers_per_step, stepped_seconds * 1e3, differing);
+    if (differing != 0) { std::printf(" (first at %d, max |diff| = %.6g)", first_at, max_diff); }
+    std::printf("; top-1 %d vs %d\n", top_whole.front(), top_stepped.front());
+    const bool ok = differing == 0 && top_whole == top_stepped;
+    std::printf(ok ? "layer-stepped prefill equals the whole call bit for bit\n"
+                   : "FAIL: layer-stepped prefill differs from the whole call\n");
+    return ok;
+}
+
 bool check_screened_heads(const q4::execution::Parameters& parameters, DeviceContext& device,
                           q4::NgramVolume& volume, const std::vector<std::int32_t>& tokens, std::int32_t context,
                           KvCacheStorage kv) {
@@ -818,6 +909,7 @@ int main(int argc, char** argv) {
         bool cpu_columns    = false;
         bool decode_widths  = false;
         bool screened_heads = false;
+        std::int32_t layer_steps = 0;
     };
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
@@ -884,6 +976,9 @@ int main(int argc, char** argv) {
             } else if (arg == "--dump-from") {
                 job.dump_from = std::stoi(value);
                 if (job.dump_from < 0) { throw std::invalid_argument("--dump-from must not be negative"); }
+            } else if (arg == "--layer-steps") {
+                job.layer_steps = std::stoi(value);
+                if (job.layer_steps <= 0) { throw std::invalid_argument("--layer-steps must be positive"); }
             } else if (arg == "--kv") {
                 job.kv = infernix::test::parse_kv_cache_storage(value);
             } else {
@@ -1009,6 +1104,10 @@ int main(int argc, char** argv) {
         }
         if (job.decode_widths) { return check_decode_widths(parameters, device, volume, tokens, context, job.kv) ? 0 : 1; }
         if (job.screened_heads) { return check_screened_heads(parameters, device, volume, tokens, context, job.kv) ? 0 : 1; }
+        if (job.layer_steps > 0) {
+            if (load.stream_experts) { throw std::invalid_argument("--layer-steps runs resident experts: not with --stream-experts"); }
+            return check_layer_steps(parameters, device, volume, tokens, context, job.kv, job.layer_steps) ? 0 : 1;
+        }
         Harness harness(parameters, device, context, n, 3, job.kv);
         DeviceBuffer logits(vocab * 2 * sizeof(float));
         print_memory("harness");

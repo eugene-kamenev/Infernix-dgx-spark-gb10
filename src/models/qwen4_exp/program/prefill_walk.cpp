@@ -88,8 +88,10 @@ std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     // span of streamed calls (as its own MoE group, walk_begin), so its experts are read from the span's ring
     // instead of being staged again right after it. It also puts a divergence inside that last call (a /v1/decide
     // fan-out's questions) inside a running span, where a sibling cannot coalesce (prefix_await_sibling). pp16413:
-    // IQ3_S +4.1 %, Dense8 +0.06 % (2026-10-28). A one-token last call stays its own call: as a walk chunk it
-    // gave run-dependent bits on the reproducible route (resume_width_real r 1008 L 1025; 2-116 tokens equal).
+    // IQ3_S +4.1 %, Dense8 +0.06 % (2026-10-28). A one-token last call stays its own call, so the span ends at a
+    // divergence one token before the prompt's end and a sibling coalesces there (test_decide_real's coalesce).
+    // (It once also gave wrong bits as a walk chunk, run as a decode call; streamed calls now run eagerly at any
+    // width, Forward::begin_call, candidates SA-12.)
     if (end + 1 == lane.calls.size() && lane.calls[end] - from >= kWalkJoinMinTokens &&
         total + (lane.calls[end] - from) <= kWalkMaxTokens) {
         total += lane.calls[end] - from;
@@ -118,6 +120,7 @@ std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
 void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     reset_l2_persist_for_prefill();
     const cudaStream_t s = device_.stream;
+    walk_abandon_taps(); // an earlier span's, left by a failure (none after a completed one)
     walk_                = LayerWalk{};
     walk_.lane           = index;
     walk_.first_call     = lane.next_call;
@@ -157,13 +160,20 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     walk_.mtp.assign(n, std::nullopt);
     walk_.vision.assign(n, std::nullopt);
     walk_.mtp_vision.assign(n, {});
-    walk_plan_taps(lane);
-    walk_dflash_frontier_ = lane.dflash_frontier;
-    walk_.host_slot = host_lanes_[0] = static_cast<std::int32_t>(index);
+    // The pinned image first (an allocation that fails under host RAM pressure), then the taps, which open staged
+    // captures: one that fails part-way gives back those it opened.
     if (walk_host_.size() < n * walk_.io_stride) {
         walk_host_     = PinnedHostBuffer(n * walk_.io_stride);
         walk_prefetch_ = WalkPrefetch{};
     }
+    try {
+        walk_plan_taps(lane);
+    } catch (...) {
+        walk_abandon_taps();
+        throw;
+    }
+    walk_dflash_frontier_ = lane.dflash_frontier;
+    walk_.host_slot = host_lanes_[0] = static_cast<std::int32_t>(index);
     walk_.active = true;
 
     auto* io        = static_cast<std::byte*>(io_device_.p);
@@ -448,22 +458,34 @@ void ProgramImpl::walk_plan_taps(Lane& lane) {
 }
 
 void ProgramImpl::walk_commit_taps(Lane& lane) {
-    for (LayerWalk::Tap& tap : walk_.taps) {
-        if (tap.staged == 0) { continue; }
-        // The blocks up to the tap first, as after its chunk-major call (its anchor is the last).
-        prefix_publish(lane, tap.frontier);
-        const std::uint64_t staged = std::exchange(tap.staged, 0);
-        if (lane.prefix.path.size() < tap.frontier / kBlock) {
-            prefix_->abandon_staged_capture(staged);
-            continue;
+    try {
+        for (LayerWalk::Tap& tap : walk_.taps) {
+            if (tap.staged == 0) { continue; }
+            // The blocks up to the tap first, as after its chunk-major call (its anchor is the last).
+            prefix_publish(lane, tap.frontier);
+            if (lane.prefix.path.size() < tap.frontier / kBlock) {
+                prefix_->abandon_staged_capture(std::exchange(tap.staged, 0));
+                continue;
+            }
+            // Every cell up to the span's end is written (the prompt continues past each inner chunk).
+            prefix::PrefixCache::Capture capture =
+                prefix_capture_at(lane, tap.frontier, tap.kind, false, lane.mtp_live);
+            // Its DFlash2 ring was copied during the span, before the span's context reached the ring.
+            capture.meta.draft_frontier = std::min(capture.meta.draft_frontier, walk_dflash_frontier_);
+            const std::uint64_t id      = capture.id;
+            // The staged image is the capture's from here (commit_staged_capture returns it on its own failure).
+            prefix_->commit_staged_capture(std::exchange(tap.staged, 0), std::move(capture));
+            prefix_captured(lane, id, tap.frontier);
         }
-        // Every cell up to the span's end is written (the prompt continues past each inner chunk).
-        prefix::PrefixCache::Capture capture = prefix_capture_at(lane, tap.frontier, tap.kind, false, lane.mtp_live);
-        // Its DFlash2 ring was copied during the span, before the span's context reached the ring.
-        capture.meta.draft_frontier = std::min(capture.meta.draft_frontier, walk_dflash_frontier_);
-        const std::uint64_t id               = capture.id;
-        prefix_->commit_staged_capture(staged, std::move(capture));
-        prefix_captured(lane, id, tap.frontier);
+    } catch (...) {
+        walk_abandon_taps();
+        throw;
+    }
+}
+
+void ProgramImpl::walk_abandon_taps() noexcept {
+    for (LayerWalk::Tap& tap : walk_.taps) {
+        if (tap.staged != 0) { prefix_->abandon_staged_capture(std::exchange(tap.staged, 0)); }
     }
 }
 
@@ -586,14 +608,16 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
 }
 
 void ProgramImpl::walk_abandon() noexcept {
-    if (!walk_.active) { return; }
+    if (!walk_.active) {
+        walk_abandon_taps(); // a span that failed before it began or while it committed its taps
+        return;
+    }
     try {
         device_.synchronize();
     } catch (...) {}
+    // The walk's copies of layers it never reached are still landing in the ring: the ring goes back after them.
     expert_stream_->end();
-    for (const LayerWalk::Tap& tap : walk_.taps) {
-        if (tap.staged != 0) { prefix_->abandon_staged_capture(tap.staged); }
-    }
+    walk_abandon_taps();
     walk_          = LayerWalk{};
     walk_prefetch_ = WalkPrefetch{};
 }

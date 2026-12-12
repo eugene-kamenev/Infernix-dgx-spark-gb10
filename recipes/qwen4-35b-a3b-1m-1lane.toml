@@ -1,0 +1,44 @@
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16, one session at the full native 1,048,576-token window (2^20).
+# Unlike the Qwen3.8 1M recipe this needs no YaRN: max_position_embeddings is already 1,048,576.
+# The model keeps KV only for its 10 full-attention layers (the other 30 are linear attention with a
+# fixed-size state), so the whole window fits even at BF16; INT8 KV keeps more memory for prefill and
+# the draft. Prefilling a full window is
+# still minutes of work: size client timeouts accordingly. kv-capacity = "auto" sizes the pool to the
+# window. The routed experts use NVIDIA-calibrated 4-bit activations (A4).
+reasoning-effort = "high"
+# Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
+# block): without this the call reaches the client as text and the tool loop stalls.
+tolerant-tool-calls = true
+# The Qwen4-35B-A3B model card's thinking-mode sampling, what a request that sets none runs
+# at (this recipe's reasoning-effort is high): temperature 1.0, top_p 0.95, top_k 20,
+# min_p 0, presence_penalty 0. The exact recipe's reproducible route keeps the client's own.
+temperature = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0.0
+presence-penalty = 0.0
+# Routed experts on NVIDIA-calibrated 4-bit activations: measured +7.1% decode (c4), +9.0% (c1)
+# and +11.4% prefill on the GB10, at +0.77% perplexity (4.81811 vs 4.78139 on
+# ninfer-ppl-1m-v1 quick) and bits that differ from A16 — see the quality gate for scored work.
+expert-a4-activations = true
+# DRY penalizes repeated continuations (verified column-by-column during speculative decoding too).
+dry-multiplier = 0.8
+dry-allowed-length = 3
+dry-penalty-last-n = 64
+# Stop the answer when it degenerates into a repetition loop ("Let me run it. Executing."
+# repeated) instead of burning the whole token budget to the cap: checked every 256 tokens.
+content-guard = "stop"
+vision = true
+max-context = 1048576
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 65536
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "ram"
+host-context-mib = 4096

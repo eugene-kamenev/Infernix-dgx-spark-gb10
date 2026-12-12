@@ -23,6 +23,8 @@
 #   --max-context N       Max context length (default: 262144)
 #   --max-concurrency N   Max concurrency (default: 8)
 #   --reasoning-effort E  Default template reasoning effort: xhigh, high, low, off (default: high)
+#   --dry                 Enable DRY repetition penalty defaults
+#                         (--dry-multiplier 0.8 --dry-allowed-length 3 --dry-penalty-last-n 64)
 #   -h, --help            Show this help message and exit
 #
 # Environment overrides:
@@ -79,10 +81,15 @@ EXPERT_A4_SET="${EXPERT_A4+1}"
 EXPERT_A4="${EXPERT_A4:-}"
 INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.10}"
 INFERNIX_TMP_NGRAM_PARALLEL_GATHER=1
+DRY="${DRY:-0}"
 
 # Parse options
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --dry)
+            DRY=1
+            shift
+            ;;
         --variant)
             MODEL_VARIANT="$2"
             shift 2
@@ -127,7 +134,7 @@ if [[ -z "${MODEL_PATH}" ]]; then
         fastq-rht16)
             MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
             MODEL_PATH="${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix"
-            if [[ -z "${EXPERT_A4_SET}" ]]; then EXPERT_A4=1; fi
+            if [[ -z "${EXPERT_A4_SET}" ]]; then EXPERT_A4=0; fi
             ;;
         rht16-all)
             MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-RHT16-All-Infernix"
@@ -210,6 +217,7 @@ echo " Reasoning Effort: ${REASONING_EFFORT}"
 echo " Expert Tail-Skip: ${EXPERT_TAIL_SKIP}"
 echo " Expert A4 Act   : ${EXPERT_A4}"
 echo " Draft Prune Tau : ${INFERNIX_DRAFT_EXPERT_PRUNE}"
+echo " DRY Penalty     : $([[ "${DRY}" == "1" ]] && echo 'on (0.8 / len 3 / last 64)' || echo off)"
 echo "========================================================================================"
 echo
 
@@ -233,6 +241,12 @@ fi
 VISION_ARGS=()
 if [[ "${VISION}" == "1" ]]; then
     VISION_ARGS=(--vision)
+fi
+
+# DRY is off unless --dry (or DRY=1) is set: the server default dry-multiplier is 0.
+DRY_ARGS=()
+if [[ "${DRY}" == "1" ]]; then
+    DRY_ARGS=(--dry-multiplier 0.8 --dry-allowed-length 3 --dry-penalty-last-n 64)
 fi
 
 THINKING_ARGS=()
@@ -300,6 +314,8 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --top-p 0.95 \
     --top-k 20 \
     --lm-head-draft \
+    "${DRY_ARGS[@]}" \
+    --decode-share 0.5 \
     --prefill-chunk "${PREFILL_CHUNK}" \
     --kv-capacity "${KV_CAPACITY}" \
     --default-max-tokens 65536 \

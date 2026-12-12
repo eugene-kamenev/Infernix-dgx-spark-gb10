@@ -1455,3 +1455,52 @@ interpret a local measurement.
 
 Raw reports and profiler captures remain local under `profiles/bench`, `profiles/ncu`, and
 `profiles/nsys`.
+
+## External deterministic suite
+
+`./bench/run_external_suite.sh` runs third-party benchmarks against a **running** server instead
+of the in-tree harness, so a result is comparable outside this repository:
+
+- **lm-evaluation-harness** (`lm_eval`) with the `local-chat-completions` backend — the verifiable
+  tasks (`ifeval`, `gsm8k`, optionally `humaneval`) scored by code, never by an LLM judge;
+- **BFCL** (`--with-bfcl`) — the Berkeley function-calling categories scored by AST, through the
+  same OpenAI-compatible route;
+- every task runs **twice** and the sampled responses are compared byte-for-byte.
+
+```bash
+# The server must run with --reproducible --no-prefix-reuse: the reproducible route fixes the
+# computation, and disabling the prefix cache keeps a repeated request on the same path.
+./presets/qwen4-35b-a3b-1m-1lane.sh --reproducible --no-prefix-reuse
+./bench/run_external_suite.sh /tmp/external_suite --tasks ifeval --limit 10
+
+# The full tasks and the BFCL arm:
+./bench/run_external_suite.sh /tmp/external_suite --tasks ifeval,gsm8k --full --with-bfcl
+```
+
+The requests are greedy (`--gen_kwargs temperature=0.0`) and seeded: a temperature above zero
+samples randomly per request and makes the suite non-deterministic even on the `--reproducible`
+route, which fixes the computation, not the sampling. The script fails when the two runs' responses
+differ.
+
+The **prefix cache** is the other source of variance: the first run populates it and the second
+hits it, reusing the stored (quantized) K/V, which can shift the bits near an argmax tie. Start the
+server with `--no-prefix-reuse` (plus an explicit `--kv-capacity` and without `--host-context-mib`,
+which the recipe's prefix cache owns), or let the script restart it between the runs:
+
+```bash
+INFERNIX_SERVER_RESTART_CMD='pkill -f apps/infernix-serve; nohup ./presets/qwen4-35b-a3b-1m-1lane.sh --reproducible >/tmp/restart.log 2>&1 &' \
+  ./bench/run_external_suite.sh /tmp/external_suite --tasks ifeval --limit 10
+```
+
+The `--reproducible` server starts every request from the same state, so a suite run is also
+prefix-cache independent. The harness lives in its own environment:
+
+```bash
+python3 -m venv /tmp/lm-eval-venv
+/tmp/lm-eval-venv/bin/pip install "lm_eval[api,ifeval]"
+# the BFCL: /tmp/lm-eval-venv/bin/pip install bfcl-eval
+```
+
+Set `LM_EVAL`, `INFERNIX_SERVER_URL`, `INFERNIX_SERVER_MODEL`, and for the BFCL arm
+`LOCAL_SERVER_ENDPOINT`/`LOCAL_SERVER_PORT`. Reports land in `<out>/run1/results_*.json`; commit or
+diff the aggregate as the golden for a release.

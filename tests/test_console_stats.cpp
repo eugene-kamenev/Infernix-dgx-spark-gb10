@@ -68,6 +68,13 @@ int main() {
     failures += check(sample.speculative_backend == infernix::SpeculativeBackend::DFlash2,
                       "a request with model drafts must name its drafter");
 
+    // A response that continued after server-side tools: the decode rate covers each generation's tokens
+    // minus one, not the summed tokens minus one.
+    GenerationOutcome merged       = outcome(100, 0, 6, 0.05, 0.01, 0.08);
+    merged.merged_output_intervals = 4;
+    failures += check(make_console_request_sample(merged).decode_tokens == 4,
+                      "a merged response's decode tokens must count each generation's intervals");
+
     GenerationOutcome ngram_only                = outcome(10, 0, 5, 0.1, 0.01, 0.1);
     ngram_only.speculative.backend              = infernix::SpeculativeBackend::Mtp;
     ngram_only.speculative.rounds               = 2;

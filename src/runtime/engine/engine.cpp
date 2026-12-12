@@ -743,6 +743,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
+    if (runtime::dry_active(resolved_sampling) && !impl_->qwen4) {
+        throw std::invalid_argument("DRY sampling requires a Qwen4Exp model");
+    }
     const auto in_domain = [&](TokenId id) {
         return id >= 0 && static_cast<std::uint64_t>(id) < impl_->model_metadata.vocab_size;
     };
@@ -767,6 +770,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {
+        // Answered here without the core, but only by an Engine that would accept the request: after stop() or a
+        // failure a zero-token request is refused as Unavailable like any other.
+        if (!is_available()) { throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable"); }
         struct ImmediateSubmission {
             GenerationResult result;
             OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;

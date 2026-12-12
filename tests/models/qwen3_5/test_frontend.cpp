@@ -3248,6 +3248,32 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
                               session.thinking_stats().loop_detected && !session.thinking_stats().applied,
                           "Conclude without room for the control did not stop");
     }
+    // The content guard: after the thinking closes, a dash run in the answer is stopped. The
+    // periodic window (2,048 characters) is above the observed 1,344-dash run, so the trailing-run
+    // measure is what fires.
+    {
+        auto session = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {},
+            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
+        std::vector<infernix::TokenId> tokens = fixture_tokens("Reasoning.\n");
+        tokens.push_back(kFixtureThinkCloseToken);
+        const std::vector<infernix::TokenId> dashes = fixture_tokenizer().encode(std::string(3000, '-'));
+        tokens.insert(tokens.end(), dashes.begin(), dashes.end());
+        const auto decision = run(session, tokens, 1'000'000);
+        failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit,
+                          "content guard did not stop a dash run");
+        auto tool = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {},
+            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
+        auto call = fixture_tokens("Reasoning.\n");
+        call.push_back(kFixtureThinkCloseToken);
+        call.push_back(kFixtureToolCallToken);
+        const auto argument = fixture_tokens("\n<function=write>\n<parameter=text>\n");
+        call.insert(call.end(), argument.begin(), argument.end());
+        call.insert(call.end(), dashes.begin(), dashes.end());
+        failures += check(!run(tool, call, 1'000'000).finished(),
+                          "answer guard truncated a tool argument");
+    }
     return failures;
 }
 

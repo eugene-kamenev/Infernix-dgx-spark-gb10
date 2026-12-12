@@ -2522,6 +2522,150 @@ int compact_tree_case() {
     return failures;
 }
 
+int dry_tree_column_indexing_case() {
+    int failures          = 0;
+    constexpr int n       = 4;
+    constexpr int k       = n - 1;
+    constexpr int batch   = 2;
+    constexpr int cap     = 64;
+    const float neg_inf   = -std::numeric_limits<float>::infinity();
+    const ops::SpeculativeTreeRow row_tree = host_row({-1, 0, 0, 1}, 2, true);
+    const std::vector<ops::SpeculativeTreeRow> trees(batch, row_tree);
+    auto d_tree_rows = upload_rows(trees);
+
+    const auto pack_dry = [](const std::vector<std::vector<std::pair<std::int32_t, float>>>& cols) {
+        std::vector<std::int32_t> words(cols.size(), 0);
+        for (std::size_t c = 0; c < cols.size(); ++c) {
+            words[c] = static_cast<std::int32_t>(words.size());
+            words.push_back(static_cast<std::int32_t>(cols[c].size()));
+            for (const auto& [tok, amt] : cols[c]) { words.push_back(tok); }
+            for (const auto& [tok, amt] : cols[c]) {
+                (void)tok;
+                std::int32_t bits = 0;
+                std::memcpy(&bits, &amt, sizeof(float));
+                words.push_back(bits);
+            }
+        }
+        return words;
+    };
+
+    constexpr std::int32_t kDraftMain = 10;
+    constexpr std::int32_t kDraftSide = 11;
+    constexpr std::int32_t kDraftLeaf = 12;
+    constexpr std::int32_t kBadTok    = 20;
+    constexpr std::int32_t kWinCol1   = 21;
+    constexpr std::int32_t kWinCol2   = 22;
+
+    // Sibling nodes 1 and 2 share overlay_len == 1, so only explicit node column indexing distinguishes
+    // off[1] from off[2]. Row 0 traverses node 1 (DRY at off[1] flips kBadTok -> kWinCol1).
+    // Row 1 traverses node 2 (DRY at off[2] flips kBadTok -> kWinCol2; off[1] is empty).
+    const std::vector<std::int32_t> dry_r0 = pack_dry({{}, {{kBadTok, 10.0F}}, {}, {}});
+    const std::vector<std::int32_t> dry_r1 = pack_dry({{}, {}, {{kBadTok, 10.0F}}, {}});
+    DeviceBuffer d_dry0 = to_device(dry_r0), d_dry1 = to_device(dry_r1);
+
+    std::vector<std::uint16_t> bf16_logits(static_cast<std::size_t>(kPhysicalRows) * n * batch,
+                                           f32_to_bf16(-30.0F));
+    std::vector<std::int32_t> compact_ids(static_cast<std::size_t>(cap) * n * batch, 0);
+    std::vector<float> compact_logits(static_cast<std::size_t>(cap) * n * batch, neg_inf);
+    std::vector<std::int32_t> compact_counts(static_cast<std::size_t>(n) * batch, 4);
+    auto set_col = [&](int b, int c, const std::vector<std::pair<std::int32_t, float>>& entries) {
+        const int col_idx = b * n + c;
+        compact_counts[col_idx] = static_cast<std::int32_t>(entries.size());
+        for (std::size_t j = 0; j < entries.size(); ++j) {
+            const int id = entries[j].first;
+            const float val = bf16_to_f32(f32_to_bf16(entries[j].second));
+            compact_ids[col_idx * cap + static_cast<int>(j)]    = id;
+            compact_logits[col_idx * cap + static_cast<int>(j)] = val;
+            bf16_logits[static_cast<std::size_t>(col_idx) * kPhysicalRows + id] = f32_to_bf16(val);
+        }
+    };
+    // Row 0: col 0 picks kDraftMain (enters node 1); col 1 has kBadTok (6.0) > kWinCol1 (4.0).
+    set_col(0, 0, {{kDraftMain, 6.0F}, {kDraftSide, 1.0F}});
+    set_col(0, 1, {{kBadTok, 6.0F}, {kWinCol1, 4.0F}});
+    set_col(0, 2, {{kBadTok, 6.0F}, {kWinCol2, 4.0F}});
+    set_col(0, 3, {{kWinCol1, 5.0F}});
+    // Row 1: col 0 picks kDraftSide (enters node 2, overlay_len == 1, col == 2); col 2 has kBadTok > kWinCol2.
+    set_col(1, 0, {{kDraftSide, 6.0F}, {kDraftMain, 1.0F}});
+    set_col(1, 1, {{kBadTok, 6.0F}, {kWinCol1, 4.0F}});
+    set_col(1, 2, {{kBadTok, 6.0F}, {kWinCol2, 4.0F}});
+    set_col(1, 3, {{kWinCol2, 5.0F}});
+
+    std::vector<std::int32_t> drafts{kDraftMain, kDraftSide, kDraftLeaf,
+                                     kDraftMain, kDraftSide, kDraftLeaf};
+    std::vector<std::int32_t> extents{k, k};
+    std::vector<std::int32_t> lengths{50, 80};
+    std::vector<std::int32_t> anchors{1, 2};
+    std::vector<std::int32_t> targets(static_cast<std::size_t>(n) * batch, 0);
+    std::vector<std::int32_t> cand_ids(static_cast<std::size_t>(kCandidates) * k * batch, 0);
+    std::vector<float> q(static_cast<std::size_t>(kCandidates) * k * batch, 0.0F);
+    for (int bc = 0; bc < k * batch; ++bc) {
+        for (int s = 0; s < kCandidates; ++s) { cand_ids[bc * kCandidates + s] = 30 + s; }
+        q[bc * kCandidates] = 1.0F;
+    }
+
+    for (const bool gumbel : {false, true}) {
+        std::vector<ops::SamplingConfig> cfgs(batch);
+        for (int b = 0; b < batch; ++b) {
+            cfgs[b].seed             = 1234U + b;
+            cfgs[b].dry              = static_cast<const std::int32_t*>(b == 0 ? d_dry0.p : d_dry1.p);
+            cfgs[b].dry_multi_column = 1;
+            cfgs[b].dry_multiplier   = 0.8F;
+            if (gumbel) {
+                cfgs[b].temperature = 0.01F;
+                cfgs[b].top_k       = 4;
+                cfgs[b].top_p       = 1.0F;
+                cfgs[b].gumbel_max  = true;
+            }
+        }
+        AcceptBuffers full_b(n, batch), cmp_b(n, batch);
+        const auto init_accept = [&](AcceptBuffers& buf) {
+            write_logits(buf.logits, bf16_logits);
+            write_buffer(buf.targets, targets);
+            write_buffer(buf.drafts, drafts);
+            write_buffer(buf.candidates, cand_ids);
+            write_buffer(buf.q, q);
+            write_buffer(buf.extents, extents);
+            write_buffer(buf.lengths, lengths);
+            write_buffer(buf.anchors, anchors);
+            write_buffer(buf.configs, cfgs);
+            buf.licensed.fill(0xff);
+            buf.path.fill(0xff);
+            buf.branch.fill(0xee);
+        };
+        init_accept(full_b);
+        init_accept(cmp_b);
+        DeviceBuffer d_cids = to_device(compact_ids), d_clog = to_device(compact_logits),
+                     d_ccnt = to_device(compact_counts);
+        GuardedDeviceBuffer ws(
+            ops::speculative_accept_sparse_tree_workspace_capacity_bytes(kTokenDomain, n, batch, batch));
+        run_tree_accept(full_b, d_tree_rows, ws, nullptr);
+        {
+            Tensor cl = cmp_b.t_lengths(), ca = cmp_b.t_anchors(), clic = cmp_b.t_licensed(),
+                   ccnt = cmp_b.t_counts(), cacc = cmp_b.t_accepted(), cpath = cmp_b.t_path(),
+                   cbr = cmp_b.t_branch();
+            ops::speculative_accept_compact_sparse_tree(
+                Tensor(d_cids.p, DType::I32, {cap, n, batch}),
+                Tensor(d_clog.p, DType::FP32, {cap, n, batch}),
+                Tensor(d_ccnt.p, DType::I32, {n, batch}), cmp_b.t_drafts(),
+                cmp_b.t_candidates(), cmp_b.t_q(), cmp_b.t_extents(), rows_tensor(d_tree_rows, batch),
+                cl, ca, clic, ccnt, cacc, cpath, cbr, kTokenDomain, cmp_b.t_configs(), nullptr,
+                {.update_token_counts = false});
+        }
+        cuda_synchronize();
+
+        const auto out_f = read_outputs(full_b);
+        const auto out_c = read_outputs(cmp_b);
+        const std::string tag = std::string("dry tree sibling col gumbel=") + (gumbel ? "1" : "0");
+        failures += verify_exact((tag + " licensed full vs compact").c_str(), out_c.licensed, out_f.licensed);
+        failures += verify_exact((tag + " path full vs compact").c_str(), out_c.path, out_f.path);
+        failures += verify_exact((tag + " expected licensed").c_str(), out_f.licensed,
+                                 {kDraftMain, kWinCol1, 0, 0, kDraftSide, kWinCol2, 0, 0});
+        failures += verify_exact((tag + " expected path").c_str(), out_f.path,
+                                 {0, 1, -1, -1, 0, 2, -1, -1});
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(speculative_tree) {
@@ -2538,6 +2682,7 @@ INFERNIX_OP_TEST(speculative_tree) {
             failures += chain_equivalence_case();
             for (int m = 1; m <= 4; ++m) failures += distribution_case(m);
             failures += compact_tree_case();
+            failures += dry_tree_column_indexing_case();
         } catch (const std::exception& error) {
             std::cerr << "speculative tree FP32 test threw: " << error.what() << '\n';
             return 1;
@@ -2563,6 +2708,7 @@ INFERNIX_OP_TEST(speculative_tree) {
         failures += chain_equivalence_case();
         for (int m = 1; m <= 4; ++m) failures += distribution_case(m);
         failures += compact_tree_case();
+        failures += dry_tree_column_indexing_case();
         failures += selector_case(16, 4);
         failures += selector_case(32, 8);
         failures += selector_case(24, 2);

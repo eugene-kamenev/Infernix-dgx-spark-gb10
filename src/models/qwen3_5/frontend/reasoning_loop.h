@@ -29,6 +29,10 @@ inline constexpr std::size_t kLoopHistoryWords    = 30000; // how far back passa
 inline constexpr double kLoopCoverage             = 0.15;  // coverage at which the guard fires
 inline constexpr std::size_t kLoopTailChars       = 2048;  // reasoning characters read at the end
 inline constexpr std::size_t kLoopTailPeriod      = 64;    // a period at most this long repeats
+// The content guard's run: that many consecutive identical bytes at the end of the answer (a run of
+// dashes/equals/whitespace, the way a degenerated answer trails off). Lower than the periodic
+// window because a content run is short in practice (the observed one was 1,344 dashes).
+inline constexpr std::size_t kContentRunChars = 256;
 
 // Appends the words of UTF-8 `bytes` to `words` as 64-bit hashes. A word is a run of letters, digits
 // and '_' (ASCII letters lower-cased); every other non-space character is a word of its own, so an
@@ -50,5 +54,9 @@ void append_tail(std::string_view bytes, std::string& tail);
 // characters repeated (Strata's #1753). The comparison is byte-exact where Strata folds case, which no loop
 // this catches depends on. False while fewer than kLoopTailChars characters have been emitted.
 [[nodiscard]] bool periodic_tail(std::string_view text);
+
+// The length of the trailing run of one byte (a UTF-8 character's last byte for a multi-byte one).
+// The content guard stops a reply whose answer ends in a long run of one character.
+[[nodiscard]] std::size_t trailing_run(std::string_view text) noexcept;
 
 } // namespace infernix::models::qwen3_5

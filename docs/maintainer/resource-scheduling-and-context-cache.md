@@ -147,16 +147,19 @@ runs. A binding's first step takes it only when the free pages alone hold it (an
 block, counted as restored); Replay and recovering requests keep one chunk
 ([model quality §6.7](model-quality.md#67-fast-path-registry)).
 
-A decode share (under A/B, the temporary switches `INFERNIX_TMP_DECODE_SHARE` = s in [0, 1],
-default 0, and `INFERNIX_TMP_DECODE_SHARE_MIN_TOKENS`, default 0, logged at startup) lets other
+A decode share (`EngineOptions::decode_share` = s in [0, 1], default 0; `infernix-serve
+--decode-share`, whose default is 0.5 when `--max-concurrency > 1` and 0 for one lane) lets other
 lanes' Control/Decode batches run for s times the wall time of each non-last ordinary prefill unit
-that leaves at least the threshold of its prompt while another lane waits to decode: the prefill
-turns of the following cycles yield until that time is spent (decode then gets s / (1 + s) of the
-wall time beside a long prompt). Replay and recovering requests never yield. Units stay whole, so
-the chunk grid and every output bit are unchanged. With Qwen3.8-Flash-Next,
-`INFERNIX_TMP_DECODE_SHARE_WALK_TOKENS` = N (default 0: off) also cuts each layer-walk step to
-about N tokens of one-call work while another lane decodes; a step boundary only changes when work
-is enqueued, not its bits.
+that leaves at least `EngineOptions::decode_share_min_remaining_tokens` of its prompt while another
+lane waits to decode: the prefill turns of the following cycles yield until that time is spent
+(decode then gets s / (1 + s) of the wall time beside a long prompt). Replay and recovering requests
+never yield. Units stay whole, so the chunk grid and every output bit are unchanged. GB10
+measurement (2026-11-23, a 22k-token prompt beside a resident decode stream): the default serve
+`0.5` cut the resident stream's maximum inter-token gap from 6.2 s to 3.45 s at +1.8 s TTFT; the same
+share with `--prefill-chunk 4096` reached 1.28 s at +3.6 s TTFT and -7 % prefill throughput, with
+bit-identical output. With Qwen3.8-Flash-Next, `INFERNIX_TMP_DECODE_SHARE_WALK_TOKENS` = N (default
+0: off) also cuts each layer-walk step to about N tokens of one-call work while another lane
+decodes; a step boundary only changes when work is enqueued, not its bits.
 
 The fresh queue keeps FIFO tickets, and each blocked request can be successfully bypassed by at most C
 younger requests (by arrival). Each scan checks the queue head, the oldest request whose allowance is

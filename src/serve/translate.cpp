@@ -453,6 +453,8 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
         // A token constraint owns every output step, so the guard's injected close has no room.
         if (request.token_constraint.empty()) { options.execution.thinking.loop = server.reasoning_loop; }
     }
+    // The content guard is not a thinking feature: an answer can run away with or without reasoning.
+    if (request.token_constraint.empty()) { options.execution.thinking.content_guard = server.content_guard; }
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                     = false;
     // Qwen's Automatic mode uses a lazy tool grammar even for loose parallel auto calls.

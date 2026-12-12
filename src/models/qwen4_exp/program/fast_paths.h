@@ -33,12 +33,23 @@ enum class DenseKernels : std::uint8_t { Bf16, Q8, Fp8Row, Nvfp4, Ggml, Mxfp8, M
 // What a Qwen3.8-Flash-Next fast path is qualified by (docs/maintainer/model-quality.md section 6):
 // the kernels it runs on (the dense family and whether the routed experts take 4-bit activations)
 // and the KV format. Approval follows the kernels (6.1): every artifact of a configuration shares it.
+// The model geometry, by its hidden width: Qwen3.8-Flash-Next's 2,560 and Qwen4-35B-A3B's 2,048. A geometry runs
+// its own kernel set (the 2,048-hidden MoE artifact's Q8/BF16 dense and routed experts), so a path certified on one
+// is not the other's.
+inline constexpr std::uint32_t kFlashNextHidden = 2560;
+inline constexpr std::uint32_t kQwen4MoeHidden  = 2048;
+
 struct FastPathConfiguration {
     DenseKernels dense = DenseKernels::Bf16;
     bool a4_experts    = false; // W4A4 experts (NVFP4 with activation scales), else 16-bit activations
     KvCacheStorage kv  = KvCacheStorage::Int8Group64;
+    std::uint32_t hidden = kFlashNextHidden; // the model geometry, by its hidden width
 
-    bool operator==(const FastPathConfiguration&) const = default;
+    // The qualifications stay per kernel configuration (dense family, expert precision, KV format); the geometry is
+    // read by a path that cares (mtp-rows, the 2,048-hidden Qwen4-35B-A3B's), not by the equality.
+    bool operator==(const FastPathConfiguration& other) const {
+        return dense == other.dense && a4_experts == other.a4_experts && kv == other.kv;
+    }
 };
 
 // For example "Q8 dense, 4-bit expert activations, int8 KV".

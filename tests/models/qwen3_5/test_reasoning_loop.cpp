@@ -171,6 +171,18 @@ int main() {
         expect(circular_cov >= kLoopCoverage,
                "circular thinking regression coverage " + std::to_string(circular_cov));
     }
+    // The content guard's trailing run: the observed content degeneration trailed 1,344 dashes,
+    // below the periodic window; a long run of one byte fires, ordinary text does not.
+    {
+        std::string dashes;
+        for (int i = 0; i < 1344; ++i) { dashes += '-'; }
+        expect(trailing_run(dashes) >= kContentRunChars, "1,344-dash run");
+        std::string equals;
+        for (int i = 0; i < 64; ++i) { equals += '='; }
+        expect(trailing_run(equals) < kContentRunChars, "a short ===== separator stays");
+        expect(trailing_run("") == 0, "empty run");
+        expect(trailing_run(varied(400)) == 1, "varied text's run is its last character");
+    }
     if (failures != 0) { return 1; }
     std::cout << "OK reasoning loop (varied " << novel << ", looping " << loop << ", recap " << recap << ")\n";
     return 0;

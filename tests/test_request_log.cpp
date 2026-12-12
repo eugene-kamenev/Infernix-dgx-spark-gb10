@@ -72,6 +72,8 @@ int main() {
     options.reasoning_effort               = infernix::ReasoningEffort::Medium;
     options.default_thinking_budget        = 512;
     options.sampling_overrides.temperature = 0.6F;
+    options.sampling_overrides.dry_multiplier = 0.0F;
+    options.sampling_overrides.dry_penalty_last_n = -1;
     options.startup_argv = {"infernix-serve", options.artifact_path, "--api-key", "<redacted>"};
 
     infernix::EngineOptions engine_options;
@@ -252,6 +254,13 @@ int main() {
                 0.6F &&
             server.at("sampling_defaults").at("server_overrides").at("top_p").is_null(),
         "server sampling overrides lost omission state");
+    const auto& defaults_log = server.at("sampling_defaults");
+    const auto& overrides = defaults_log.at("server_overrides");
+    failures += check(defaults_log.at("thinking").value("dry_base", -1.0F) == 1.75F &&
+                          overrides.value("dry_multiplier", -1.0F) == 0.0F &&
+                          overrides.value("dry_penalty_last_n", 0) == -1 &&
+                          overrides.contains("dry_allowed_length") && overrides.at("dry_allowed_length").is_null(),
+                      "DRY defaults or override omission state missing");
     failures += check(server.at("environment").at("gpu_name") == "NVIDIA GeForce RTX 5090",
                       "GPU name missing");
     failures +=
@@ -306,6 +315,8 @@ int main() {
     prepared.sampling.min_p                            = 0.0F;
     prepared.sampling.presence_penalty                 = 1.0F;
     prepared.sampling.frequency_penalty                = 0.0F;
+    prepared.sampling.dry_multiplier                   = 0.8F;
+    prepared.sampling.dry_penalty_last_n               = 64;
     prepared.sampling.seed                             = 7632647173703958409ULL;
     prepared.acquisition_seconds                       = 0.004;
     prepared.preparation.seconds                       = 0.12;
@@ -364,6 +375,11 @@ int main() {
                       "resolved preserve-thinking metadata missing");
     failures += check(started.at("request").at("sampling").at("seed") == 7632647173703958409ULL,
                       "resolved seed missing");
+    const auto& resolved = started.at("request").at("sampling");
+    failures += check(resolved.value("dry_multiplier", 0.0F) == 0.8F &&
+                          resolved.value("dry_penalty_last_n", 0) == 64 &&
+                          resolved.contains("dry_allowed_length") && resolved.contains("dry_base"),
+                      "resolved DRY parameters missing");
     failures += check(started.at("request").at("media_item_count") == 1 &&
                           started.at("preparation_seconds").at("acquisition") == 0.004 &&
                           started.at("preparation_seconds").at("media_preprocess_work") == 0.31 &&

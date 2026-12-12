@@ -71,6 +71,17 @@ int main() {
     snapshot.requests.push_back(
         make_metrics_json_request(41, context, outcome, 1000.123456));
 
+    // A response that continued after server-side tools: 6 tokens inside two generations (4 intervals)
+    // over 80 ms; the rate must divide by the intervals, not by the tokens minus one.
+    GenerationOutcome merged;
+    merged.prompt_tokens                       = 200;
+    merged.completion_tokens                   = 6;
+    merged.finish_reason                       = infernix::FinishReason::StopToken;
+    merged.timings.decode_share_seconds        = 0.08;
+    merged.timings.total_seconds               = 0.2;
+    merged.merged_output_intervals             = 4;
+    snapshot.requests.push_back(make_metrics_json_request(42, context, merged, 1000.123456));
+
     const std::string body = render_metrics_json(snapshot);
     const Json root        = Json::parse(body);
 
@@ -101,6 +112,9 @@ int main() {
     failures += check(row["duration_s"] == 1.75, "row duration");
     failures += check(row["drafts_offered"] == 80 && row["drafts_accepted"] == 60,
                       "row speculative counts");
+    failures += check(root["requests"][1]["decode_tok_s"] == 50.0 &&
+                          root["requests"][1]["output_tokens"] == 6,
+                      "a merged row's decode rate counts each generation's intervals");
 
     // The file may not grow a text field: this key set is the whole row contract.
     std::vector<std::string> keys;

@@ -466,7 +466,7 @@ int run_next_turn(const char* artifact, const char* ngram, bool reproducible) {
     options.max_context              = 16384;
     options.kv_capacity              = infernix::KvCapacityPolicy::explicit_capacity(16384 + 4096);
     options.fast_paths               = !reproducible;
-    options.fast_path_candidates.clear();
+    if (reproducible) { options.fast_path_candidates.clear(); }
     options.context_cache.hybrid.next_turn_prefill_quiet = std::chrono::milliseconds{20};
     const std::uint32_t grid = reproducible ? 16U : 1U;
     infernix::Engine engine(std::move(options));
@@ -474,16 +474,17 @@ int run_next_turn(const char* artifact, const char* ngram, bool reproducible) {
     const auto chat = [&](std::vector<infernix::ChatMessage> messages, std::uint32_t outputs, bool reuse) {
         infernix::PromptInput input;
         input.messages                  = std::move(messages);
-        input.options.enable_thinking   = false;
+        input.options.enable_thinking   = true;
         input.options.preserve_thinking = false;
         infernix::RequestOptions request    = greedy(outputs, reuse);
+        request.execution.thinking.budget   = 32;
         request.stop.include_model_defaults = true;
         return engine.generate(engine.prepare(std::move(input)), request);
     };
     const auto conversation = [](std::vector<infernix::ChatMessage> messages) {
         infernix::PromptInput input;
         input.messages                  = std::move(messages);
-        input.options.enable_thinking   = false;
+        input.options.enable_thinking   = true;
         input.options.preserve_thinking = false;
         return input;
     };
@@ -505,9 +506,11 @@ int run_next_turn(const char* artifact, const char* ngram, bool reproducible) {
         message(infernix::ChatRole::System, rules_text()),
         message(infernix::ChatRole::User, user_context() + "Explain in detail, in at least 150 words, how to "
                                                            "plan the shelves for colours 1 to 4.")};
-    const infernix::GenerationResult first = chat(turn1, 160, true);
+    const infernix::GenerationResult first = chat(turn1, 192, true);
     std::vector<infernix::ChatMessage> history = turn1;
-    history.push_back(message(infernix::ChatRole::Assistant, first.content));
+    infernix::ChatMessage reply = message(infernix::ChatRole::Assistant, first.content);
+    reply.reasoning_content     = first.reasoning;
+    history.push_back(std::move(reply));
     std::vector<infernix::ChatMessage> turn2 = history;
     turn2.push_back(message(infernix::ChatRole::User, "Now say it in one sentence."));
     infernix::PromptInput rendered  = conversation(history);
@@ -519,11 +522,15 @@ int run_next_turn(const char* artifact, const char* ngram, bool reproducible) {
     if (!ended(idle)) { return check(false, "the next-turn pass ended within two minutes"); }
     const infernix::RuntimeStats passed = engine.runtime_stats();
     const infernix::GenerationResult second = chat(turn2, 24, true);
-    std::printf("        reply %zu tokens, history %u tokens; turn 2 reused %u of %u; the pass computed %llu tokens\n",
-                first.generated_token_ids.size(), pass_tokens, second.reused_prompt_tokens, second.prompt.prompt_tokens,
-                static_cast<unsigned long long>(passed.next_turn_prefill_tokens - idle.next_turn_prefill_tokens));
+    const std::uint64_t pass_computed = passed.next_turn_prefill_tokens - idle.next_turn_prefill_tokens;
+    std::printf("        reply %zu tokens (%u reasoning), history %u tokens; turn 2 reused %u of %u; the pass computed %llu tokens\n",
+                first.generated_token_ids.size(), first.reasoning_tokens, pass_tokens, second.reused_prompt_tokens,
+                second.prompt.prompt_tokens, static_cast<unsigned long long>(pass_computed));
     failures += check(passed.next_turn_prefills_completed == idle.next_turn_prefills_completed + 1,
                       "the next-turn pass ran to its end");
+    failures += check(pass_computed > 0 && pass_computed < pass_tokens,
+                      "the next-turn pass reused turn 1's cached prefix (" + std::to_string(pass_computed) +
+                          " of " + std::to_string(pass_tokens) + " tokens computed)");
     failures += check(second.reused_prompt_tokens >= expected && second.reused_prompt_tokens < second.prompt.prompt_tokens,
                       "turn 2 resumes at the pass's history end (expected at least " + std::to_string(expected) + ")");
     const infernix::GenerationResult uncached = chat(turn2, 24, false);

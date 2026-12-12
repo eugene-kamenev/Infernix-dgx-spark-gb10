@@ -37,6 +37,8 @@ from .sources.modelopt import (
 )
 from .sources.safetensors import SafetensorsSource, tensor_source
 
+_BANK_CHUNK = 32  # experts encoded per step; matches tools/convert/expert_banks.py
+
 ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",

@@ -45,6 +45,20 @@ struct SamplingConfig {
     float frequency_penalty    = 0.0f;
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
+    // DRY (llama.cpp's sequence-aware repetition penalty): a device buffer a step's host fills with
+    // [int32 count, int32 token * count, float amount * count] (when dry_multi_column == 0), or
+    // [int32 off[0..cols-1], col0_data..., col1_data..., ...] (when dry_multi_column != 0, indexed
+    // by verification column / tree-node index `col`, where each column at dry + off[col] uses
+    // the single-column format), or null. The Op subtracts each listed token's amount before
+    // truncation.
+    const std::int32_t* dry     = nullptr;
+    std::int32_t dry_multi_column = 0;
+    // The host-side DRY parameters (off when dry_multiplier <= 0): the program computes the dry list
+    // with these and the token history each step.
+    float dry_multiplier            = 0.0f;
+    float dry_base                  = 1.75f;
+    std::int32_t dry_allowed_length = 2;
+    std::int32_t dry_penalty_last_n = -1;
     SamplingMask mask;
     // Optional device-addressable I32 (pinned host memory serves under UVA), or null: the Op sets
     // it to 1 when the row's selection has no finite value, and never clears it. See sample().

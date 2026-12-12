@@ -911,6 +911,23 @@ constexpr std::array kQualified{
     Qualification{FastPath::ExpertA4OmmaNarrow, {DenseKernels::Mxfp6, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::ExpertA4OmmaNarrow, {DenseKernels::Mxfp6, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::ExpertA4OmmaNarrow, {DenseKernels::Mxfp6, true, KvCacheStorage::Q4KeyVq2Value}},
+
+    // Qwen4-35B-A3B's MTP rounds of two or more rows (mtp-rows): registered by the owner's request-coupling rule,
+    // as dflash2-pairs was; the shared chain length couples the rows.
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
 };
 
 const char* dense_name(DenseKernels dense) {
@@ -974,7 +991,8 @@ FastPathConfiguration fast_path_configuration(const execution::Parameters& param
                                               const EngineOptions& options) {
     FastPathConfiguration out{.dense      = DenseKernels::Bf16,
                               .a4_experts = !parameters.model.config().text.moe.a16_experts,
-                              .kv         = options.kv_cache};
+                              .kv         = options.kv_cache,
+                              .hidden     = static_cast<std::uint32_t>(parameters.model.config().text.hidden_size)};
     // The dense layers share one kernel family; the GDN q/k/v/z projection is the one the fast
     // routes serve.
     for (const execution::BlockParameters& block : parameters.layers) {
@@ -989,8 +1007,10 @@ FastPathConfiguration fast_path_configuration(const execution::Parameters& param
 FastPathConfiguration fast_path_configuration(const artifact::Directory& directory, const models::LoadOptions& load,
                                               KvCacheStorage kv) {
     const Config config = parse_config(directory, load);
-    FastPathConfiguration out{
-        .dense = DenseKernels::Bf16, .a4_experts = !config.text.moe.a16_experts, .kv = kv};
+    FastPathConfiguration out{.dense      = DenseKernels::Bf16,
+                              .a4_experts = !config.text.moe.a16_experts,
+                              .kv         = kv,
+                              .hidden     = static_cast<std::uint32_t>(config.text.hidden_size)};
     for (std::uint32_t i = 0; i < config.text.num_hidden_layers; ++i) {
         if (config.text.layer_types[i] != MixerKind::Gdn) { continue; }
         const auto found = directory.bindings.find("text/layers/" + std::to_string(i) + "/gdn/query");
@@ -1012,6 +1032,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The same two-row rounds with the DFlash2 drafter: its own entry, since a configuration's
     // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it.
     case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
+    // Qwen4-35B-A3B's MTP rounds of two or more rows: the 2,048-hidden geometry with the bundled MTP drafter and
+    // more than one resident lane (a round of one row is plain decode).
+    case FastPath::MtpRows:
+        return configuration.hidden == kQwen4MoeHidden && options.speculative.backend == SpeculativeBackend::Mtp &&
+               options.max_concurrency > 1;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
     case FastPath::BatchedDecode:
@@ -1135,7 +1160,8 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     // --fast-path gdn-f16-accumulate.
     if (path == FastPath::GdnF16Accumulate) { return false; }
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
-        return entry.path == path && entry.configuration == configuration;
+         return entry.path == path && entry.configuration == configuration &&
+             (path != FastPath::MtpRows || entry.configuration.hidden == configuration.hidden);
     });
 }
 
@@ -1152,7 +1178,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
-        return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs ||
+        return path == FastPath::AdaptiveSpeculation || path == FastPath::MtpRows || path == FastPath::DFlash2Pairs ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
                path == FastPath::ExpertA4ResidualDecode || path == FastPath::ExpertA4OmmaNarrow ||

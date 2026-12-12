@@ -26,6 +26,8 @@
 #   --max-context N     Max context length (default: 262144)
 #   --max-concurrency N Max concurrency (default: 4)
 #   --reasoning-effort E  Default template reasoning effort (default: medium)
+#   --dry               Enable DRY repetition penalty defaults
+#                       (--dry-multiplier 0.8 --dry-allowed-length 3 --dry-penalty-last-n 64)
 #   -h, --help          Show this help message and exit
 #
 # Environment overrides:
@@ -73,10 +75,15 @@ EXPERT_TAIL_SKIP="${EXPERT_TAIL_SKIP:-0}"
 INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.10}"
 INFERNIX_TMP_NGRAM_PARALLEL_GATHER=1
 VISION_DEFAULT=1
+DRY="${DRY:-0}"
 
 # Parse options
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --dry)
+            DRY=1
+            shift
+            ;;
         --port)
             PORT="$2"
             shift 2
@@ -201,6 +208,7 @@ echo " Max Concurrency : ${MAX_CONCURRENCY}"
 echo " Speculative     : ${SPEC_BACKEND} (auto) + N-gram (${NGRAM_DRAFT_TOKENS} drafts, min-match ${NGRAM_MIN_MATCH})"
 echo " Expert Tail-Skip: ${EXPERT_TAIL_SKIP}"
 echo " Draft Prune Tau : ${INFERNIX_DRAFT_EXPERT_PRUNE}"
+echo " DRY Penalty     : $([[ "${DRY}" == "1" ]] && echo 'on (0.8 / len 3 / last 64)' || echo off)"
 echo "========================================================================================"
 echo
 
@@ -224,6 +232,12 @@ fi
 VISION_ARGS=()
 if [[ "${VISION:-${VISION_DEFAULT}}" == "1" ]]; then
     VISION_ARGS=(--vision)
+fi
+
+# DRY is off unless --dry (or DRY=1) is set: the server default dry-multiplier is 0.
+DRY_ARGS=()
+if [[ "${DRY}" == "1" ]]; then
+    DRY_ARGS=(--dry-multiplier 0.8 --dry-allowed-length 3 --dry-penalty-last-n 64)
 fi
 
 THINKING_ARGS=()
@@ -262,6 +276,7 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --min-p 0.1 \
     --top-k 20 \
     --lm-head-draft \
+    "${DRY_ARGS[@]}" \
     --fast-path screened-lm-head \
     --fast-path mxfp8-a8 \
     --fast-path bf16-gdn-state \

@@ -1126,12 +1126,12 @@ int test_aggregate_response() {
 int test_stream_response() {
     int failures = 0;
     OpenAIChatStream stream(identity(), true);
-    Json role = parse_sse(stream.start());
-    failures += check(role["choices"][0]["delta"]["role"] == "assistant" &&
-                          role["choices"][0]["logprobs"].is_null() && role["usage"].is_null(),
-                      "stream starts with role, nullable logprobs, and null usage");
+    failures += check(stream.start().empty(), "role must wait for the first output");
     Json reasoning = parse_sse(stream.reasoning_delta("thought"));
     Json content   = parse_sse(stream.content_delta("ans"));
+    failures += check(reasoning["choices"][0]["delta"]["role"] == "assistant" &&
+                          reasoning["choices"][0]["logprobs"].is_null() && reasoning["usage"].is_null() &&
+                          !content["choices"][0]["delta"].contains("role"), "first output alone carries role");
     failures += check(reasoning["choices"][0]["delta"]["reasoning_content"] == "thought" &&
                           reasoning["choices"][0]["delta"]["reasoning"] == "thought" &&
                           !content["choices"][0]["delta"].contains("reasoning") &&
@@ -1189,7 +1189,9 @@ int test_stream_response() {
     const std::vector<std::string> tool_events = tool_stream.finish(tool_outcome);
     const Json tool_delta                      = parse_sse(tool_events[0]);
     failures += check(
-        tool_delta["choices"][0]["delta"]["tool_calls"][0]["id"].get<std::string>().starts_with(
+        tool_delta["choices"][0]["delta"]["role"] == "assistant" &&
+            tool_delta["choices"][0]["delta"].contains("tool_calls") &&
+            tool_delta["choices"][0]["delta"]["tool_calls"][0]["id"].get<std::string>().starts_with(
             "call_") &&
             tool_delta["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "Edit" &&
             parse_sse(tool_events[1])["choices"][0]["finish_reason"] == "tool_calls",
@@ -1209,6 +1211,8 @@ int test_stream_response() {
     const Json extended =
         parse_sse(streamed.tool_call_delta({.index = 0, .arguments = R"(path":"/tmp/probe.cpp"})", .complete = true}));
     const Json& open_call = opened["choices"][0]["delta"]["tool_calls"][0];
+    failures += check(opened["choices"][0]["delta"].value("role", "") == "assistant" &&
+                          !extended["choices"][0]["delta"].contains("role"), "tool opener must carry role exactly once");
     const Json& next_call = extended["choices"][0]["delta"]["tool_calls"][0];
     failures += check(open_call["index"] == 0 && open_call["id"].get<std::string>().starts_with("call_") &&
                           open_call["type"] == "function" && open_call["function"]["name"] == "Edit" &&
@@ -1242,9 +1246,7 @@ int test_stream_response() {
 int test_stream_observations() {
     int failures = 0;
     OpenAIChatStream stream(identity(), true, true, true);
-    const Json role = parse_sse(stream.start());
-    failures += check(!role.contains("timings") && !role.contains("prompt_progress"),
-                      "transport role chunk precedes Engine observations");
+    failures += check(stream.start().empty(), "no synthetic output before prompt progress");
 
     stream.note_start(
         infernix::GenerationStart{.prompt = {.prompt_tokens = 32}, .reused_prompt_tokens = 12});

@@ -981,6 +981,10 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
         // have its restore landing in its private page and state slot: whatever reuses them next runs
         // on the compute stream, so that stream waits for the restore (free once it has landed).
         if (lane.prefix.restore) { prefix_->order_after_restore(*lane.prefix.restore, device_.stream); }
+    } catch (...) {}
+    // Whether or not that wait could be enqueued (a failed device): the path's pins are the lane's, and the
+    // path is cleared below, so a skipped release would leave its nodes unevictable until clear().
+    try {
         if (!lane.prefix.path.empty()) { prefix_->index().release_path(lane.prefix.path); }
         prefix_->poll();
     } catch (...) {}

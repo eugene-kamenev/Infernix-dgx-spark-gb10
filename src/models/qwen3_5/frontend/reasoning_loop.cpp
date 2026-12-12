@@ -207,4 +207,12 @@ bool periodic_tail(std::string_view text) {
     return false;
 }
 
+std::size_t trailing_run(std::string_view text) noexcept {
+    if (text.empty()) { return 0; }
+    const char last = text.back();
+    std::size_t run = 0;
+    for (auto it = text.rbegin(); it != text.rend() && *it == last; ++it) { ++run; }
+    return run;
+}
+
 } // namespace infernix::models::qwen3_5

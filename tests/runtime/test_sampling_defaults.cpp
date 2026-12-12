@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/frontend/frontend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -36,6 +37,70 @@ int main() {
     using infernix::models::Architecture;
     using infernix::models::qwen3_5::default_sampling;
     int failures     = 0;
+    {
+        using infernix::runtime::dry_penalties;
+        const std::vector<infernix::TokenId> history{1, 2, 9, 1, 2};
+        failures += check(dry_penalties(history, 4, 2, 2, 1).empty(), "DRY read before the window");
+        const auto exact = dry_penalties(history, 5, 2, 2, 1);
+        failures += check(exact.size() == 1 && exact[0].token == 9 && exact[0].penalty == 1,
+                          "DRY skipped a match at the window boundary");
+        auto distant = history;
+        distant.insert(distant.begin() + 3, 1024, 7);
+        const auto whole = dry_penalties(distant, -1, 2, 2, 1);
+        failures += check(whole.size() == 1 && whole[0].token == 9, "DRY truncated whole output history");
+        failures += check(dry_penalties(std::span(history).first(4), -1, 2, 2, 1).empty(),
+                          "DRY used a continuation before the draft prefix was committed");
+        std::vector<infernix::TokenId> ties;
+        for (int i = 1; i <= 80; ++i) { ties.insert(ties.end(), {0, i}); }
+        ties.push_back(0);
+        failures += check(dry_penalties(ties, -1, 1, 2, 1).size() == 80, "DRY lost tied continuations");
+        const std::vector<infernix::TokenId> run(4096, 1);
+        const auto saturated = dry_penalties(run, -1, 1, 2, 1);
+        failures += check(saturated.size() == 1 && saturated.front().penalty == std::numeric_limits<float>::max(),
+                          "DRY overflowed on a long run");
+
+        // Compare every binary history of length eight to a direct backward scan of each window.
+        for (unsigned bits = 0; bits < 256; ++bits) {
+            std::vector<infernix::TokenId> h;
+            for (unsigned i = 0; i < 8; ++i) { h.push_back((bits >> i) & 1U); }
+            for (int window = 0; window <= 8; ++window) {
+                for (const std::uint8_t breaker : {0, 1}) {
+                    const std::uint8_t mask[] = {0, breaker};
+                    int best = 1;
+                    std::vector<infernix::TokenId> expected;
+                    for (int end = 8 - window; end < 8; ++end) {
+                        int length = 0;
+                        while (end - length > 8 - window && h[end - length - 1] == h[7 - length] &&
+                               !mask[h[7 - length]]) { ++length; }
+                        if (length > best) { best = length; expected.clear(); }
+                        if (length == best && std::find(expected.begin(), expected.end(), h[end]) == expected.end()) {
+                            expected.push_back(h[end]);
+                        }
+                    }
+                    const auto actual = dry_penalties(h, window, 1, 2, 1, mask);
+                    bool same = actual.size() == expected.size();
+                    for (std::size_t i = 0; same && i < actual.size(); ++i) {
+                        same = actual[i].token == expected[i] && actual[i].penalty == std::ldexp(1.0F, best - 1);
+                    }
+                    if (!same) { return check(false, "DRY disagreed with direct suffix scan"); }
+                }
+            }
+        }
+        // Also verify reusable DryScratch across many calls including generation wrap-around.
+        infernix::runtime::DryScratch scratch;
+        scratch.generation = std::numeric_limits<std::uint32_t>::max() - 2U;
+        std::vector<infernix::runtime::DryPenalty> reused;
+        for (int iter = 0; iter < 6; ++iter) {
+            dry_penalties(ties, -1, 1, 2, 1, {}, scratch, reused);
+            const auto expected_ties = dry_penalties(ties, -1, 1, 2, 1);
+            bool same = reused.size() == expected_ties.size();
+            for (std::size_t i = 0; same && i < reused.size(); ++i) {
+                same = reused[i].token == expected_ties[i].token &&
+                       reused[i].penalty == expected_ties[i].penalty;
+            }
+            failures += check(same, "DRY scratch overload mismatched across generation wrap");
+        }
+    }
     const auto dense = default_sampling(Architecture::Qwen3_5);
     const auto moe   = default_sampling(Architecture::Qwen3_5Moe);
 
@@ -55,6 +120,36 @@ int main() {
         .min_p            = 0.0F,
         .presence_penalty = 1.5F,
     };
+
+    // DRY: the last four tokens repeat the first four, so the token after the earlier occurrence (5)
+    // is penalized by multiplier * base^(4 - allowed_length).
+    const std::vector<infernix::TokenId> history{1, 2, 3, 4, 5, 1, 2, 3, 4};
+    const auto dry = infernix::runtime::dry_penalties(history, -1, 2, 1.75F, 0.8F);
+    failures += check(dry.size() == 1 && dry.front().token == 5 &&
+                          std::fabs(dry.front().penalty - 0.8F * 1.75F * 1.75F) < 1e-4F,
+                      "DRY did not penalize the repeated suffix's continuation");
+    const std::vector<infernix::TokenId> unique{1, 2, 3, 4, 5, 6, 7, 8};
+    failures += check(infernix::runtime::dry_penalties(unique, -1, 2, 1.75F, 0.8F).empty(),
+                      "DRY penalized a non-repeated history");
+    // A sequence breaker inside the repeated suffix caps the match below the allowed length.
+    std::vector<std::uint8_t> breakers(8, 0);
+    breakers[3] = 1;
+    failures += check(infernix::runtime::dry_penalties(history, -1, 2, 1.75F, 0.8F, breakers).empty(),
+                      "a sequence breaker did not cap the DRY match");
+    // A constrained output (or temperature 0) drops the preset's DRY; a caller's override still applies.
+    infernix::ModelSamplingDefaults dry_defaults;
+    dry_defaults.thinking = infernix::SamplingPreset{.temperature = 1.0F, .top_k = 20, .dry_multiplier = 0.8F};
+    dry_defaults.non_thinking = dry_defaults.thinking;
+    failures += check(infernix::runtime::resolve_sampling(dry_defaults, infernix::SamplingMode::Thinking, {}, true)
+                              .dry_multiplier == 0.0F,
+                      "a constrained output kept the preset's DRY");
+    infernix::SamplingOverrides dry_override;
+    dry_override.dry_multiplier     = 0.8F;
+    dry_override.dry_allowed_length = 3;
+    const auto dry_resolved = infernix::runtime::resolve_sampling(
+        dry_defaults, infernix::SamplingMode::Thinking, dry_override, false);
+    failures += check(dry_resolved.dry_multiplier == 0.8F && dry_resolved.dry_allowed_length == 3,
+                      "the DRY override did not reach the resolved parameters");
 
     failures +=
         check(same_preset(dense.thinking, dense_thinking), "Dense thinking defaults mismatch");

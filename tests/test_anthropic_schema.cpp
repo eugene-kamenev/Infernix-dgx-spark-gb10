@@ -1,5 +1,6 @@
 #include "serve/anthropic_messages.h"
 
+#include "serve/completion_timings.h"
 #include "serve/generation_service.h"
 #include "serve/server_tools.h"
 #include "serve/translate.h"
@@ -7,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -1600,6 +1602,20 @@ int test_tool_search_round_trip() {
                           response.at("usage").at("cache_read_input_tokens") == 52 &&
                           response.at("usage").at("input_tokens") == 130 - 52,
                       "response usage did not sum the generations");
+    failures += check(output_token_intervals(totals) == 19,
+                      "a combined response must sum its generations' decode intervals, not its tokens minus one");
+
+    // Two generations of three tokens over 40 ms each: the timings object divides the summed walls (80 ms)
+    // by the summed intervals (4), not by the tokens minus one (5).
+    GenerationOutcome merged_timing;
+    merged_timing.completion_tokens               = 6;
+    merged_timing.timings.generation_wall_seconds = 0.08;
+    merged_timing.merged_output_intervals         = 4;
+    const CompletionTimings merged_timings        = outcome_timings(merged_timing);
+    failures += check(merged_timings.predicted_n == 6 &&
+                          std::abs(merged_timings.predicted_per_token_ms - 20.0) < 1e-9 &&
+                          std::abs(merged_timings.predicted_per_second - 50.0) < 1e-9,
+                      "a merged response's timing object must divide by its generations' intervals");
 
     Json replay = search_request_body();
     replay["messages"].push_back(Json{{"role", "assistant"}, {"content", content}});

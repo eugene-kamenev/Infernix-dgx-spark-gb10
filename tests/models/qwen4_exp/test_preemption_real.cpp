@@ -183,6 +183,7 @@ int run_prompt_pause(const char* artifact, const char* ngram) {
     options.expert_a4_activations = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     options.max_concurrency      = 2;
     options.max_pending_requests = 4;
+    options.decode_share         = 0.5;
     options.fast_paths           = false;
     options.fast_path_candidates = {infernix::FastPath::Preemption};
     infernix::Engine engine(options);

@@ -128,6 +128,10 @@ int main() {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
+    // This test specifically exercises host/SSD expert offload layer-walk interleaving and CPU
+    // miss-service liveness alongside decode; force host offload even on integrated GPUs where
+    // the outer environment or default enables experts-on-GPU.
+    ::setenv("INFERNIX_EXPERTS_ON_GPU", "0", 1);
     const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
     try {
         std::mutex diagnostics_mutex;
@@ -140,8 +144,8 @@ int main() {
         options.prefill_chunk   = 1024; // the long prompt walks a span of several calls, step by step
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(24576);
-        // Fewer experts than the artifact holds stay in RAM: the rest are read from the SSD tier,
-        // and the walk's calls publish fetch requests for them.
+        // Fewer experts than the artifact holds: the rest are read from the SSD tier, and the
+        // walk's calls publish fetch requests for them.
         options.expert_ram_bytes      = 24ULL << 30;
         options.context_cache.enabled = false; // every prompt prefills in full, the walk included
         // Solo equality is the exact route's contract (model-quality.md §6.1): the default route's

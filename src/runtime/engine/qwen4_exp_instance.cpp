@@ -35,6 +35,22 @@ namespace {
 
 unsigned long long mib(std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20); }
 
+// The driver's allocation page: an allocation of 2 MiB or more takes whole 2 MiB pages, the smaller
+// ones are packed into shared 2 MiB chunks, and the kernel images take one 2 MiB block more.
+constexpr std::uint64_t kDriverAllocationPageBytes = 2ULL << 20;
+constexpr std::uint64_t kKernelImageBlockBytes     = 2ULL << 20;
+
+[[nodiscard]] std::uint64_t page_round(std::uint64_t bytes) noexcept {
+    return (bytes + kDriverAllocationPageBytes - 1) / kDriverAllocationPageBytes * kDriverAllocationPageBytes;
+}
+
+// The start's fixed VRAM as the driver takes it: the weights and the Program's fixed buffers each in
+// whole 2 MiB pages, plus the kernel images' block. The plan's raw byte sums under-counted it by the
+// per-allocation rounding, so an offloaded start's frames came out below the plan's.
+[[nodiscard]] std::uint64_t planned_start_fixed_bytes(std::uint64_t dense, std::uint64_t program_fixed) noexcept {
+    return page_round(dense) + page_round(program_fixed) + kKernelImageBlockBytes;
+}
+
 // The fixed device allocations, largest first in the order a user can act on them.
 std::string device_contributors(std::uint64_t dense, const models::qwen4_exp::ProgramDevicePlan& plan) {
     char kv[64];
@@ -262,6 +278,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.max_concurrency = options.max_concurrency;
     program_options.causal_scoring  = options.purpose == EnginePurpose::CausalScoring;
     program_options.prefill_chunk   = options.prefill_chunk;
+    program_options.prefill_layer_steps = options.prefill_layer_steps;
     // The lossless route reads its experts through serial staging passes: no prefill stream, layer
     // walk or CPU split.
     if (options.lossless) {
@@ -386,7 +403,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const std::uint64_t lora_bytes     = plan.lora() != nullptr ? plan.lora()->device_bytes(options.lossless) : 0;
     const std::uint64_t dense          = artifact_dense + lora_bytes;
     const std::uint64_t device_claim =
-        integrated ? dense + device_plan.fixed_bytes() +
+        integrated ? planned_start_fixed_bytes(dense, device_plan.fixed_bytes()) +
                          expert_offload::internal_reserve(device_plan.graph_bound,
                                                           expert_offload::kGraphExecutableBytes, false) +
                          effective_vram_headroom.value_or(0)
@@ -400,7 +417,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         frames_demand.headroom    = effective_vram_headroom;
         frames_demand.elastic     = true;
         frames_demand.graphs      = estimate.graph_bound;
-        frames_demand.fixed       = dense + estimate.fixed_bytes();
+        frames_demand.fixed       = planned_start_fixed_bytes(dense, estimate.fixed_bytes());
         frames_demand.frame_bytes = estimate.expert_frame_bytes;
         frames_demand.max_frames  = estimate.max_frames;
         const auto sizing           = expert_offload::size_expert_frames(vram->query(), frames_demand);
@@ -564,7 +581,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     expert_offload::VramDemand vram_demand;
     vram_demand.headroom    = effective_vram_headroom;
     vram_demand.graphs      = device_plan.graph_bound;
-    vram_demand.fixed       = dense + device_plan.fixed_bytes();
+    vram_demand.fixed       = planned_start_fixed_bytes(dense, device_plan.fixed_bytes());
     vram_demand.frame_bytes = device_plan.expert_frame_bytes; // an average frame of the per-size pools
     vram_demand.max_frames  = device_plan.max_frames;
     if (before.integrated) {
@@ -714,11 +731,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7).
     const models::qwen4_exp::FastPathSelection fast = models::qwen4_exp::select_fast_paths(instance->parameters, options);
     program_options.fast_paths        = fast.forward();
-    // Two-row speculative rounds: MTP's (adaptive-speculation) or DFlash2's (dflash2-pairs); each
-    // applies only to its drafter.
+    // Explicit mtp-rows candidates must work even with automatic fast paths disabled.
     program_options.pair_speculation  = fast.selected(FastPath::AdaptiveSpeculation) ||
+                                        fast.selected(FastPath::MtpRows) ||
                                         fast.selected(FastPath::DFlash2Pairs);
     program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume);
+    if (cache.enabled && !program_options.free_cache_resume &&
+        cache.hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count() != 0) {
+        throw std::invalid_argument(
+            "Qwen3.8-Flash-Next's idle next-turn prefill requires the free-cache-resume fast path "
+            "(not qualified on " + models::qwen4_exp::describe(fast.configuration) + ")");
+    }
     program_options.preemption        = fast.selected(FastPath::Preemption);
     program_options.sampled_mtp_drafts = fast.selected(FastPath::SampledMtpDrafts);
     program_options.sampled_dflash_drafts =

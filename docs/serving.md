@@ -508,7 +508,9 @@ options override server defaults set with `--no-thinking`, `--reasoning-effort` 
 `--preserve-thinking`. Unspecified thinking, effort and preservation options use the template's
 defaults.
 
-Streaming begins with an assistant-role chunk, sends separate reasoning and content deltas, then a
+The first output delta (reasoning, content or tool call) carries the assistant role. Only an empty
+response sends a standalone role. Use `return_progress` for admission before output. Separate
+reasoning and content deltas are followed by a
 finish-reason chunk and `[DONE]`. When `stream_options.include_usage` is true, a final empty
 `choices` chunk contains completed usage. Aggregate and streamed usage include cached prompt tokens
 and reasoning-token details; choices carry `logprobs: null` when log probabilities were not
@@ -547,7 +549,10 @@ suffix, so `cache_n + prompt_n` equals `usage.prompt_tokens`. Prompt time starts
 commits that exact reuse choice and ends when the first output token is committed. Generation time
 starts at that first token and ends at the last committed output token. Accordingly, generation
 speed uses `max(predicted_n - 1, 0)` token intervals; the first token belongs to prompt latency and
-is not counted again as a decode interval. Zero-token, one-token, zero-duration, and exact-cache-hit
+is not counted again as a decode interval. A [Messages](#anthropic-messages) response that continued
+after a server-side tool sums its generations: `predicted_ms` is their generation times and the
+intervals are each generation's tokens minus one, so the tool rounds between them count in neither.
+Zero-token, one-token, zero-duration, and exact-cache-hit
 cases report finite zero rates rather than `NaN` or infinity. Speculative requests additionally
 include terminal `draft_n` and `draft_n_accepted` when draft work occurred.
 
@@ -1247,7 +1252,9 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--expert-tail-skip R` | Qwen3.8-Flash-Next, approximate: trades quality for decode speed. In decode and verification rounds, a routed expert missing from VRAM that every token of the round routes at top-10 rank `R` or lower (`1..9`, 0-based; 9 skips least) is neither copied nor computed: it adds zero and the other experts keep their router weights. The output changes, is slightly worse, and depends on which experts the cache holds; prefill is unchanged; the exact route (`--disable-fast-paths`) refuses it. Strata does the same by default at rank 7 (`STRATA_ROUTE_TAIL_SKIP=7`) ([details](qwen3_8-flash-next.md#expert-tail-skip)) | off |
 | `--expert-state FILE\|off` | Qwen3.8-Flash-Next: the expert cache's saved state. At startup the engine fills the VRAM expert cache with the experts the file ranks highest (about 1 s for a full cache) and starts their use counts from it; it writes the file when it stops and every 10 minutes between requests (through `FILE.tmp` and a rename). A file from another artifact or of another size is ignored and replaced. Without a usable file the engine seeds the cache from a built-in calibrated expert order instead. `off` starts with an empty cache, no seed, and saves nothing; cold benchmarks need it | `<artifact>.expert-state` |
 | `--expert-stripe FILE` | Qwen3.8-Flash-Next with the SSD expert tier: an expert stripe (`tools/flash_next/expert_stripe.py`) holding the tail of every expert record on a second drive; each record not in RAM is then read in two parts, its head from the artifact and its tail from the stripe, at the same time. The stripe must belong to the artifact. Unused when every expert fits in RAM ([guide](qwen3_8-flash-next.md#ssd-expert-tier)) | none |
-| `--max-concurrency N` | resident execution lanes; valid range `1..8` | `1` |
+| `--max-concurrency N` | resident execution lanes; valid range `1..8` | `4` |
+| `--decode-share S` | while another lane waits to decode, each non-final ordinary prefill unit gives decode `S` times its wall time before the next prefill turn, so decode keeps `S / (1 + S)` of the clock beside a long prompt (`0..1`). Default `0.5` when `--max-concurrency > 1`, `0` for a single lane. Only whole execution units interleave, so outputs are unchanged; it trades the incoming request's TTFT for resident-stream latency (GB10 measurement: a 22k-token prompt froze resident decoders for 6.2 s without it, 3.45 s with `0.5`, and 1.28 s with `0.5` plus `--prefill-chunk 4096`) | `0.5` when `--max-concurrency > 1`, else `0` |
+| `--prefill-layer-steps N` | Qwen4Exp: run a prefill call as units of `N` decoder layers, so `--decode-share` can interleave the other lanes' decode *inside* a long prompt's call instead of only between its chunks. `0` (default) keeps one whole call per unit. With `8`, a 22,063-token prompt beside a 700-token resident decoder: resident max gap 4.2 s → 0.75 s (−82%) over 5 runs, new-request TTFT ~0.7 s lower, output identical in 4/5 runs (the fifth matched a different interleaving pattern; this build's reproducible route is already schedule-dependent, see the roadmap §8), at a 14–16% lone-request prefill cost (2.8 → 2.4 k tok/s). Opt-in until that invariance defect is fixed | `0` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
 | `--prefill-chunk N` | text-prefill chunk; with INT8, NVFP4, FP8, K8V4, VQ2 or K4V2 KV (unless an original INT8 or NVFP4 prompt kernel is selected) it is rounded down to whole prompt-attention waves, 896 tokens for the 24-head model on RTX 5090 (`4096` runs as `3584`) | `16384` for Qwen3.8-Flash-Next (its exact route measured identical across chunks, and wide chunks prefill long prompts faster), `1024` otherwise |
@@ -1320,6 +1327,10 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
+| `--dry-multiplier F` | Qwen4Exp repetition penalty; 0 disables it. Active DRY computes per-column penalties during linear speculative verification (MTP, DFlash2, and n-gram). Other model families reject active DRY. | `0` |
+| `--dry-base F` | Exponential penalty growth factor, greater than 1 | `1.75` |
+| `--dry-allowed-length N` | Minimum matched suffix length, 1–64 | `2` |
+| `--dry-penalty-last-n N` | Output tokens considered; `-1` includes the whole output, `0` disables the window | `-1` |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
 
@@ -1374,7 +1385,7 @@ more than ten have completed, one over the last ten:
 | cached | prefix-cache hit tokens / prompt tokens |
 | experts | Qwen3.8-Flash-Next: routed experts the VRAM expert cache served / routed-expert lookups (the rest ran from RAM on the CPU or GPU, or from the SSD tier), shown once a request reported them |
 | prefill | computed (non-cached) prompt tokens / prefill seconds, in tok/s |
-| decode | aggregate decode throughput in tok/s: output tokens after the first / decode seconds, where each batched decode round's time is split across the requests in it, so concurrent requests add up rather than each showing its per-stream rate |
+| decode | aggregate decode throughput in tok/s: each generation's output tokens after its first, summed, / decode seconds (a response that continued after a server-side tool has one fewer interval per generation); each batched decode round's time is split across the requests in it, so concurrent requests add up rather than each showing its per-stream rate |
 | batch | mean decode batch size, each decode round weighted by its duration; decode / batch is the per-stream rate. The throughput record's `batch` counts rounds equally over its interval instead |
 | `<DRAFTER>`, acc/rnd | model-drafter (MTP or DFlash) accepted / drafted tokens, and accepted tokens per model-drafted round; n-gram rounds are excluded |
 | ngram, ng rnds | n-gram accepted / drafted tokens and verification rounds, shown only when `--ngram-draft-tokens` enables n-gram drafting |
@@ -1397,21 +1408,21 @@ call can be diagnosed from the console. The request JSONL records only the class
 
 ### Configuration file
 
-`--config FILE` reads options from a JSON object whose keys are the long option names without the
+`--config FILE` reads options from a TOML object whose keys are the long option names without the
 leading dashes. The artifact path stays the first command-line argument:
 
-```json
-{
-  "max-context": 240000,
-  "max-concurrency": 2,
-  "kv-dtype": "int8",
-  "spec": "dflash2",
-  "draft-tokens": 7,
-  "lm-head-draft": true,
-  "prefix-cache-file": "qwen3_8_27b.cache",
-  "api-key": "local-secret"
-}
+```toml
+max-context = 240000
+max-concurrency = 2
+kv-dtype = "int8"
+spec = "dflash2"
+draft-tokens = 7
+lm-head-draft = true
+prefix-cache-file = "qwen3_8_27b.cache"
+api-key = "local-secret"
 ```
+
+Ready-to-use configurations ship as recipes in [`recipes/`](../recipes/README.md) (for the Qwen3.8-Flash-Next and Qwen4-35B-A3B FastQ-RHT16 artifacts); the launcher scripts in [`presets/`](../presets/README.md) start the server with one of them.
 
 ```bash
 ./build/apps/infernix-serve models/qwen3_8_27b_nvfp4.ninfer --config serve.json --port 8081
@@ -1422,7 +1433,7 @@ number, which reaches the option exactly as its command-line text would (`"auto"
 Each value is validated as on the command line, and relative paths resolve against the launch
 directory, not the file's. Options on the command line override the file wherever `--config`
 appears, and the file overrides the defaults; a flag the file sets cannot be turned off from the
-command line, since flags have no negative form. Startup refuses a file that is not a JSON object,
+command line, since flags have no negative form. Startup refuses a file that is not a TOML object,
 names an unknown option (including a dashed name or `config`), repeats a key, or gives a value of
 another type, naming the key. `--config` may be given once. The `server_start` record's `argv` shows
 the `--config FILE` argument, not the file's contents, so keep the file with the log when its

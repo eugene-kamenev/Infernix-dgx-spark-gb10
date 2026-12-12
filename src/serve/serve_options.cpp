@@ -51,6 +51,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--vram-headroom-mib"},
     ServeOptionArity{"--expert-tail-skip"},
     ServeOptionArity{"--max-concurrency"},
+    ServeOptionArity{"--decode-share"},
+    ServeOptionArity{"--prefill-layer-steps"},
     ServeOptionArity{"--max-pending-requests"},
     ServeOptionArity{"--pending-timeout-ms"},
     ServeOptionArity{"--prefill-chunk"},
@@ -115,6 +117,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
+    ServeOptionArity{"--content-guard"},
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
     ServeOptionArity{"--vision-max-merged"},
@@ -135,15 +138,26 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--min-p"},
     ServeOptionArity{"--presence-penalty"},
     ServeOptionArity{"--frequency-penalty"},
+    ServeOptionArity{"--dry-multiplier"},
+    ServeOptionArity{"--dry-base"},
+    ServeOptionArity{"--dry-allowed-length"},
+    ServeOptionArity{"--dry-penalty-last-n"},
     ServeOptionArity{"--seed"},
     ServeOptionArity{"--greedy", false},
     ServeOptionArity{"--log-level"},
 };
 
 const ServeOptionArity* find_option(std::string_view name) noexcept {
+    // The command line passes a long option as written (`--decode-share`); a --config key names it
+    // without the leading dashes (`decode-share`). Match either form against the stored long names,
+    // so every option the CLI accepts is accepted from a recipe too.
+    const auto matches = [&](const ServeOptionArity& option) {
+        return option.name == name ||
+               (name.size() + 2 == option.name.size() && option.name.substr(0, 2) == "--" &&
+                option.name.substr(2) == name);
+    };
     const auto found =
-        std::find_if(kServeOptionArities.begin(), kServeOptionArities.end(),
-                     [&](const ServeOptionArity& option) { return option.name == name; });
+        std::find_if(kServeOptionArities.begin(), kServeOptionArities.end(), matches);
     return found == kServeOptionArities.end() ? nullptr : &*found;
 }
 
@@ -302,7 +316,15 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "MODEL & CONTEXT\n"
            "  --max-context N            max context tokens per request (default 8192)\n"
-           "  --max-concurrency N        max concurrent sequences, 1-8 (default 1)\n"
+           "  --max-concurrency N        max concurrent sequences, 1-8 (default 4)\n"
+           "  --decode-share S           while another lane decodes, a long prompt's prefill\n"
+           "                             gives decode S times its unit time (0-1; default 0.5\n"
+           "                             when max-concurrency > 1, else 0). Units stay whole,\n"
+           "                             so outputs are unchanged; 0 keeps one batch per unit\n"
+           "  --prefill-layer-steps N    prefill N decoder layers per unit (Qwen4Exp) so the share\n"
+           "                             interleaves inside a long prompt's call; 0 (default) keeps a\n"
+           "                             whole call per unit. Resident gap 4.2 s -> 0.75 s with 8,\n"
+           "                             at a 14-16% lone-request prefill cost; opt-in\n"
            "  --prefill-chunk N          prefill chunk size in tokens, multiple of 128\n"
            "                             (default 16384 with offloaded experts, 1024 otherwise)\n"
            "  --use-original-int8-prefill-kernel\n"
@@ -377,6 +399,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             repeat 12-word passages seen 3 times; stop ends the\n"
            "                             reply as length, conclude closes the thinking with\n"
            "                             the thinking-budget message and lets the model answer\n"
+           "  --content-guard MODE       off (default) or stop: the answer stream is checked every 256\n"
+           "                             content tokens, and a periodic tail (the last 2,048 characters one\n"
+           "                             period of at most 64 repeated, a run of dashes or equals) stops\n"
+           "                             the reply as length\n"
            "  --model-id ID              override the artifact metadata.name reported by\n"
            "                             the server\n"
            "  --any-model-name           serve OpenAI requests whatever model name they\n"
@@ -598,6 +624,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --min-p F                  minimum token probability (0-1)\n"
            "  --presence-penalty F       -2 to 2\n"
            "  --frequency-penalty F      -2 to 2\n"
+           "  --dry-multiplier F         DRY sequence repetition penalty strength (0 = off; try 0.8)\n"
+           "  --dry-base F               DRY penalty growth per repeated token (default 1.75)\n"
+           "  --dry-allowed-length N     DRY match length ignored before penalizing (default 2)\n"
+           "  --dry-penalty-last-n N     DRY look-back window in tokens (default -1 = whole output)\n"
            "  --seed N                   fixed random seed\n"
            "  --greedy                   force temperature 0 (exact argmax)\n"
            "  --no-thinking              disable the thinking mode (enabled by default)\n"
@@ -782,6 +812,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--max-concurrency") {
             options.max_concurrency = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-concurrency"), "max-concurrency"));
+        } else if (arg == "--decode-share") {
+            options.decode_share = static_cast<double>(
+                parse_float_in(require_value("--decode-share"), "decode-share", 0.0F, 1.0F));
+        } else if (arg == "--prefill-layer-steps") {
+            options.prefill_layer_steps = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--prefill-layer-steps"), "prefill-layer-steps"));
         } else if (arg == "--max-pending-requests") {
             options.max_pending_requests = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--max-pending-requests"), "max-pending-requests"));
@@ -1082,6 +1118,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--reasoning-loop must be off, stop or conclude");
             }
+        } else if (arg == "--content-guard") {
+            const std::string_view value = require_value("--content-guard");
+            if (value == "off") {
+                options.content_guard = infernix::ReasoningLoopAction::Off;
+            } else if (value == "stop") {
+                options.content_guard = infernix::ReasoningLoopAction::Stop;
+            } else {
+                throw std::invalid_argument("--content-guard must be off or stop");
+            }
         } else if (arg == "--vision") {
             options.enable_vision = true;
         } else if (arg == "--vision-offload") {
@@ -1147,6 +1192,25 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--frequency-penalty") {
             options.sampling_overrides.frequency_penalty = parse_float_in(
                 require_value("--frequency-penalty"), "frequency-penalty", -2.0f, 2.0f);
+        } else if (arg == "--dry-multiplier") {
+            options.sampling_overrides.dry_multiplier =
+                parse_float_in(require_value("--dry-multiplier"), "dry-multiplier", 0.0f, 100.0f);
+        } else if (arg == "--dry-base") {
+            const float base =
+                parse_float_in(require_value("--dry-base"), "dry-base", 1.0f, 10.0f);
+            if (!(base > 1.0f)) { throw std::invalid_argument("dry-base must be > 1"); }
+            options.sampling_overrides.dry_base = base;
+        } else if (arg == "--dry-allowed-length") {
+            const int allowed =
+                parse_nonnegative_int(require_value("--dry-allowed-length"), "dry-allowed-length");
+            if (allowed < 1 || allowed > 64) {
+                throw std::invalid_argument("dry-allowed-length must be in [1,64]");
+            }
+            options.sampling_overrides.dry_allowed_length = allowed;
+        } else if (arg == "--dry-penalty-last-n") {
+            const char* value = require_value("--dry-penalty-last-n");
+            options.sampling_overrides.dry_penalty_last_n =
+                std::string_view(value) == "-1" ? -1 : parse_nonnegative_int(value, "dry-penalty-last-n");
         } else if (arg == "--seed") {
             options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
         } else if (arg == "--greedy") {
@@ -1207,6 +1271,23 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("--max-concurrency must be in [1,8]");
+    }
+    // Serve default: with more than one lane, keep resident decoders alive while a long prompt
+    // prefills (GB10 measurement: a 22k-token prompt otherwise freezes every other stream for its
+    // whole prefill). A single-lane server has nothing to share with. Only whole execution units
+    // interleave, so the output is unchanged either way.
+    if (!options.decode_share) {
+        options.decode_share = options.max_concurrency > 1 ? 0.5 : 0.0;
+    }
+    // Opt-in for now: the resident-gap win is measured (4.2 s -> 0.75 s), but the reproducible route
+    // is already schedule-dependent in this build (its output changes with --decode-share alone), so
+    // exact step-vs-whole equality cannot yet be guaranteed for every interleaving pattern. Default 0
+    // keeps every existing route and cost unchanged.
+    if (!options.prefill_layer_steps) {
+        options.prefill_layer_steps = 0U;
+    }
+    if (*options.prefill_layer_steps > 64) {
+        throw std::invalid_argument("--prefill-layer-steps must be in [0,64]");
     }
     if (options.max_pending_requests == 0) {
         throw std::invalid_argument("--max-pending-requests must be positive");

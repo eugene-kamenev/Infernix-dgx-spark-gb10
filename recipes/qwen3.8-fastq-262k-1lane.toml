@@ -1,0 +1,30 @@
+# ONE SESSION AT THE FULL NATIVE WINDOW on FastQ-RHT16: 262,144 tokens (2^18), one lane, INT8 KV.
+# max-context = 262,144 is the whole request window (prompt + generated tokens share it); the KV
+# capacity is sized to 262,208 tokens, so a session can fill all 262,144 of them.
+# This is the repo's current serving profile: 16,384-token prefill chunk, 16 GiB PLE n-gram row cache,
+# 32,768 default max tokens. The launcher also exports INFERNIX_DRAFT_EXPERT_PRUNE=0.10 (repo default).
+# Measured 2026-11-28 on FastQ-RHT16 with this profile: 73.3 tok/s decode on a 2,048-token prose prompt
+# with 512 generated (3 runs), 51.1 tok/s at the full 262,144-token window, and 2,912 tok/s prefill.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
+# The repository's serving default. The bare Qwen template defaults to `xhigh`, which multiplies
+# thinking tokens (~8x) and, on a tight --default-max-tokens, can spend the whole budget before the
+# answer; pass --reasoning-effort xhigh (or low) to choose another level per launch/request.
+reasoning-effort = "medium"
+# The repository's FastQ-RHT16 default: routed experts with NVIDIA-calibrated 4-bit activations
+# (A4). It changes the output bits: validate with the quality gate for scored work.
+expert-a4-activations = true
+max-context = 262144
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 16384
+host-context-mib = 4096

@@ -1,6 +1,7 @@
 #include "infernix/ops/speculative_round.h"
 #include "ops/op_family.h"
 #include "infernix/ops/argmax.h"
+#include "infernix/ops/sampling.h"
 #include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
@@ -3141,6 +3142,360 @@ int compact_sample_and_accept_suite() {
     return failures;
 }
 
+std::vector<std::int32_t> pack_dry_multi(const std::vector<std::vector<std::pair<std::int32_t, float>>>& cols) {
+    std::vector<std::int32_t> words(cols.size(), 0);
+    for (std::size_t c = 0; c < cols.size(); ++c) {
+        words[c] = static_cast<std::int32_t>(words.size());
+        words.push_back(static_cast<std::int32_t>(cols[c].size()));
+        for (const auto& [tok, amt] : cols[c]) { words.push_back(tok); }
+        for (const auto& [tok, amt] : cols[c]) {
+            (void)tok;
+            std::int32_t bits = 0;
+            std::memcpy(&bits, &amt, sizeof(float));
+            words.push_back(bits);
+        }
+    }
+    return words;
+}
+
+std::vector<std::int32_t> pack_dry_single(const std::vector<std::pair<std::int32_t, float>>& col) {
+    std::vector<std::int32_t> words;
+    words.push_back(static_cast<std::int32_t>(col.size()));
+    for (const auto& [tok, amt] : col) { words.push_back(tok); }
+    for (const auto& [tok, amt] : col) {
+        (void)tok;
+        std::int32_t bits = 0;
+        std::memcpy(&bits, &amt, sizeof(float));
+        words.push_back(bits);
+    }
+    return words;
+}
+
+// Single-step ops::sample oracle for greedy and Gumbel-max verification against multi-column DRY.
+std::vector<std::int32_t> run_stepwise_sample_oracle(
+    const std::vector<std::uint16_t>& bf16_logits, int physical_rows, int token_domain, int cols,
+    int batch, const std::vector<std::int32_t>& drafts, const std::vector<std::int32_t>& extents,
+    const std::vector<std::int32_t>& initial_lengths, const std::vector<ops::SamplingConfig>& base_cfgs,
+    const std::vector<std::vector<std::vector<std::pair<std::int32_t, float>>>>& row_col_dry,
+    cudaStream_t stream) {
+    const int k = cols - 1;
+    std::vector<std::int32_t> licensed(static_cast<std::size_t>(cols) * batch, 0);
+    WorkspaceArena work(std::max<std::size_t>(256, ops::sampling_workspace_capacity_bytes(token_domain, 1, 1)));
+    for (int b = 0; b < batch; ++b) {
+        const int ext = extents[b];
+        for (int c = 0; c <= ext; ++c) {
+            const int col_idx = b * cols + c;
+            std::vector<std::uint16_t> step_bits(
+                bf16_logits.begin() + static_cast<std::ptrdiff_t>(col_idx) * physical_rows,
+                bf16_logits.begin() + static_cast<std::ptrdiff_t>(col_idx + 1) * physical_rows);
+            DeviceBuffer d_logits = upload_logits(step_bits);
+            DeviceBuffer d_dry    = to_device(pack_dry_single(row_col_dry[b][c]));
+            ops::SamplingConfig cfg = base_cfgs[b];
+            cfg.dry                 = static_cast<const std::int32_t*>(d_dry.p);
+            cfg.dry_multi_column    = 0;
+            cfg.token_counts        = nullptr;
+            cfg.nonfinite           = nullptr;
+            DeviceBuffer d_cfg      = device_config(cfg);
+            DeviceBuffer d_pos      = to_device<std::int32_t>({initial_lengths[b] + c});
+            DeviceBuffer d_out(sizeof(std::int32_t));
+            Tensor t_log(d_logits.p, g_logits_dtype, {physical_rows, 1});
+            Tensor t_pos(d_pos.p, DType::I32, {1});
+            Tensor t_out(d_out.p, DType::I32, {1});
+            ops::sample(t_log, t_out, token_domain, static_cast<const ops::SamplingConfig*>(d_cfg.p), t_pos,
+                        ops::kSamplePurposeDecode, work, stream);
+            cuda_synchronize();
+            const std::int32_t tok = from_device<std::int32_t>(d_out, 1)[0];
+            licensed[static_cast<std::size_t>(b) * cols + c] = tok;
+            if (c == ext || tok != drafts[b * k + c]) { break; }
+        }
+    }
+    return licensed;
+}
+
+int dry_multi_column_oracle_suite() {
+    int failures        = 0;
+    constexpr int cap   = 64;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    DeviceContext context;
+
+    // 1. Greedy multi-column DRY oracle across both single-tile (<=256) and multi-block (248077) domains,
+    //    covering col 0 empty + col c non-empty, col 0 non-empty + col 1 empty, and mixed extent == 0.
+    for (const auto [domain, phys_rows] : {std::pair{256, 256}, std::pair{kSparseTokenDomain, kSparsePhysicalRows}}) {
+        constexpr int k     = 3;
+        constexpr int cols  = k + 1;
+        constexpr int batch = 3;
+        std::vector<std::uint16_t> bits(static_cast<std::size_t>(phys_rows) * cols * batch, f32_to_bf16(-30.0F));
+        auto set_logit = [&](int b, int c, int v, float val) {
+            bits[(static_cast<std::size_t>(b) * cols + c) * phys_rows + v] = f32_to_bf16(val);
+        };
+        // Row 0 (extent = 3): col 0 empty (picks draft 10), col 1 DRY penalizes raw winner 5 -> accepts draft 20,
+        // col 2 DRY penalizes 5 and draft 30 -> rejects to fallback 40!
+        set_logit(0, 0, 10, 6.0F);
+        set_logit(0, 0, 11, 2.0F);
+        set_logit(0, 1, 5, 7.0F);
+        set_logit(0, 1, 20, 5.0F);
+        set_logit(0, 2, 5, 8.0F);
+        set_logit(0, 2, 30, 7.0F);
+        set_logit(0, 2, 40, 4.0F);
+        set_logit(0, 3, 50, 5.0F);
+        // Row 1 (extent = 2): col 0 DRY penalizes raw winner 6 -> flips to draft 12; col 1 empty -> rejects to 25.
+        set_logit(1, 0, 6, 7.0F);
+        set_logit(1, 0, 12, 4.0F);
+        set_logit(1, 1, 25, 6.0F);
+        set_logit(1, 1, 22, 3.0F);
+        // Row 2 (extent = 0): single-column dry_multi_column = 0 mixed into the same batch; DRY flips 7 -> 15.
+        set_logit(2, 0, 7, 7.0F);
+        set_logit(2, 0, 15, 4.0F);
+
+        const std::vector<std::vector<std::vector<std::pair<std::int32_t, float>>>> row_col_dry{
+            {{}, {{5, 6.0F}}, {{5, 6.0F}, {30, 5.0F}}, {}},
+            {{{6, 6.0F}}, {}, {{6, 2.0F}}, {}},
+            {{{7, 6.0F}}, {}, {}, {}},
+        };
+        DeviceBuffer d_dry0 = to_device(pack_dry_multi(row_col_dry[0]));
+        DeviceBuffer d_dry1 = to_device(pack_dry_multi(row_col_dry[1]));
+        DeviceBuffer d_dry2 = to_device(pack_dry_single(row_col_dry[2][0]));
+        const std::vector<std::int32_t> drafts{10, 20, 30, 12, 22, 32, 19, 29, 39};
+        const std::vector<std::int32_t> extents{3, 2, 0};
+        const std::vector<std::int32_t> lengths{40, 80, 120};
+        const std::vector<std::int32_t> anchors{1, 2, 3};
+
+        std::vector<ops::SamplingConfig> cfgs(batch);
+        cfgs[0].dry = static_cast<const std::int32_t*>(d_dry0.p);
+        cfgs[0].dry_multi_column = 1;
+        cfgs[1].dry = static_cast<const std::int32_t*>(d_dry1.p);
+        cfgs[1].dry_multi_column = 1;
+        cfgs[2].dry = static_cast<const std::int32_t*>(d_dry2.p);
+        cfgs[2].dry_multi_column = 0;
+
+        const auto oracle_lic = run_stepwise_sample_oracle(
+            bits, phys_rows, domain, cols, batch, drafts, extents, lengths, cfgs, row_col_dry, context.stream);
+        failures += verify_exact("dry greedy oracle layout", oracle_lic, {10, 20, 40, 0, 12, 25, 0, 0, 15, 0, 0, 0});
+
+        DeviceBuffer d_logits = upload_logits(bits);
+        DeviceBuffer d_drafts = to_device(drafts), d_extents = to_device(extents);
+        DeviceBuffer d_lengths = to_device(lengths), d_anchors = to_device(anchors);
+        DeviceBuffer d_cfg = to_device(cfgs), d_tgt(static_cast<std::size_t>(cols) * batch * sizeof(std::int32_t));
+        d_tgt.fill(0);
+        GuardedDeviceBuffer d_lic(static_cast<std::size_t>(cols) * batch * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_cnt(batch * sizeof(std::int32_t)), d_acc(batch * sizeof(std::int32_t));
+        d_lic.fill(0);
+        Tensor t_tgt(d_tgt.p, DType::I32, {cols, batch});
+        Tensor t_log(d_logits.p, g_logits_dtype, {phys_rows, cols, batch});
+        Tensor t_dr(d_drafts.p, DType::I32, {k, batch}), t_ex(d_extents.p, DType::I32, {batch});
+        Tensor t_len(d_lengths.p, DType::I32, {batch}), t_anc(d_anchors.p, DType::I32, {batch});
+        Tensor t_li(d_lic.data(), DType::I32, {cols, batch}), t_cn(d_cnt.data(), DType::I32, {batch}),
+            t_ac(d_acc.data(), DType::I32, {batch});
+        WorkspaceArena work(std::max<std::size_t>(
+            256, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(domain, k, k, batch, batch)));
+        ops::speculative_accept_greedy_drafts(t_tgt, t_log, t_dr, t_ex, t_len, t_anc, t_li, t_cn, t_ac, domain,
+                                              static_cast<const ops::SamplingConfig*>(d_cfg.p), work, context.stream);
+        context.synchronize();
+        const std::string tag = "dry greedy dom=" + std::to_string(domain);
+        failures += verify_exact((tag + " licensed vs ops::sample").c_str(), read<std::int32_t>(d_lic, cols * batch), oracle_lic);
+        failures += verify_exact((tag + " accepted").c_str(), read<std::int32_t>(d_acc, batch), {2, 1, 0});
+        failures += verify_logits_unchanged((tag + " logits unchanged").c_str(), d_logits, bits);
+    }
+
+    // 2. Sparse & compact Gumbel-max (dry_multi_column = 1) bitwise parity against step-wise ops::sample,
+    //    plus stochastic rejection and block verification parity between full sparse and compact paths.
+    {
+        constexpr int k     = 3;
+        constexpr int cols  = k + 1;
+        constexpr int batch = 2;
+        std::mt19937 rng(20261212);
+        std::uniform_real_distribution<float> dist(0.0F, 5.0F);
+        std::vector<std::uint16_t> bits(static_cast<std::size_t>(kSparsePhysicalRows) * cols * batch,
+                                        f32_to_bf16(-30.0F));
+        std::vector<std::int32_t> c_ids(static_cast<std::size_t>(cap) * cols * batch, 0);
+        std::vector<float> c_logits(static_cast<std::size_t>(cap) * cols * batch, neg_inf);
+        std::vector<std::int32_t> c_counts(static_cast<std::size_t>(cols) * batch, 12);
+        std::vector<std::int32_t> drafts(static_cast<std::size_t>(k) * batch);
+        std::vector<std::int32_t> cand_ids(static_cast<std::size_t>(ops::kSparseSpeculativeCandidates) * k * batch);
+        std::vector<float> prop_q(static_cast<std::size_t>(ops::kSparseSpeculativeCandidates) * k * batch);
+        for (int b = 0; b < batch; ++b) {
+            for (int c = 0; c < cols; ++c) {
+                const int col_idx = b * cols + c;
+                for (int j = 0; j < 12; ++j) {
+                    const int id = 50 + b * 200 + c * 30 + j;
+                    const float bv = bf16_to_f32(f32_to_bf16(j == 0 ? 7.0F : dist(rng)));
+                    c_ids[col_idx * cap + j]                                                 = id;
+                    c_logits[col_idx * cap + j]                                              = bv;
+                    bits[static_cast<std::size_t>(col_idx) * kSparsePhysicalRows + id]       = f32_to_bf16(bv);
+                }
+                if (c < k) {
+                    drafts[b * k + c] = c_ids[col_idx * cap + (c == 0 ? 0 : 1)];
+                    float sum_q       = 0.0F;
+                    for (int s = 0; s < ops::kSparseSpeculativeCandidates; ++s) {
+                        const int off = (b * k + c) * ops::kSparseSpeculativeCandidates + s;
+                        cand_ids[off] = s < 12 ? c_ids[col_idx * cap + s] : (1000 + s);
+                        prop_q[off]   = (s == 0) ? 0.5F : (s < 6 ? 0.1F : 0.0F);
+                        sum_q += prop_q[off];
+                    }
+                    for (int s = 0; s < ops::kSparseSpeculativeCandidates; ++s) {
+                        prop_q[(b * k + c) * ops::kSparseSpeculativeCandidates + s] /= sum_q;
+                    }
+                }
+            }
+        }
+        const std::vector<std::vector<std::vector<std::pair<std::int32_t, float>>>> row_col_dry{
+            {{}, {{c_ids[1 * cap + 0], 8.0F}}, {{c_ids[2 * cap + 0], 8.0F}}, {{c_ids[3 * cap + 0], 8.0F}}},
+            {{{c_ids[cols * cap + 1], 4.0F}}, {}, {{c_ids[(cols + 2) * cap + 0], 8.0F}}, {}},
+        };
+        DeviceBuffer d_dry0 = to_device(pack_dry_multi(row_col_dry[0]));
+        DeviceBuffer d_dry1 = to_device(pack_dry_multi(row_col_dry[1]));
+        const std::vector<std::int32_t> extents{3, 2};
+        const std::vector<std::int32_t> lengths{200, 350};
+        const std::vector<std::int32_t> anchors{10, 20};
+
+        for (const bool gumbel : {true, false}) {
+            for (const bool block_ver : {false, true}) {
+                std::vector<ops::SamplingConfig> cfgs(batch);
+                for (int b = 0; b < batch; ++b) {
+                    cfgs[b].temperature      = 0.85F;
+                    cfgs[b].top_k            = 12;
+                    cfgs[b].top_p            = 0.95F;
+                    cfgs[b].min_p            = 0.01F;
+                    cfgs[b].seed             = 7788U + b;
+                    cfgs[b].gumbel_max       = gumbel;
+                    cfgs[b].dry              = static_cast<const std::int32_t*>(b == 0 ? d_dry0.p : d_dry1.p);
+                    cfgs[b].dry_multi_column = 1;
+                    cfgs[b].dry_multiplier   = 0.8F;
+                }
+                DeviceBuffer d_logits = upload_logits(bits);
+                DeviceBuffer d_cid = to_device(c_ids), d_clog = to_device(c_logits), d_ccnt = to_device(c_counts);
+                DeviceBuffer d_drafts = to_device(drafts), d_extents = to_device(extents);
+                DeviceBuffer d_cand = to_device(cand_ids), d_q = to_device(prop_q), d_cfg = to_device(cfgs);
+                DeviceBuffer d_tgt(static_cast<std::size_t>(cols) * batch * sizeof(std::int32_t));
+                d_tgt.fill(0);
+                auto run_mode = [&](bool compact) {
+                    DeviceBuffer dl = to_device(lengths), da = to_device(anchors);
+                    GuardedDeviceBuffer dlic(static_cast<std::size_t>(cols) * batch * sizeof(std::int32_t));
+                    GuardedDeviceBuffer dcnt(batch * sizeof(std::int32_t)), dacc(batch * sizeof(std::int32_t));
+                    dlic.fill(0);
+                    Tensor t_dr(d_drafts.p, DType::I32, {k, batch}), t_ex(d_extents.p, DType::I32, {batch});
+                    Tensor t_ca(d_cand.p, DType::I32, {ops::kSparseSpeculativeCandidates, k, batch});
+                    Tensor t_pq(d_q.p, DType::FP32, {ops::kSparseSpeculativeCandidates, k, batch});
+                    Tensor t_ln(dl.p, DType::I32, {batch}), t_an(da.p, DType::I32, {batch});
+                    Tensor t_li(dlic.data(), DType::I32, {cols, batch}), t_cn(dcnt.data(), DType::I32, {batch}),
+                        t_ac(dacc.data(), DType::I32, {batch});
+                    if (compact) {
+                        ops::speculative_accept_compact_drafts(
+                            Tensor(d_cid.p, DType::I32, {cap, cols, batch}),
+                            Tensor(d_clog.p, DType::FP32, {cap, cols, batch}),
+                            Tensor(d_ccnt.p, DType::I32, {cols, batch}), t_dr, t_ex, t_ln, t_an, t_li, t_cn, t_ac,
+                            kSparseTokenDomain, static_cast<const ops::SamplingConfig*>(d_cfg.p), context.stream,
+                            {.block_verification = block_ver, .update_token_counts = false}, t_ca, t_pq);
+                    } else {
+                        WorkspaceArena work(ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                            kSparseTokenDomain, {.block_verification = block_ver}, k, k, batch, batch));
+                        ops::speculative_accept_sparse_drafts(
+                            Tensor(d_tgt.p, DType::I32, {cols, batch}),
+                            Tensor(d_logits.p, g_logits_dtype, {kSparsePhysicalRows, cols, batch}), t_dr, t_ca, t_pq,
+                            t_ex, t_ln, t_an, t_li, t_cn, t_ac, kSparseTokenDomain,
+                            static_cast<const ops::SamplingConfig*>(d_cfg.p), {.block_verification = block_ver},
+                            work, context.stream);
+                    }
+                    context.synchronize();
+                    return read<std::int32_t>(dlic, cols * batch);
+                };
+                const auto got_full    = run_mode(false);
+                const auto got_compact = run_mode(true);
+                const std::string tag  = "dry sparse gumbel=" + std::to_string(gumbel ? 1 : 0) +
+                                        " blk=" + std::to_string(block_ver ? 1 : 0);
+                failures += verify_exact((tag + " compact vs full").c_str(), got_compact, got_full);
+                if (gumbel) {
+                    const auto oracle_lic = run_stepwise_sample_oracle(
+                        bits, kSparsePhysicalRows, kSparseTokenDomain, cols, batch, drafts, extents, lengths, cfgs,
+                        row_col_dry, context.stream);
+                    failures += verify_exact((tag + " full vs ops::sample").c_str(), got_full, oracle_lic);
+                }
+            }
+        }
+    }
+
+    // 3. speculative_sample_sparse_drafts gates DRY to step 0 (prior_steps == 0) only.
+    {
+        constexpr int n = 4;
+        const std::vector<std::int32_t> rows{10, 11, 12, 13};
+        const std::vector<float> lp{-0.1F, -0.5F, -2.0F, -3.0F};
+        const std::vector<std::int32_t> prior{15};
+        const std::vector<std::int32_t> positions{50};
+        DeviceBuffer d_dry = to_device(pack_dry_multi({{{10, 5.0F}}, {}}));
+        ops::SamplingConfig cfg;
+        cfg.temperature      = 0.0F;
+        cfg.dry              = static_cast<const std::int32_t*>(d_dry.p);
+        cfg.dry_multi_column = 1;
+        cfg.dry_multiplier   = 0.8F;
+        DeviceBuffer d_rows = to_device(rows), d_lp = to_device(lp), d_pos = to_device(positions),
+                     d_prior = to_device(prior), d_cfg = device_config(cfg);
+        GuardedDeviceBuffer d_dr(sizeof(std::int32_t)), d_ca(sizeof(std::int32_t) * 16),
+            d_pq(sizeof(float) * 16), d_cf(sizeof(float));
+        Tensor t_r(d_rows.p, DType::I32, {n, 1}), t_l(d_lp.p, DType::FP32, {n, 1}), t_p(d_pos.p, DType::I32, {1});
+        Tensor t_dr(d_dr.data(), DType::I32, {1}), t_ca(d_ca.data(), DType::I32, {16, 1}),
+            t_pq(d_pq.data(), DType::FP32, {16, 1}), t_cf(d_cf.data(), DType::FP32, {1});
+
+        ops::speculative_sample_sparse_drafts(t_r, t_l, nullptr, static_cast<const ops::SamplingConfig*>(d_cfg.p),
+                                              t_p, 0, t_dr, t_ca, t_pq, t_cf, context.stream);
+        context.synchronize();
+        failures += verify_exact("dry draft step 0 penalizes token 10", read<std::int32_t>(d_dr, 1), {11});
+
+        ops::speculative_sample_sparse_drafts(t_r, t_l, nullptr, static_cast<const ops::SamplingConfig*>(d_cfg.p),
+                                              t_p, 1, t_dr, t_ca, t_pq, t_cf, context.stream,
+                                              Tensor(d_prior.p, DType::I32, {1, 1}));
+        context.synchronize();
+        failures += verify_exact("dry draft step 1 ignores step-0 DRY", read<std::int32_t>(d_dr, 1), {10});
+    }
+
+    // 4. filter_combined_branch_masks with dry_multi_column = 1: col 0 clears branch bit, col 1 DRY
+    //    penalizes masked kContentOpen below kBranch so col 1 preserves its branch bit.
+    {
+        constexpr int domain        = 256;
+        constexpr int cols          = 2;
+        constexpr int k             = 1;
+        constexpr int words_per_col = (domain + 31) / 32;
+        constexpr int kBranch       = 1;
+        constexpr int kJsonOpen     = 3;
+        constexpr int kContentOpen  = 5;
+        const std::uint32_t both_mask = (1U << kBranch) | (1U << kJsonOpen);
+        std::vector<std::uint16_t> bits(static_cast<std::size_t>(domain) * cols, f32_to_bf16(-20.0F));
+        for (int c = 0; c < cols; ++c) {
+            bits[c * domain + kContentOpen] = f32_to_bf16(10.0F);
+            bits[c * domain + kBranch]      = f32_to_bf16(6.0F);
+            bits[c * domain + kJsonOpen]    = f32_to_bf16(4.0F);
+        }
+        std::vector<std::uint32_t> masks(static_cast<std::size_t>(cols) * words_per_col, 0U);
+        masks[0]                 = both_mask;
+        masks[words_per_col + 0] = both_mask;
+        DeviceBuffer d_logits    = upload_logits(bits);
+        DeviceBuffer d_drafts    = to_device<std::int32_t>({7});
+        DeviceBuffer d_extents   = to_device<std::int32_t>({k});
+        DeviceBuffer d_dry       = to_device(pack_dry_multi({{}, {{kContentOpen, 8.0F}}}));
+        GuardedDeviceBuffer d_masks(masks.size() * sizeof(std::uint32_t));
+        d_masks.copy_from_host(masks.data(), d_masks.bytes());
+        ops::SamplingConfig cfg;
+        cfg.dry               = static_cast<const std::int32_t*>(d_dry.p);
+        cfg.dry_multi_column  = 1;
+        cfg.dry_multiplier    = 0.8F;
+        cfg.mask              = {static_cast<const std::uint32_t*>(d_masks.data()), words_per_col};
+        cfg.branch_tool_token = kBranch;
+        cfg.branch_mask_words = static_cast<std::uint32_t*>(d_masks.data());
+        DeviceBuffer d_cfg    = device_config(cfg);
+        ops::filter_combined_branch_masks(Tensor(d_logits.p, g_logits_dtype, {domain, cols, 1}), domain,
+                                          static_cast<const ops::SamplingConfig*>(d_cfg.p), context.stream,
+                                          Tensor(d_drafts.p, DType::I32, {k, 1}),
+                                          Tensor(d_extents.p, DType::I32, {1}));
+        context.synchronize();
+        std::vector<std::uint32_t> expected_masks(static_cast<std::size_t>(cols) * words_per_col, 0U);
+        expected_masks[0]                 = 1U << kJsonOpen;
+        expected_masks[words_per_col + 0] = both_mask;
+        failures += verify_exact("dry multi-column filter_combined_branch_masks",
+                                 read<std::uint32_t>(d_masks, expected_masks.size()), expected_masks);
+    }
+
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(speculative_round) {
@@ -3326,6 +3681,7 @@ INFERNIX_OP_TEST(speculative_round) {
     failures += batched_sampling_workspace_stride_case();
     failures += sample_sparse_drafts_case();
     failures += compact_sample_and_accept_suite();
+    failures += dry_multi_column_oracle_suite();
     std::size_t sparse_peak = 0;
     // Each row is one warp whose K + 1 lanes are the draft columns, so K is swept over the lane-layout
     // boundaries (1-2, the power-of-two edges 7-9 and 15-17, a full warp at 30-31) and a spread between;

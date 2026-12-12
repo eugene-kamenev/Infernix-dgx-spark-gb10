@@ -29,6 +29,7 @@ def chat_request(
     }
     if stream:
         payload["stream_options"] = {"include_usage": True}
+        payload["return_progress"] = True
     if tools is not None:
         payload["tools"] = list(tools)
         payload["tool_choice"] = "auto"
@@ -41,6 +42,9 @@ def chat_request(
 
 
 class ChatStreamAdapter:
+    def __init__(self) -> None:
+        self._admitted = False
+
     def consume(self, event: SseEvent) -> list[ProtocolEvent]:
         if event.data == "[DONE]":
             return [ProtocolEvent("terminal", "done", event.received_ns)]
@@ -69,22 +73,19 @@ class ChatStreamAdapter:
         if not isinstance(choices, list):
             raise ServeProtocolError("OpenAI Chat SSE payload has no choices array")
         normalized: list[ProtocolEvent] = []
+        # The initial progress event marks generation start. The role now travels
+        # with real output, too late to schedule a second request during prefill.
+        if not self._admitted and isinstance(payload.get("prompt_progress"), dict):
+            self._admitted = True
+            normalized.append(ProtocolEvent(
+                "accepted", "prompt_progress", event.received_ns, payload=payload, response_id=response_id
+            ))
         for choice in choices:
             if not isinstance(choice, dict):
                 raise ServeProtocolError("OpenAI Chat choice is not an object")
             delta = choice.get("delta")
             if not isinstance(delta, dict):
                 raise ServeProtocolError("OpenAI Chat choice has no delta object")
-            if delta.get("role") == "assistant":
-                normalized.append(
-                    ProtocolEvent(
-                        "accepted",
-                        "assistant_role",
-                        event.received_ns,
-                        payload=payload,
-                        response_id=response_id,
-                    )
-                )
             outputs: list[str] = []
             for key in ("content", "reasoning_content"):
                 value = delta.get(key)

@@ -346,6 +346,8 @@ struct ProgramOptions {
     // final-mixer output of a max_context window and one tile of FP32 logits.
     bool causal_scoring = false;
     std::uint32_t prefill_chunk   = 1024;
+    // EngineOptions::prefill_layer_steps: decoder layers per prefill unit (0: the whole call).
+    std::uint32_t prefill_layer_steps = 0;
     // Main KV capacity in tokens, shared by every lane.
     std::uint32_t kv_capacity_tokens = 0;
     KvCacheStorage kv_cache          = KvCacheStorage::Int8Group64;

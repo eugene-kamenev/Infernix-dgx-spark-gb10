@@ -106,6 +106,13 @@ void ProgramImpl::measure_cpu_rate(std::uint64_t record_stride) {
         };
         cudaStream_t stream = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        // The probe's stream comes back on every way out: a CUDA error or a team failure throws from rate().
+        struct StreamGuard {
+            cudaStream_t& stream;
+            ~StreamGuard() {
+                if (stream != nullptr) { (void)cudaStreamDestroy(stream); }
+            }
+        } stream_guard{stream};
         const std::uint64_t source_stride = layers.front().moe.bank->planes.record_stride; // ≤ the staging pitch
         // Jobs per second at `columns` columns: the best of kRepeats timed batches, as the link probe
         // takes its best (a batch another process slowed would otherwise move the splits between
@@ -152,6 +159,7 @@ void ProgramImpl::measure_cpu_rate(std::uint64_t record_stride) {
         cpu_expert_rate_ = expert_rate;
         cpu_column_rate_ = column_rate;
         CUDA_CHECK(cudaStreamDestroy(stream));
+        stream = nullptr;
     }
     std::string how = measured ? (tier_ ? "measured on the SSD tier's RAM copies" : "measured")
                                : "reference: no expert records in RAM yet";

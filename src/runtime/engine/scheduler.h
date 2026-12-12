@@ -16,15 +16,14 @@
 
 namespace infernix::runtime {
 
-// Decode share between prefill units (temporary switches INFERNIX_TMP_DECODE_SHARE and
-// INFERNIX_TMP_DECODE_SHARE_MIN_TOKENS). Each cycle runs one Control/Decode batch before its
-// prefill turn. After an ordinary prefill unit of wall time P that leaves at least
-// `min_remaining_tokens` of its prompt (counted at unit boundaries) while another lane waits to
-// decode, prefill turns yield until Control/Decode work has had share * P of wall time (the next
-// cycle's batch included), so decode gets share / (1 + share) of the wall time while a long prompt
-// prefills; share 0 is today's one batch per unit. A prompt's last unit earns no share. Only whole
-// units interleave, so every prompt keeps its chunk grid and every output bit is unchanged.
-// Replay and recovering requests never yield.
+// Decode share between prefill units (EngineOptions::decode_share, infernix-serve --decode-share).
+// Each cycle runs one Control/Decode batch before its prefill turn. After an ordinary prefill unit of
+// wall time P that leaves at least `min_remaining_tokens` of its prompt (counted at unit boundaries)
+// while another lane waits to decode, prefill turns yield until Control/Decode work has had
+// share * P of wall time (the next cycle's batch included), so decode gets share / (1 + share) of the
+// wall time while a long prompt prefills; share 0 is one batch per unit. A prompt's last unit earns no
+// share. Only whole units interleave, so every prompt keeps its chunk grid and every output bit is
+// unchanged. Replay and recovering requests never yield.
 struct DecodeShare {
     double share                       = 0.0; // in [0, 1]
     std::uint32_t min_remaining_tokens = 0;

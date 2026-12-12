@@ -19,7 +19,8 @@ TTFT = t1 - t0
 ```
 
 TTFT includes body upload, input preparation, queuing, prefill and first output. HTTP headers,
-assistant-role chunks, usage and empty deltas do not count as output. A failure before `t1` has no
+role-only chunks, usage and empty deltas do not count as output. Chat uses the first `prompt_progress`
+event for `ta`; text delivered with the assistant role counts toward `t1`. A failure before `t1` has no
 TTFT; a later failure retains the TTFT already measured.
 
 The trace retains timestamps and sizes for every nonempty output event, without duplicating its

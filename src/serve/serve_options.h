@@ -68,6 +68,13 @@ struct ServeOptions {
     std::uint32_t max_concurrency      = 4;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
+    // --decode-share S: EngineOptions::decode_share, the clock share a long prompt's prefill gives
+    // the other lanes' decode. Unset: 0.5 when max_concurrency > 1 (measured on GB10: a 22k-token
+    // prompt otherwise freezes resident decoders for its whole prefill), 0 otherwise.
+    std::optional<double> decode_share;
+    // --prefill-layer-steps N: EngineOptions::prefill_layer_steps. Unset: 8 when
+    // decode_share > 0 and max_concurrency > 1, else 0.
+    std::optional<std::uint32_t> prefill_layer_steps;
     std::uint32_t prefill_chunk        = 0; // 0: the model's default (EngineOptions)
     bool original_int8_prefill_kernel  = false;
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
@@ -132,6 +139,9 @@ struct ServeOptions {
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for thinking requests without a
     // token constraint (conclude by default to prevent runaway circular thinking).
     infernix::ReasoningLoopAction reasoning_loop = infernix::ReasoningLoopAction::Conclude;
+    // The answer stream's degeneration guard (--content-guard): a long run of one character (a
+    // periodic content tail) stops the request. Off by default.
+    infernix::ReasoningLoopAction content_guard = infernix::ReasoningLoopAction::Off;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
     bool log_colours       = false; // --log-colours on|off: colour the console stats lines

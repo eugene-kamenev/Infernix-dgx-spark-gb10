@@ -43,14 +43,15 @@
 
 namespace infernix::runtime {
 
-// The decode share's temporary A/B switches (DecodeShare), read once at Engine construction:
-// INFERNIX_TMP_DECODE_SHARE in [0, 1] (unset: 0) and INFERNIX_TMP_DECODE_SHARE_MIN_TOKENS
-// (unset: 0).
-[[nodiscard]] inline DecodeShare decode_share_from_environment() {
+// The scheduler's decode share from EngineOptions (infernix-serve --decode-share). Units stay whole,
+// so a nonzero share changes timing only.
+[[nodiscard]] inline DecodeShare decode_share_from_options(const EngineOptions& options) {
+    if (!(options.decode_share >= 0.0 && options.decode_share <= 1.0)) {
+        throw std::invalid_argument("decode share must lie in [0, 1]");
+    }
     DecodeShare policy;
-    policy.share                = temporary_switches::number("INFERNIX_TMP_DECODE_SHARE", 0.0, 0.0, 1.0);
-    policy.min_remaining_tokens = static_cast<std::uint32_t>(temporary_switches::integer(
-        "INFERNIX_TMP_DECODE_SHARE_MIN_TOKENS", 0, 0, std::numeric_limits<std::uint32_t>::max()));
+    policy.share                = options.decode_share;
+    policy.min_remaining_tokens = options.decode_share_min_remaining_tokens;
     return policy;
 }
 
@@ -157,7 +158,7 @@ public:
                 .total_bytes   = options.speculative.ngram_archive_bytes});
         }
         diagnostics_ = options.diagnostic_observer;
-        scheduler_.set_decode_share(decode_share_from_environment());
+        scheduler_.set_decode_share(decode_share_from_options(options));
         if (options.context_cache.enabled &&
             !options.context_cache.hybrid.persistent_file.empty()) {
             prefix_save_interval_ = options.context_cache.hybrid.persistent_save_interval;
@@ -1126,6 +1127,11 @@ private:
         finish_engine_phase(completion, EngineHostPhase::CommitOutput);
         result.engine_timing       = request->host_timing.public_snapshot();
         result.first_output_timing = request->first_output_timing;
+        // The snapshot runtime_stats() returns is published before the result: a caller that reads the counters
+        // after its result sees this request's (its ablation gate decision, its last round's tokens). Every
+        // caller is on the worker thread, which owns the state the snapshot reads; the gauges still count this
+        // request as running until the publication after its slot is released.
+        publish_runtime_stats();
         {
             std::lock_guard lock(request->mutex);
             if (request->response_done) { return; }

@@ -191,6 +191,14 @@ struct SemanticThinkingState {
     bool loop_detected                 = false;
     std::uint32_t loop_thinking_tokens = 0;
     float loop_coverage                = 0.0F;
+    // Content guard: the answer stream's degeneration (a long run of one character, the periodic
+    // tail's measure) and the content token count its interval reads. Off by default.
+    ReasoningLoopAction content_guard = ReasoningLoopAction::Off;
+    std::string content_tail;
+    std::uint32_t content_next_check = kLoopCheckTokens;
+    std::uint32_t content_tokens     = 0;
+    bool content_detected            = false;
+    float content_coverage           = 0.0F;
 };
 
 struct StopMatch {
@@ -446,6 +454,8 @@ public:
                                                             : PrefixExecutionTracker::Phase::Off;
         semantic.budget = thinking.budget;
         semantic.loop   = thinking.loop;
+        // A grammar may require arbitrary runs inside structured data.
+        semantic.content_guard = content_constrained_ ? ReasoningLoopAction::Off : thinking.content_guard;
         // The semantic tracker counts the model's own thinking tokens for every response that starts
         // in thinking: the request log reports that count (model_thinking_tokens), so it must run
         // without a budget too (NInfer Neroued/ninfer#373; it used to stay 0 unless a budget was
@@ -743,6 +753,13 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 impl_->preview_semantic.in_reasoning    = false;
                 impl_->preview_semantic.control_pending = false;
             }
+        } else if (impl_->preview_semantic.content_guard != ReasoningLoopAction::Off &&
+                   !impl_->preview_semantic.content_detected && !impl_->preview_state.in_tool_call &&
+                   token != impl_->markers.tool_call) {
+            // The answer stream's guard: the periodic tail reads the last 2,048 content characters,
+            // so a run of one character (a dash/equals/whitespace period) fires within it.
+            ++impl_->preview_semantic.content_tokens;
+            append_tail(decoded.bytes, impl_->preview_semantic.content_tail);
         }
 
         const bool stop_token =
@@ -808,6 +825,23 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 semantic.control_pending = true;
                 return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
             }
+            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            return complete(count, FinishReason::OutputLimit);
+        }
+    }
+    // Content guard: once per kLoopCheckTokens content tokens, at the end of a round. The same
+    // periodic-tail measure: the last 2,048 content characters are one period at most 64 long
+    // repeated (a run of dashes, equals or whitespace) counts as full coverage.
+    if (semantic.content_guard != ReasoningLoopAction::Off && !semantic.in_reasoning &&
+        !semantic.content_detected && semantic.content_tokens >= semantic.content_next_check) {
+        semantic.content_next_check = (semantic.content_tokens / kLoopCheckTokens + 1) * kLoopCheckTokens;
+        // A long trailing run is the short form of the periodic tail (the 1,344-dash degeneration is
+        // below the 2,048-character periodic window).
+        const bool run        = trailing_run(semantic.content_tail) >= kContentRunChars;
+        const double coverage = (run || periodic_tail(semantic.content_tail)) ? 1.0 : 0.0;
+        if (coverage >= kLoopCoverage) {
+            semantic.content_detected = true;
+            semantic.content_coverage = static_cast<float>(coverage);
             terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
             return complete(count, FinishReason::OutputLimit);
         }

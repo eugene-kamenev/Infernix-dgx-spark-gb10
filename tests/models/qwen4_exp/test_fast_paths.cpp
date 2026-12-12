@@ -1152,6 +1152,35 @@ int main() {
                           "expert-a4-residual-decode candidate rejects unsupported geometry");
     }
 
+    // mtp-rows: the Qwen4-35B-A3B's MTP rounds of two or more rows (the 2,048-hidden geometry, the MTP drafter,
+    // more than one resident lane).
+    {
+        const FastPathConfiguration qwen4_35b{DenseKernels::Q8, false, KvCacheStorage::Int8Group64, q::kQwen4MoeHidden};
+        infernix::EngineOptions mtp;
+        mtp.speculative.backend = infernix::SpeculativeBackend::Mtp;
+        mtp.max_concurrency     = 2;
+        failures += check(q::fast_path_applies(FastPath::MtpRows, qwen4_35b, mtp),
+                          "mtp-rows applies on the 2,048-hidden geometry with MTP and two lanes");
+        failures += check(!q::fast_path_applies(FastPath::MtpRows, qwen4_35b, options),
+                          "mtp-rows needs the MTP drafter");
+        mtp.max_concurrency = 1;
+        failures += check(!q::fast_path_applies(FastPath::MtpRows, qwen4_35b, mtp),
+                          "mtp-rows is plain decode on one lane");
+        mtp.max_concurrency = 2;
+        failures += check(!q::fast_path_applies(FastPath::MtpRows, dense8, mtp),
+                          "mtp-rows is the 2,048-hidden geometry's, not the 2,560 one's");
+        failures += check(q::fast_path_qualified(FastPath::MtpRows, qwen4_35b),
+                          "mtp-rows is qualified for the Qwen4-35B's Q8/A16/INT8 configuration");
+        failures += check(!q::fast_path_qualified(FastPath::MtpRows,
+                              {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, q::kFlashNextHidden}),
+                          "mtp-rows qualification must not extend to Flash-Next");
+        selection.paths = {FastPath::MtpRows};
+        failures += check(!selection.request_invariant(), "shared MTP draft lengths couple requests");
+        failures += check(!q::fast_path_qualified(FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Int8Group64}),
+                          "mtp-rows has no FP8 dense route");
+        failures += check(infernix::parse_fast_path("mtp-rows") == FastPath::MtpRows, "mtp-rows parses");
+    }
+
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Qwen3.8-Flash-Next fast-path selection\n";
     return failures == 0 ? 0 : 1;
 }

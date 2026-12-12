@@ -203,6 +203,9 @@ void SseTransport::flush(Clock::time_point now) {
 }
 
 void SseTransport::write(std::string_view item, Clock::time_point now) {
+    // An empty payload is a deferred event (the chat stream's role rides on the first token): nothing
+    // to send, and a zero-length sink write is not a disconnect.
+    if (item.empty()) { return; }
     if (cancelled_.load(std::memory_order_acquire) || !sink_.write(item.data(), item.size())) {
         mark_cancelled();
         throw ClientDisconnected();

@@ -54,6 +54,12 @@ std::string write_config(const std::string& text) {
 
 int main() {
     int failures       = 0;
+    try {
+        const auto dry = parse({"infernix-serve", "model.ninfer", "--dry-penalty-last-n", "-1"});
+        failures += check(dry.sampling_overrides.dry_penalty_last_n == -1, "DRY whole-history sentinel lost");
+    } catch (const std::invalid_argument&) {
+        failures += check(false, "DRY whole-history sentinel rejected");
+    }
     failures += check(parse({"infernix-serve", "model.ninfer"}).rope_yarn_factor == 1.0F,
                       "serving YaRN must default off");
     for (const auto* host : {"127.0.0.1", "127.1.2.3", "localhost", "::1", "[::1]"}) {
@@ -156,6 +162,42 @@ int main() {
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-tail-skip", "7"}).expert_tail_skip == 7 &&
                           parse({"infernix-serve", "model.ninfer"}).expert_tail_skip == 0,
                       "--expert-tail-skip did not parse (default off)");
+    // --decode-share: serve default 0.5 with more than one lane, 0 for a single lane; explicit wins.
+    failures += check(parse({"infernix-serve", "model.ninfer"}).decode_share.value_or(-1.0) == 0.5,
+                      "serve decode share did not default to 0.5 with multiple lanes");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--max-concurrency", "1"})
+                              .decode_share.value_or(-1.0) == 0.0,
+                      "serve decode share did not default to 0 for one lane");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--decode-share", "0"}).decode_share == 0.0 &&
+                          parse({"infernix-serve", "model.ninfer", "--decode-share", "1"}).decode_share == 1.0 &&
+                          parse({"infernix-serve", "model.ninfer", "--max-concurrency", "1",
+                                 "--decode-share", "0.25"}).decode_share == 0.25,
+                      "--decode-share did not parse (0-1, explicit wins over the default)");
+    failures += check(parse_error({"infernix-serve", "model.ninfer", "--decode-share", "1.5"})
+                              .find("decode-share") != std::string::npos,
+                      "--decode-share above 1 was admitted");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--config",
+                             write_config("decode-share = 0.25\n")})
+                              .decode_share.value_or(-1.0) == 0.25,
+                      "--config did not accept decode-share");
+    // --prefill-layer-steps: opt-in (0 by default), explicit wins, >64 rejected, --config accepts it.
+    failures += check(parse({"infernix-serve", "model.ninfer"}).prefill_layer_steps.value_or(999) == 0,
+                      "prefill layer steps did not default to 0");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--max-concurrency", "4"})
+                              .prefill_layer_steps.value_or(999) == 0,
+                      "prefill layer steps did not stay 0 with multiple lanes");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--prefill-layer-steps", "4"})
+                              .prefill_layer_steps.value_or(999) == 4 &&
+                          parse({"infernix-serve", "model.ninfer", "--prefill-layer-steps", "0"})
+                              .prefill_layer_steps.value_or(999) == 0,
+                      "--prefill-layer-steps did not parse (explicit wins, 0 disables)");
+    failures += check(parse_error({"infernix-serve", "model.ninfer", "--prefill-layer-steps", "65"})
+                              .find("prefill-layer-steps") != std::string::npos,
+                      "--prefill-layer-steps above 64 was admitted");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--config",
+                             write_config("prefill-layer-steps = 4\n")})
+                              .prefill_layer_steps.value_or(999) == 4,
+                      "--config did not accept prefill-layer-steps");
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-a4-activations"}).expert_a4_activations &&
                           !parse({"infernix-serve", "model.ninfer"}).expert_a4_activations,
                       "--expert-a4-activations did not parse (default off)");

@@ -1,0 +1,39 @@
+# TWO CONCURRENT SESSIONS AT 524,288 TOKENS EACH on FastQ-RHT16: 2 x 524,288 = 1,048,576 tokens
+# resident together (two lanes, INT8 KV). 524,288 is 2x the model's native 262,144-token window, so
+# this recipe sets rope-yarn-factor = 2; the one-lane extended equivalent is qwen3.8-fastq-1m-1lane
+# (1,048,576) and the native-window presets are qwen3.8-fastq-262k-1lane / -262k-4lane.
+# max-context = 524,288 per lane is the whole request window (prompt + generated tokens share it);
+# `kv-capacity = "auto"` sizes the pool to the lanes' bound (max-context x max-concurrency, page
+# rounded: 2 x 524,352 = 1,048,704 tokens, ~14.22 GiB), so no lane runs short.
+# Context beyond the model's native window is YaRN-extended: quality there is not qualified by the
+# artifact's acceptance policy, and the first token of a full window costs several minutes. The
+# extended 1,048,576-token single-lane run measured 438.6 s of prefill on HC4; this two-lane layout has
+# not been measured on FastQ-RHT16 yet.
+# The prefill chunk stays at 12,288 and the n-gram row cache at 2 GiB, like the other full-window
+# multi-lane recipes: two 524K windows plus FastQ-RHT16's ~70 GiB of weights leave too little unified
+# memory for the single-stream 16,384 chunk and 16 GiB cache. The launcher exports
+# INFERNIX_DRAFT_EXPERT_PRUNE=0.10.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
+# The repository's serving default. The bare Qwen template defaults to `xhigh`, which multiplies
+# thinking tokens (~8x) and, on a tight --default-max-tokens, can spend the whole budget before the
+# answer; pass --reasoning-effort xhigh (or low) to choose another level per launch/request.
+reasoning-effort = "medium"
+# The repository's FastQ-RHT16 default: routed experts with NVIDIA-calibrated 4-bit activations
+# (A4). It changes the output bits: validate with the quality gate for scored work.
+expert-a4-activations = true
+max-context = 524288
+rope-yarn-factor = 2
+max-concurrency = 2
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 12288
+default-max-tokens = 32768
+decode-share = 0.5
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+host-context-mib = 4096

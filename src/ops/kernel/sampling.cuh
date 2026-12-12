@@ -809,7 +809,7 @@ __global__ void __launch_bounds__(256)
             local_nonfinite = 1;
             continue;
         }
-        const float x = sampling_adjusted_logit(raw, v, raw_cfg, overlay, overlay_len);
+        const float x = sampling_adjusted_logit(raw, v, raw_cfg, overlay, overlay_len, col);
         if (!isfinite(x)) {
             local_nonfinite = 1;
             continue;
