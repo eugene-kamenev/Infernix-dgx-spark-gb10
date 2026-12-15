@@ -434,6 +434,7 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                         std::int32_t stream_mean_first_column = 0,
                         const Tensor* next_norm_weight = nullptr,
                         Tensor* next_norm_out = nullptr,
-                        float next_norm_eps = 0.0F);
+                        float next_norm_eps = 0.0F,
+                        Tensor* residual_fp8_scale = nullptr);
 
 } // namespace infernix::ops

@@ -28,6 +28,9 @@ void launch(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaStream_t stream
 void launch_nvfp4_a4_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                 cudaStream_t stream) {
     switch (p.k) {
+    case 512:
+        launch<512, 64, 3>(p, output, stream);
+        return;
     case 2048:
         launch<2048, 64, 3>(p, output, stream);
         return;
@@ -59,6 +62,9 @@ void launch_nvfp4_a4_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
 void launch_nvfp4_a4_tma_linear_narrow(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                        cudaStream_t stream) {
     switch (p.k) {
+    case 512:
+        launch<512, 128, 4>(p, output, stream);
+        return;
     case 2048:
         launch<2048, 128, 4>(p, output, stream);
         return;

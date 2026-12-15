@@ -284,7 +284,8 @@ template <bool IsQ8>
 __global__ void quant_hot_3bit_kernel(const bf16* __restrict__ bf16_head, const int8_t* __restrict__ q8_codes,
                                       const __half* __restrict__ q8_scales, int padded_k,
                                       const int32_t* __restrict__ hot_ids, uint4* __restrict__ dst_q3,
-                                      uint32_t* __restrict__ dst_s3, int hot_total, float ws2_3b) {
+                                      uint32_t* __restrict__ dst_s3, float* __restrict__ dst_radius, int hot_total,
+                                      float ws2_3b) {
     const int r = static_cast<int>(blockIdx.x);
     if (r >= hot_total) return;
     const int lane        = static_cast<int>(threadIdx.x);
@@ -294,6 +295,8 @@ __global__ void quant_hot_3bit_kernel(const bf16* __restrict__ bf16_head, const 
     static constexpr float kMults[9] = {0.55f, 0.65f, 0.74f, 0.82f, 0.90f, 0.96f, 1.02f, 1.10f, 1.20f};
 
     __shared__ uint32_t s_q[32];
+    float row_err2  = 0.0f;
+    float row_norm2 = 0.0f;
 
     for (int sg = 0; sg < 16; ++sg) {
         uint32_t words[12];
@@ -327,6 +330,12 @@ __global__ void quant_hot_3bit_kernel(const bf16* __restrict__ bf16_head, const 
                     }
                 }
             }
+            const float eff_s = decode_fp8_e4m3(best_sfp8) * ws2_3b;
+            const float h_hat = (eff_s > 0.0f) ? (decode_u3_lm(best_q) * eff_s) : 0.0f;
+            const float diff  = h - h_hat;
+            row_err2 += diff * diff;
+            row_norm2 += h * h;
+
             s_q[lane] = best_q;
             __syncwarp();
             if (lane == 0) {
@@ -356,13 +365,18 @@ __global__ void quant_hot_3bit_kernel(const bf16* __restrict__ bf16_head, const 
             dst_s3[(static_cast<int64_t>(n_blk) * 16 + sg) * 32 + row_lane] = sc_pack;
         }
     }
+    row_err2  = warp_sum(row_err2);
+    row_norm2 = warp_sum(row_norm2);
+    if (lane == 0 && dst_radius != nullptr) {
+        dst_radius[gid] = sqrtf(fmaxf(row_err2, 1e-6f * row_norm2)) * 1.0001f;
+    }
 }
 
 template <bool IsQ8>
 __global__ void quant_cold_1bit_kernel(const bf16* __restrict__ bf16_head, const int8_t* __restrict__ q8_codes,
                                        const __half* __restrict__ q8_scales, int padded_k,
                                        const int32_t* __restrict__ cold_ids, uint4* __restrict__ dst_q1,
-                                       __half* __restrict__ dst_rs1, int cold_rows) {
+                                       __half* __restrict__ dst_rs1, float* __restrict__ dst_radius, int cold_rows) {
     const int r = static_cast<int>(blockIdx.x);
     if (r >= cold_rows) return;
     const int lane     = static_cast<int>(threadIdx.x);
@@ -399,8 +413,14 @@ __global__ void quant_cold_1bit_kernel(const bf16* __restrict__ bf16_head, const
     sum_sq  = warp_sum(sum_sq);
     sum_abs = warp_sum(sum_abs);
     if (lane == 0) {
-        const float rs = (sum_abs > 1e-12f) ? (sum_sq / sum_abs) : 0.0f;
-        dst_rs1[r]     = __float2half(rs);
+        const float rs    = (sum_abs > 1e-12f) ? (sum_sq / sum_abs) : 0.0f;
+        const __half rs_h = __float2half(rs);
+        dst_rs1[r]        = rs_h;
+        if (dst_radius != nullptr) {
+            const float rs_q = __half2float(rs_h);
+            const float err2 = sum_sq - 2.0f * rs_q * sum_abs + static_cast<float>(kHidden) * rs_q * rs_q;
+            dst_radius[gid]  = sqrtf(fmaxf(err2, 1e-6f * sum_sq)) * 1.0001f;
+        }
     }
 }
 
@@ -1130,6 +1150,7 @@ TieredLmHeadWeights build_tiered_lm_head(const Tensor& bf16_head, const Weight& 
         out.w_rs1_cold = DeviceBuffer(static_cast<std::size_t>(out.cold_rows) * sizeof(__half));
         out.w_cold_ids = DeviceBuffer(static_cast<std::size_t>(out.cold_rows) * sizeof(int32_t));
     }
+    out.row_radius = DeviceBuffer(static_cast<std::size_t>(out.valid_rows) * sizeof(float));
 
     const int max_ids = std::max(out.hot_rows, out.cold_rows);
     if (max_ids > 0) {
@@ -1164,29 +1185,33 @@ TieredLmHeadWeights build_tiered_lm_head(const Tensor& bf16_head, const Weight& 
         std::memcpy(&max_amax, &amax_bits, sizeof(float));
         out.ws2_3b = (max_amax > 1e-12f) ? (max_amax / (2.15195f * 448.0f)) : 1e-6f;
 
+        auto* dst_radius = static_cast<float*>(out.row_radius.p);
         if (is_q8) {
             quant_hot_3bit_kernel<true><<<out.hot_rows, 32, 0, stream>>>(
                 nullptr, q8_codes, q8_scales, padded_k, static_cast<const int32_t*>(out.w_hot_ids.p),
-                static_cast<uint4*>(out.w_q3_hot.p), static_cast<uint32_t*>(out.w_s3_hot.p), out.hot_rows,
-                out.ws2_3b);
+                static_cast<uint4*>(out.w_q3_hot.p), static_cast<uint32_t*>(out.w_s3_hot.p), dst_radius,
+                out.hot_rows, out.ws2_3b);
         } else {
             quant_hot_3bit_kernel<false><<<out.hot_rows, 32, 0, stream>>>(
                 bf16_ptr, nullptr, nullptr, padded_k, static_cast<const int32_t*>(out.w_hot_ids.p),
-                static_cast<uint4*>(out.w_q3_hot.p), static_cast<uint32_t*>(out.w_s3_hot.p), out.hot_rows,
-                out.ws2_3b);
+                static_cast<uint4*>(out.w_q3_hot.p), static_cast<uint32_t*>(out.w_s3_hot.p), dst_radius,
+                out.hot_rows, out.ws2_3b);
         }
         CUDA_CHECK(cudaGetLastError());
     }
 
     if (out.cold_rows > 0) {
+        auto* dst_radius = static_cast<float*>(out.row_radius.p);
         if (is_q8) {
             quant_cold_1bit_kernel<true><<<out.cold_rows, 32, 0, stream>>>(
                 nullptr, q8_codes, q8_scales, padded_k, static_cast<const int32_t*>(out.w_cold_ids.p),
-                static_cast<uint4*>(out.w_q1_cold.p), static_cast<__half*>(out.w_rs1_cold.p), out.cold_rows);
+                static_cast<uint4*>(out.w_q1_cold.p), static_cast<__half*>(out.w_rs1_cold.p), dst_radius,
+                out.cold_rows);
         } else {
             quant_cold_1bit_kernel<false><<<out.cold_rows, 32, 0, stream>>>(
                 bf16_ptr, nullptr, nullptr, padded_k, static_cast<const int32_t*>(out.w_cold_ids.p),
-                static_cast<uint4*>(out.w_q1_cold.p), static_cast<__half*>(out.w_rs1_cold.p), out.cold_rows);
+                static_cast<uint4*>(out.w_q1_cold.p), static_cast<__half*>(out.w_rs1_cold.p), dst_radius,
+                out.cold_rows);
         }
         CUDA_CHECK(cudaGetLastError());
     }

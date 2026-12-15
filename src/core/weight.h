@@ -148,6 +148,10 @@ struct Weight {
     float input_scale = 0.0F;
     // bf16_p12: the parent's escape list.
     const void* escapes = nullptr;
+    // Optional borrowed pointer to a pre-packed FP8 E4M3 copy for HC Q8 fast-path execution.
+    // Ownership lives in Forward::hc_fp8_buffers_ (keyed by &Weight in Forward::hc_fp8_map_);
+    // valid only for the lifetime of the owning Forward instance.
+    const std::uint8_t* prepacked_fp8 = nullptr;
 };
 
 } // namespace infernix

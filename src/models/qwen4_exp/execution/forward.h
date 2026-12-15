@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace infernix::ops {
@@ -329,7 +330,7 @@ public:
     void embed(const ForwardBatch& batch, Tensor& residual);
     void layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap = nullptr,
                const Tensor* pre_norm = nullptr, const Tensor* next_norm_weight = nullptr,
-               Tensor* next_norm_out = nullptr);
+               Tensor* next_norm_out = nullptr, Tensor* residual_fp8_scale = nullptr);
     // layer() in two halves, for a walk whose MoE runs once over several chunks' columns (every
     // step of both halves acts column by column, so the outputs are layer()'s bit for bit).
     // layer_mixer runs everything before the MoE and writes its input xm (BF16 [H, T]) and its
@@ -424,7 +425,7 @@ private:
     // The attention half's inject (y with its coefficients `pending`) into the residual, then the MLP
     // half's mix. `inject` receives the MLP half's coefficients and must not be `pending`.
     Tensor inject_mix(const HyperConnectionParameters& p, const Tensor& y, const Tensor& pending, Tensor& residual,
-                      Tensor* inject, Tensor* into = nullptr);
+                      Tensor* inject, Tensor* into = nullptr, Tensor* residual_fp8_scale = nullptr);
     // The layer's token mixer (GDN or QSA attention) over its mixed input.
     Tensor mixer(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xa);
     Tensor gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch);
@@ -457,7 +458,7 @@ private:
                const ForwardBatch* batch = nullptr, std::int32_t route_columns = -1, const Tensor* inject = nullptr,
                Tensor* residual = nullptr, const Tensor* stream_mean = nullptr,
                std::int32_t stream_mean_first_column = 0, const Tensor* next_norm_weight = nullptr,
-               Tensor* next_norm_out = nullptr);
+               Tensor* next_norm_out = nullptr, Tensor* residual_fp8_scale = nullptr);
     void wait_layer(const ForwardBatch& batch, std::size_t entry);
     void mtp_block(const MtpCall& call, const Tensor& residual);
     [[nodiscard]] ops::ScreenedHeadPolicy screened_policy(bool proposal, const Tensor& x, cudaStream_t s);
@@ -499,6 +500,9 @@ private:
     std::uint64_t split_cpu_experts_ = 0, split_streamed_experts_ = 0;
     // Borrowed Program-owned per-head selection counters and optional exact audit buffer.
     ScreenedHeadStats screened_stats_;
+    // Pre-packed FP8 E4M3 HC mixer weights when hc-i8-residual is enabled (~338 MiB).
+    std::vector<DeviceBuffer> hc_fp8_buffers_;
+    std::unordered_map<const Weight*, const std::uint8_t*> hc_fp8_map_;
 
 public:
     struct SplitStats {

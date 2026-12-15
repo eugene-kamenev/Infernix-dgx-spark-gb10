@@ -7,8 +7,10 @@
 #include "core/pdl.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -314,6 +316,594 @@ __global__ void __launch_bounds__(Threads) inject_inv_rms_vec8_kernel(const bf16
     const float inv = rsqrtf(block_sum(sum, scratch) / static_cast<float>(hidden) + eps);
     if (threadIdx.x == 0) {
         inv_rms[static_cast<std::size_t>(t) * streams + s] = inv;
+    }
+}
+
+__device__ __forceinline__ float block_max_and_sum(float val_max, float val_sum, float* scratch_max,
+                                                   float* scratch_sum) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val_max = fmaxf(val_max, __shfl_xor_sync(0xFFFFFFFFU, val_max, offset));
+        val_sum += __shfl_xor_sync(0xFFFFFFFFU, val_sum, offset);
+    }
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (lane == 0) {
+        scratch_max[warp] = val_max;
+        scratch_sum[warp] = val_sum;
+    }
+    __syncthreads();
+    float tot_max = 0.0F;
+    float tot_sum = 0.0F;
+    for (int w = 0; w < blockDim.x / 32; ++w) {
+        tot_max = fmaxf(tot_max, scratch_max[w]);
+        tot_sum += scratch_sum[w];
+    }
+    if (threadIdx.x == 0) { scratch_max[0] = tot_max; }
+    __syncthreads();
+    return tot_sum;
+}
+
+template <int Threads = kVec8Threads2048>
+__global__ void __launch_bounds__(Threads) quantize_fp8_vec8_kernel(const bf16* __restrict__ residual,
+                                                                    std::uint8_t* __restrict__ h_fp8,
+                                                                    float* __restrict__ h_scale,
+                                                                    float* __restrict__ eff_inv_rms, int hidden,
+                                                                    int streams, int width, float eps) {
+    __shared__ float scratch[2][Threads / 32];
+    const int s = blockIdx.x;
+    const int t = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
+                                   : static_cast<int>(blockIdx.y);
+    const int d = threadIdx.x * 8;
+    const std::size_t off = static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d;
+    const uint4 r_packed  = *reinterpret_cast<const uint4*>(residual + off);
+    const bf16* rs        = reinterpret_cast<const bf16*>(&r_packed);
+    float v[8];
+    float local_max = 0.0F;
+    float local_sum = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j]      = __bfloat162float(rs[j]);
+        local_max = fmaxf(local_max, fabsf(v[j]));
+        local_sum += v[j] * v[j];
+    }
+    const float tot_sum = block_max_and_sum(local_max, local_sum, scratch[0], scratch[1]);
+    const float sc      = fmaxf(scratch[0][0] * (1.0F / 448.0F), 1e-12F);
+    const float inv_sc  = 1.0F / sc;
+    uint2 out_fp8;
+    auto* out_u16 = reinterpret_cast<std::uint16_t*>(&out_fp8);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const __nv_fp8x2_storage_t pk =
+            __nv_cvt_float2_to_fp8x2(make_float2(v[2 * p] * inv_sc, v[2 * p + 1] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+        out_u16[p] = static_cast<std::uint16_t>(pk);
+    }
+    *reinterpret_cast<uint2*>(h_fp8 + off) = out_fp8;
+    if (threadIdx.x == 0) {
+        const std::size_t st_idx = static_cast<std::size_t>(t) * streams + s;
+        const float inv_rms_true = rsqrtf(tot_sum / static_cast<float>(hidden) + eps);
+        h_scale[st_idx]          = sc;
+        eff_inv_rms[st_idx]      = sc * inv_rms_true;
+    }
+}
+
+template <int Threads = kVec8Threads2048>
+__global__ void __launch_bounds__(Threads) dequantize_fp8_vec8_kernel(const std::uint8_t* __restrict__ h_fp8,
+                                                                      const float* __restrict__ h_scale,
+                                                                      bf16* __restrict__ residual, int hidden,
+                                                                      int streams, int width) {
+    const int s           = blockIdx.x;
+    const int t           = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
+                                             : static_cast<int>(blockIdx.y);
+    const int d           = threadIdx.x * 8;
+    const std::size_t off = static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d;
+    const float sc        = h_scale[static_cast<std::size_t>(t) * streams + s];
+    const uint2 r_fp8     = *reinterpret_cast<const uint2*>(h_fp8 + off);
+    const auto* pairs_u16 = reinterpret_cast<const std::uint16_t*>(&r_fp8);
+    uint4 out_packed;
+    auto* out_bf2 = reinterpret_cast<__nv_bfloat162*>(&out_packed);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const __half2_raw hraw = __nv_cvt_fp8x2_to_halfraw2(pairs_u16[p], __NV_E4M3);
+        const float2 f2        = __half22float2(*reinterpret_cast<const __half2*>(&hraw));
+        out_bf2[p]             = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+    }
+    *reinterpret_cast<uint4*>(residual + off) = out_packed;
+}
+
+template <int Threads = kVec8Threads2048>
+__global__ void __launch_bounds__(Threads) inject_inv_rms_fp8_vec8_kernel(
+    const bf16* __restrict__ y_in, const float* __restrict__ inject, std::uint8_t* __restrict__ h_fp8,
+    float* __restrict__ h_scale, int hidden, int streams, int width, float eps, float* __restrict__ eff_inv_rms) {
+    pdl::enter();
+    __shared__ float scratch[2][Threads / 32];
+    const int s             = blockIdx.x;
+    const int t             = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
+                                               : static_cast<int>(blockIdx.y);
+    const int d             = threadIdx.x * 8;
+    const std::size_t st_i  = static_cast<std::size_t>(t) * streams + s;
+    const float inj         = inject[st_i];
+    const float prev_sc     = h_scale[st_i];
+    const bf16* yin         = y_in + static_cast<std::size_t>(t) * hidden + d;
+    std::uint8_t* x_fp8     = h_fp8 + static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d;
+
+    const uint2 x_in_fp8      = *reinterpret_cast<const uint2*>(x_fp8);
+    const auto* x_pairs_u16   = reinterpret_cast<const std::uint16_t*>(&x_in_fp8);
+    const uint4 yin_in_packed = *reinterpret_cast<const uint4*>(yin);
+    const bf16* yin_in        = reinterpret_cast<const bf16*>(&yin_in_packed);
+
+    float v[8];
+    float local_max = 0.0F;
+    float local_sum = 0.0F;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const __half2_raw hraw = __nv_cvt_fp8x2_to_halfraw2(x_pairs_u16[p], __NV_E4M3);
+        const float2 f2        = __half22float2(*reinterpret_cast<const __half2*>(&hraw));
+        v[2 * p]               = f2.x * prev_sc + inj * __bfloat162float(yin_in[2 * p]);
+        v[2 * p + 1]           = f2.y * prev_sc + inj * __bfloat162float(yin_in[2 * p + 1]);
+        local_max              = fmaxf(local_max, fmaxf(fabsf(v[2 * p]), fabsf(v[2 * p + 1])));
+        local_sum += v[2 * p] * v[2 * p] + v[2 * p + 1] * v[2 * p + 1];
+    }
+    const float tot_sum = block_max_and_sum(local_max, local_sum, scratch[0], scratch[1]);
+    const float new_sc  = fmaxf(scratch[0][0] * (1.0F / 448.0F), 1e-12F);
+    const float inv_sc  = 1.0F / new_sc;
+    uint2 out_fp8;
+    auto* out_u16 = reinterpret_cast<std::uint16_t*>(&out_fp8);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const __nv_fp8x2_storage_t pk =
+            __nv_cvt_float2_to_fp8x2(make_float2(v[2 * p] * inv_sc, v[2 * p + 1] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+        out_u16[p] = static_cast<std::uint16_t>(pk);
+    }
+    *reinterpret_cast<uint2*>(x_fp8) = out_fp8;
+    if (threadIdx.x == 0) {
+        const float inv_rms_true = rsqrtf(tot_sum / static_cast<float>(hidden) + eps);
+        h_scale[st_i]            = new_sc;
+        eff_inv_rms[st_i]        = new_sc * inv_rms_true;
+    }
+}
+
+// Single-CTA-per-token variant for streams == 4: reads y_in[t, 0..hidden-1] once instead of 4x.
+template <int Threads = kVec8Threads2048>
+__global__ void __launch_bounds__(Threads, Threads == 256 ? 4 : 3) inject_inv_rms_fp8_all4_vec8_kernel(
+    const bf16* __restrict__ y_in, const float* __restrict__ inject, std::uint8_t* __restrict__ h_fp8,
+    float* __restrict__ h_scale, int hidden, int width, float eps, float* __restrict__ eff_inv_rms) {
+    pdl::enter();
+    constexpr int kWarps = Threads / 32;
+    __shared__ float scratch_max[2][kWarps];
+    __shared__ float scratch_sum[2][kWarps];
+    const int t = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
+                                   : static_cast<int>(blockIdx.y);
+    const int d    = threadIdx.x * 8;
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+
+    const uint4 yin_in_packed = *reinterpret_cast<const uint4*>(y_in + static_cast<std::size_t>(t) * hidden + d);
+    const bf16* yin_in        = reinterpret_cast<const bf16*>(&yin_in_packed);
+    float yin_f[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { yin_f[i] = __bfloat162float(yin_in[i]); }
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const std::size_t st_i = static_cast<std::size_t>(t) * 4 + s;
+        const float inj        = inject[st_i];
+        const float prev_sc    = h_scale[st_i];
+        std::uint8_t* x_fp8    = h_fp8 + static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d;
+        const uint2 x_in_fp8   = *reinterpret_cast<const uint2*>(x_fp8);
+        const auto* x_pairs    = reinterpret_cast<const std::uint16_t*>(&x_in_fp8);
+
+        float v[8];
+        float local_max = 0.0F;
+        float local_sum = 0.0F;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const __half2_raw hraw = __nv_cvt_fp8x2_to_halfraw2(x_pairs[p], __NV_E4M3);
+            const float2 f2        = __half22float2(*reinterpret_cast<const __half2*>(&hraw));
+            v[2 * p]               = f2.x * prev_sc + inj * yin_f[2 * p];
+            v[2 * p + 1]           = f2.y * prev_sc + inj * yin_f[2 * p + 1];
+            local_max              = fmaxf(local_max, fmaxf(fabsf(v[2 * p]), fabsf(v[2 * p + 1])));
+            local_sum += v[2 * p] * v[2 * p] + v[2 * p + 1] * v[2 * p + 1];
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, offset));
+            local_sum += __shfl_xor_sync(0xFFFFFFFFU, local_sum, offset);
+        }
+        const int slot = s & 1;
+        if (lane == 0) {
+            scratch_max[slot][warp] = local_max;
+            scratch_sum[slot][warp] = local_sum;
+        }
+        __syncthreads();
+        float tot_max = 0.0F;
+        float tot_sum = 0.0F;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            tot_max = fmaxf(tot_max, scratch_max[slot][w]);
+            tot_sum += scratch_sum[slot][w];
+        }
+        const float new_sc = fmaxf(tot_max * (1.0F / 448.0F), 1e-12F);
+        const float inv_sc = 1.0F / new_sc;
+        uint2 out_fp8;
+        auto* out_u16 = reinterpret_cast<std::uint16_t*>(&out_fp8);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const __nv_fp8x2_storage_t pk =
+                __nv_cvt_float2_to_fp8x2(make_float2(v[2 * p] * inv_sc, v[2 * p + 1] * inv_sc),
+                                         __NV_SATFINITE, __NV_E4M3);
+            out_u16[p] = static_cast<std::uint16_t>(pk);
+        }
+        *reinterpret_cast<uint2*>(x_fp8) = out_fp8;
+        if (threadIdx.x == 0) {
+            const float inv_rms_true = rsqrtf(tot_sum / static_cast<float>(hidden) + eps);
+            h_scale[st_i]            = new_sc;
+            eff_inv_rms[st_i]        = new_sc * inv_rms_true;
+        }
+    }
+}
+
+__device__ __forceinline__ void load_norm8(const bf16* __restrict__ ptr, float (&out)[8]) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+    const auto* p   = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f2 = __bfloat1622float2(p[i]);
+        out[2 * i]      = f2.x;
+        out[2 * i + 1]  = f2.y;
+    }
+}
+
+__device__ __forceinline__ void load_norm8(const float* __restrict__ ptr, float (&out)[8]) {
+    const float4 r0 = *reinterpret_cast<const float4*>(ptr);
+    const float4 r1 = *reinterpret_cast<const float4*>(ptr + 4);
+    out[0]          = r0.x;
+    out[1]          = r0.y;
+    out[2]          = r0.z;
+    out[3]          = r0.w;
+    out[4]          = r1.x;
+    out[5]          = r1.y;
+    out[6]          = r1.z;
+    out[7]          = r1.w;
+}
+
+template <class NormWeight, int Threads, bool HasInject>
+__global__ void __launch_bounds__(Threads, Threads == 256 ? 4 : 3) hc_fp8_inject_norm_winj_kernel(
+    const bf16* __restrict__ y_in, const float* __restrict__ pending_inject,
+    std::uint8_t* __restrict__ h_fp8, float* __restrict__ h_scale,
+    const NormWeight* __restrict__ norm_weight, const std::uint8_t* __restrict__ w_inj_fp8,
+    int hidden, int width, float eps, std::uint8_t* __restrict__ hn_fp8,
+    float* __restrict__ inject_out) {
+    pdl::enter();
+    constexpr int kWarps = Threads / 32;
+    __shared__ float scratch_max[2][kWarps];
+    __shared__ float scratch_sum[2][kWarps];
+    __shared__ float scratch_inj[4][kWarps];
+
+    const int t    = static_cast<int>(blockIdx.y);
+    const int d    = static_cast<int>(threadIdx.x) * 8;
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+
+    const uint4 yin_in_packed = *reinterpret_cast<const uint4*>(y_in + static_cast<std::size_t>(t) * hidden + d);
+    const bf16* yin_in        = reinterpret_cast<const bf16*>(&yin_in_packed);
+    float yin_f[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { yin_f[i] = __bfloat162float(yin_in[i]); }
+
+    float inj_acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const std::size_t st_i = static_cast<std::size_t>(t) * 4 + s;
+        const float pinj       = pending_inject[st_i];
+        const float prev_sc    = h_scale[st_i];
+        const std::size_t col  = static_cast<std::size_t>(s) * hidden + d;
+        const std::size_t off  = static_cast<std::size_t>(t) * width + col;
+        std::uint8_t* x_fp8    = h_fp8 + off;
+        const uint2 x_in_fp8   = *reinterpret_cast<const uint2*>(x_fp8);
+        const auto* x_pairs    = reinterpret_cast<const std::uint16_t*>(&x_in_fp8);
+
+        float nw[8];
+        load_norm8(norm_weight + col, nw);
+
+        float v[8];
+        float local_max = 0.0F;
+        float local_sum = 0.0F;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const __half2_raw hraw = __nv_cvt_fp8x2_to_halfraw2(x_pairs[p], __NV_E4M3);
+            const float2 f2        = __half22float2(*reinterpret_cast<const __half2*>(&hraw));
+            v[2 * p]               = f2.x * prev_sc + pinj * yin_f[2 * p];
+            v[2 * p + 1]           = f2.y * prev_sc + pinj * yin_f[2 * p + 1];
+            local_max              = fmaxf(local_max, fmaxf(fabsf(v[2 * p]), fabsf(v[2 * p + 1])));
+            local_sum += v[2 * p] * v[2 * p] + v[2 * p + 1] * v[2 * p + 1];
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, offset));
+            local_sum += __shfl_xor_sync(0xFFFFFFFFU, local_sum, offset);
+        }
+        const int slot = s & 1;
+        if (lane == 0) {
+            scratch_max[slot][warp] = local_max;
+            scratch_sum[slot][warp] = local_sum;
+        }
+        __syncthreads();
+        float tot_max = 0.0F;
+        float tot_sum = 0.0F;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            tot_max = fmaxf(tot_max, scratch_max[slot][w]);
+            tot_sum += scratch_sum[slot][w];
+        }
+        const float new_sc       = fmaxf(tot_max * (1.0F / 448.0F), 1e-12F);
+        const float inv_sc       = 1.0F / new_sc;
+        const float inv_rms_true = rsqrtf(tot_sum / static_cast<float>(hidden) + eps);
+        if (threadIdx.x == 0) { h_scale[st_i] = new_sc; }
+
+        uint2 out_fp8;
+        auto* out_u16 = reinterpret_cast<std::uint16_t*>(&out_fp8);
+        uint2 hn_out_fp8;
+        auto* hn_u16 = reinterpret_cast<std::uint16_t*>(&hn_out_fp8);
+        float hn_f[8];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            out_u16[p] = static_cast<std::uint16_t>(__nv_cvt_float2_to_fp8x2(
+                make_float2(v[2 * p] * inv_sc, v[2 * p + 1] * inv_sc), __NV_SATFINITE, __NV_E4M3));
+            const float hn0 = v[2 * p] * inv_rms_true * (1.0F + nw[2 * p]);
+            const float hn1 = v[2 * p + 1] * inv_rms_true * (1.0F + nw[2 * p + 1]);
+            hn_u16[p]       = static_cast<std::uint16_t>(
+                __nv_cvt_float2_to_fp8x2(make_float2(hn0, hn1), __NV_SATFINITE, __NV_E4M3));
+            if constexpr (HasInject) {
+                const __half2_raw hraw = __nv_cvt_fp8x2_to_halfraw2(hn_u16[p], __NV_E4M3);
+                const float2 hf2       = __half22float2(*reinterpret_cast<const __half2*>(&hraw));
+                hn_f[2 * p]            = hf2.x;
+                hn_f[2 * p + 1]        = hf2.y;
+            }
+        }
+        *reinterpret_cast<uint2*>(x_fp8)      = out_fp8;
+        *reinterpret_cast<uint2*>(hn_fp8 + off) = hn_out_fp8;
+
+        if constexpr (HasInject) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint2 wr_fp8 =
+                    *reinterpret_cast<const uint2*>(w_inj_fp8 + static_cast<std::size_t>(r) * width + col);
+                const auto* wr_u16 = reinterpret_cast<const std::uint16_t*>(&wr_fp8);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const __half2_raw wraw = __nv_cvt_fp8x2_to_halfraw2(wr_u16[p], __NV_E4M3);
+                    const float2 wf2       = __half22float2(*reinterpret_cast<const __half2*>(&wraw));
+                    inj_acc[r] += wf2.x * hn_f[2 * p] + wf2.y * hn_f[2 * p + 1];
+                }
+            }
+        }
+    }
+
+    if constexpr (HasInject) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                inj_acc[r] += __shfl_xor_sync(0xFFFFFFFFU, inj_acc[r], offset);
+            }
+            if (lane == 0) { scratch_inj[r][warp] = inj_acc[r]; }
+        }
+        __syncthreads();
+        if (threadIdx.x < 4U) {
+            const int r = static_cast<int>(threadIdx.x);
+            float tot   = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) { tot += scratch_inj[r][w]; }
+            const float v = __bfloat162float(__float2bfloat16_rn(tot)) * 0.25F;
+            inject_out[static_cast<std::size_t>(t) * 4 + r] = 2.0F * sigmoidf(v);
+        }
+    }
+}
+
+template <class NormWeight, int Threads, bool HasInject>
+__global__ void __launch_bounds__(Threads, Threads == 256 ? 4 : 3) hc_fp8_norm_winj_kernel(
+    const std::uint8_t* __restrict__ h_fp8, const float* __restrict__ eff_inv_rms,
+    const NormWeight* __restrict__ norm_weight, const std::uint8_t* __restrict__ w_inj_fp8,
+    int hidden, int width, std::uint8_t* __restrict__ hn_fp8, float* __restrict__ inject_out) {
+    pdl::enter();
+    constexpr int kWarps = Threads / 32;
+    __shared__ float scratch_inj[4][kWarps];
+
+    const int t    = static_cast<int>(blockIdx.y);
+    const int d    = static_cast<int>(threadIdx.x) * 8;
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+
+    float inj_acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float eff_inv   = eff_inv_rms[static_cast<std::size_t>(t) * 4 + s];
+        const std::size_t col = static_cast<std::size_t>(s) * hidden + d;
+        const std::size_t off = static_cast<std::size_t>(t) * width + col;
+        const uint2 x_in_fp8  = *reinterpret_cast<const uint2*>(h_fp8 + off);
+        const auto* x_pairs   = reinterpret_cast<const std::uint16_t*>(&x_in_fp8);
+
+        float nw[8];
+        load_norm8(norm_weight + col, nw);
+
+        uint2 hn_out_fp8;
+        auto* hn_u16 = reinterpret_cast<std::uint16_t*>(&hn_out_fp8);
+        float hn_f[8];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const __half2_raw hraw = __nv_cvt_fp8x2_to_halfraw2(x_pairs[p], __NV_E4M3);
+            const float2 f2        = __half22float2(*reinterpret_cast<const __half2*>(&hraw));
+            const float hn0        = f2.x * eff_inv * (1.0F + nw[2 * p]);
+            const float hn1        = f2.y * eff_inv * (1.0F + nw[2 * p + 1]);
+            hn_u16[p]              = static_cast<std::uint16_t>(
+                __nv_cvt_float2_to_fp8x2(make_float2(hn0, hn1), __NV_SATFINITE, __NV_E4M3));
+            if constexpr (HasInject) {
+                const __half2_raw nraw = __nv_cvt_fp8x2_to_halfraw2(hn_u16[p], __NV_E4M3);
+                const float2 nf2       = __half22float2(*reinterpret_cast<const __half2*>(&nraw));
+                hn_f[2 * p]            = nf2.x;
+                hn_f[2 * p + 1]        = nf2.y;
+            }
+        }
+        *reinterpret_cast<uint2*>(hn_fp8 + off) = hn_out_fp8;
+
+        if constexpr (HasInject) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint2 wr_fp8 =
+                    *reinterpret_cast<const uint2*>(w_inj_fp8 + static_cast<std::size_t>(r) * width + col);
+                const auto* wr_u16 = reinterpret_cast<const std::uint16_t*>(&wr_fp8);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const __half2_raw wraw = __nv_cvt_fp8x2_to_halfraw2(wr_u16[p], __NV_E4M3);
+                    const float2 wf2       = __half22float2(*reinterpret_cast<const __half2*>(&wraw));
+                    inj_acc[r] += wf2.x * hn_f[2 * p] + wf2.y * hn_f[2 * p + 1];
+                }
+            }
+        }
+    }
+
+    if constexpr (HasInject) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                inj_acc[r] += __shfl_xor_sync(0xFFFFFFFFU, inj_acc[r], offset);
+            }
+            if (lane == 0) { scratch_inj[r][warp] = inj_acc[r]; }
+        }
+        __syncthreads();
+        if (threadIdx.x < 4U) {
+            const int r = static_cast<int>(threadIdx.x);
+            float tot   = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) { tot += scratch_inj[r][w]; }
+            const float v = __bfloat162float(__float2bfloat16_rn(tot)) * 0.25F;
+            inject_out[static_cast<std::size_t>(t) * 4 + r] = 2.0F * sigmoidf(v);
+        }
+    }
+}
+
+void launch_hc_fp8_norm_winj(const Tensor& res_s, const Tensor& inv_s, const Tensor& norm_weight,
+                             const std::uint8_t* w_inj_fp8, int hidden, int threads, Tensor& hn_s,
+                             Tensor* inj_s, cudaStream_t stream) {
+    const pdl::LaunchConfig cfg{dim3(1, res_s.ne[1]), dim3(threads), 0, stream};
+    auto* hn_ptr             = static_cast<std::uint8_t*>(hn_s.data);
+    float* inj_ptr           = inj_s != nullptr ? static_cast<float*>(inj_s->data) : nullptr;
+    const auto* res_ptr      = static_cast<const std::uint8_t*>(res_s.data);
+    const auto* inv_ptr      = static_cast<const float*>(inv_s.data);
+    const bool has_inj       = inj_ptr != nullptr;
+    auto dispatch            = [&]<class NormWeight, int Threads>() {
+        if (has_inj) {
+            return pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                    hc_fp8_norm_winj_kernel<NormWeight, Threads, true>, res_ptr, inv_ptr,
+                                    static_cast<const NormWeight*>(norm_weight.data), w_inj_fp8, hidden,
+                                    res_s.ne[0], hn_ptr, inj_ptr);
+        }
+        return pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                hc_fp8_norm_winj_kernel<NormWeight, Threads, false>, res_ptr, inv_ptr,
+                                static_cast<const NormWeight*>(norm_weight.data), w_inj_fp8, hidden,
+                                res_s.ne[0], hn_ptr, inj_ptr);
+    };
+    cudaError_t st = cudaSuccess;
+    if (norm_weight.dtype == DType::FP32) {
+        st = (threads == kVec8Threads) ? dispatch.template operator()<float, kVec8Threads>()
+                                       : dispatch.template operator()<float, kVec8Threads2048>();
+    } else {
+        st = (threads == kVec8Threads) ? dispatch.template operator()<bf16, kVec8Threads>()
+                                       : dispatch.template operator()<bf16, kVec8Threads2048>();
+    }
+    if (st != cudaSuccess) { check_launch("hc_fp8_norm_winj"); }
+}
+
+void launch_hc_fp8_inject_norm_winj(const Tensor& y_s, const Tensor& pinj_s, Tensor& res_s,
+                                    Tensor& rsc_s, const Tensor& norm_weight,
+                                    const std::uint8_t* w_inj_fp8, int hidden, int threads, float eps,
+                                    Tensor& hn_s, Tensor* inj_s, cudaStream_t stream) {
+    const pdl::LaunchConfig cfg{dim3(1, y_s.ne[1]), dim3(threads), 0, stream};
+    const auto* y_ptr    = static_cast<const bf16*>(y_s.data);
+    const auto* pinj_ptr = static_cast<const float*>(pinj_s.data);
+    auto* res_ptr        = static_cast<std::uint8_t*>(res_s.data);
+    auto* rsc_ptr        = static_cast<float*>(rsc_s.data);
+    auto* hn_ptr         = static_cast<std::uint8_t*>(hn_s.data);
+    float* inj_ptr       = inj_s != nullptr ? static_cast<float*>(inj_s->data) : nullptr;
+    const bool has_inj   = inj_ptr != nullptr;
+    auto dispatch        = [&]<class NormWeight, int Threads>() {
+        if (has_inj) {
+            return pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                    hc_fp8_inject_norm_winj_kernel<NormWeight, Threads, true>, y_ptr, pinj_ptr,
+                                    res_ptr, rsc_ptr, static_cast<const NormWeight*>(norm_weight.data),
+                                    w_inj_fp8, hidden, res_s.ne[0], eps, hn_ptr, inj_ptr);
+        }
+        return pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                hc_fp8_inject_norm_winj_kernel<NormWeight, Threads, false>, y_ptr, pinj_ptr,
+                                res_ptr, rsc_ptr, static_cast<const NormWeight*>(norm_weight.data),
+                                w_inj_fp8, hidden, res_s.ne[0], eps, hn_ptr, inj_ptr);
+    };
+    cudaError_t st = cudaSuccess;
+    if (norm_weight.dtype == DType::FP32) {
+        st = (threads == kVec8Threads) ? dispatch.template operator()<float, kVec8Threads>()
+                                       : dispatch.template operator()<float, kVec8Threads2048>();
+    } else {
+        st = (threads == kVec8Threads) ? dispatch.template operator()<bf16, kVec8Threads>()
+                                       : dispatch.template operator()<bf16, kVec8Threads2048>();
+    }
+    if (st != cudaSuccess) { check_launch("hc_fp8_inject_norm_winj"); }
+}
+
+__global__ void prepack_down_q8_to_fp8_kernel(const std::uint8_t* __restrict__ codes,
+                                              const std::uint16_t* __restrict__ scales, int n, int k,
+                                              int kg, std::uint8_t* __restrict__ dst) {
+    const int row  = static_cast<int>(blockIdx.y);
+    const int col8 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) * 8;
+    if (col8 >= k) { return; }
+    std::uint8_t* out_p = dst + static_cast<std::size_t>(row) * k + col8;
+    if (row >= n) {
+        *reinterpret_cast<uint2*>(out_p) = uint2{0u, 0u};
+        return;
+    }
+    const int gg            = col8 >> 5;
+    const std::size_t gi    = static_cast<std::size_t>(row) * kg + gg;
+    const float sc          = __half2float(__ushort_as_half(scales[gi]));
+    const uint2 packed      = *reinterpret_cast<const uint2*>(codes + gi * 32 + (col8 & 31));
+    std::uint16_t out_u16[4];
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const unsigned word = (pair < 2 ? packed.x : packed.y) >> ((pair & 1) * 16);
+        const int q0        = static_cast<int>(static_cast<std::int8_t>(word & 0xffu));
+        const int q1        = static_cast<int>(static_cast<std::int8_t>((word >> 8) & 0xffu));
+        out_u16[pair]       = __nv_cvt_float2_to_fp8x2(
+            make_float2(static_cast<float>(q0) * sc, static_cast<float>(q1) * sc), __NV_SATFINITE, __NV_E4M3);
+    }
+    *reinterpret_cast<uint2*>(out_p) = *reinterpret_cast<const uint2*>(out_u16);
+}
+
+__global__ void prepack_up_q8_to_fp8_kernel(const std::uint8_t* __restrict__ codes,
+                                            const std::uint16_t* __restrict__ scales, int hidden, int k,
+                                            int kg, std::uint8_t* __restrict__ dst) {
+    const int panel = static_cast<int>(blockIdx.x);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int k8    = k >> 3;
+    const int total = 128 * k8;
+    for (int item = tid; item < total; item += 256) {
+        const int lrow         = item / k8;
+        const int col8         = (item % k8) << 3;
+        const int grow         = (lrow >> 5) * hidden + panel * 32 + (lrow & 31);
+        const int gg           = col8 >> 5;
+        const std::size_t gi   = static_cast<std::size_t>(grow) * kg + gg;
+        const float sc         = __half2float(__ushort_as_half(scales[gi]));
+        const uint2 packed     = *reinterpret_cast<const uint2*>(codes + gi * 32 + (col8 & 31));
+        std::uint16_t out_u16[4];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const unsigned word = (pair < 2 ? packed.x : packed.y) >> ((pair & 1) * 16);
+            const int q0        = static_cast<int>(static_cast<std::int8_t>(word & 0xffu));
+            const int q1        = static_cast<int>(static_cast<std::int8_t>((word >> 8) & 0xffu));
+            out_u16[pair]       = __nv_cvt_float2_to_fp8x2(
+                make_float2(static_cast<float>(q0) * sc, static_cast<float>(q1) * sc), __NV_SATFINITE, __NV_E4M3);
+        }
+        std::uint8_t* out_p = dst + (static_cast<std::size_t>(panel) * 128 + lrow) * k + col8;
+        *reinterpret_cast<uint2*>(out_p) = *reinterpret_cast<const uint2*>(out_u16);
     }
 }
 
@@ -845,8 +1435,8 @@ void hyper_connection_mix_with_inv_rms(const Tensor& residual, const Tensor& nor
                                        std::int32_t streams, std::int32_t rank, Tensor& x,
                                        Tensor* inject, WorkspaceArena& workspace,
                                        cudaStream_t stream) {
-    require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
-                contiguous_2d(inv_rms, DType::FP32) &&
+    require((contiguous_2d(residual, DType::BF16) || contiguous_2d(residual, DType::U8)) &&
+                contiguous_2d(x, DType::BF16) && contiguous_2d(inv_rms, DType::FP32) &&
                 (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) &&
                 streams > 0 && rank > 0,
             "mix_with_inv_rms requires contiguous tensors");
@@ -858,6 +1448,35 @@ void hyper_connection_mix_with_inv_rms(const Tensor& residual, const Tensor& nor
                 down.n == rank + (inject != nullptr ? streams : 0),
             "mix_with_inv_rms shapes disagree");
     auto scope = workspace.scope();
+    if (residual.dtype == DType::U8 && T >= 256 && streams == 4 &&
+        down.prepacked_fp8 != nullptr && up.prepacked_fp8 != nullptr &&
+        hyper_connection_mix_inv_rms_supported(down, up, norm_weight, hidden, streams, rank, T)) {
+        constexpr std::int32_t kSlab = 1024;
+        const int threads            = (hidden == kVec8Threads * 8) ? kVec8Threads : kVec8Threads2048;
+        const std::int32_t alloc_t   = std::min(T, kSlab + 256);
+        Tensor hn_fp8                = workspace.alloc(DType::U8, {residual.ne[0], alloc_t});
+        Tensor mix_fp8               = workspace.alloc(DType::U8, {rank, alloc_t});
+        const auto* w_inj_fp8 =
+            (inject != nullptr) ? (down.prepacked_fp8 + static_cast<std::size_t>(rank) * residual.ne[0])
+                                : nullptr;
+        for (std::int32_t t0 = 0; t0 < T;) {
+            std::int32_t n = std::min(kSlab, T - t0);
+            if (T - (t0 + n) > 0 && T - (t0 + n) < 256) { n = T - t0; }
+            const Tensor res_s = residual.slice(1, t0, n);
+            const Tensor inv_s = inv_rms.slice(1, t0, n);
+            Tensor x_s         = x.slice(1, t0, n);
+            Tensor hn_s        = hn_fp8.slice(1, 0, n);
+            Tensor mix_s       = mix_fp8.slice(1, 0, n);
+            std::optional<Tensor> inj_s;
+            if (inject != nullptr) { inj_s = inject->slice(1, t0, n); }
+            launch_hc_fp8_norm_winj(res_s, inv_s, norm_weight, w_inj_fp8, hidden, threads, hn_s,
+                                    inj_s ? &*inj_s : nullptr, stream);
+            detail::hc_down_hn_fp8_gates(hn_s, down, streams, rank, mix_s, stream);
+            detail::hc_up_collapse_hn_fp8(mix_s, up, hn_s, streams, x_s, stream);
+            t0 += n;
+        }
+        return;
+    }
     Tensor m   = workspace.alloc(DType::BF16, {rank, T});
     detail::hc_down_norm_gates(residual, norm_weight, inv_rms, down, streams, rank, m, inject, stream);
     detail::hc_up_collapse_norm(m, up, residual, norm_weight, inv_rms, streams, x, stream);
@@ -954,11 +1573,15 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, 
                                  const Tensor& norm_weight, const Weight& down, const Weight& up,
                                  LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
                                  Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
-                                 LinearRoutes routes) {
-    require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
+                                 LinearRoutes routes, Tensor* residual_fp8_scale) {
+    const bool fp8_res = residual.dtype == DType::U8;
+    require((fp8_res ? (contiguous_2d(residual, DType::U8) && residual_fp8_scale != nullptr &&
+                        contiguous_2d(*residual_fp8_scale, DType::FP32))
+                     : contiguous_2d(residual, DType::BF16)) &&
+                contiguous_2d(x, DType::BF16) &&
                 (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && streams > 0 &&
                 rank > 0,
-            "inject mix requires contiguous BF16 tensors and a BF16 or FP32 norm weight");
+            "inject mix requires contiguous tensors and a BF16 or FP32 norm weight");
     const std::int32_t T = residual.ne[1], hidden = x.ne[0];
     require(T > 0 && x.ne[1] == T && residual.ne[0] == streams * hidden && norm_weight.ne[0] == residual.ne[0] &&
                 down.k == residual.ne[0] && up.n == residual.ne[0] && up.k == rank &&
@@ -972,6 +1595,88 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, 
     require(inject == nullptr || inject->data != pending_inject.data,
             "inject mix: the mix's injects would overwrite the pending ones");
     auto scope = workspace.scope();
+    if (fp8_res) {
+        require(aligned_16(y.data) && aligned_16(residual.data) &&
+                    (hidden == kVec8Threads * 8 || hidden == kVec8Threads2048 * 8) &&
+                    hyper_connection_mix_inv_rms_supported(down, up, norm_weight, hidden, streams, rank, T),
+                "inject mix FP8 residual requires aligned vec8 inv_rms route");
+        const int threads = (hidden == kVec8Threads * 8) ? kVec8Threads : kVec8Threads2048;
+        auto run_inject = [&](const Tensor& y_s, const Tensor& pinj_s, Tensor& res_s,
+                              Tensor& rsc_s, Tensor& inv_s) {
+            if (streams == 4) {
+                const pdl::LaunchConfig cfg{dim3(1, y_s.ne[1]), dim3(threads), 0, stream};
+                const cudaError_t st =
+                    (threads == kVec8Threads)
+                        ? pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                           inject_inv_rms_fp8_all4_vec8_kernel<kVec8Threads>,
+                                           static_cast<const bf16*>(y_s.data),
+                                           static_cast<const float*>(pinj_s.data),
+                                           static_cast<std::uint8_t*>(res_s.data),
+                                           static_cast<float*>(rsc_s.data), hidden, res_s.ne[0], eps,
+                                           static_cast<float*>(inv_s.data))
+                        : pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                           inject_inv_rms_fp8_all4_vec8_kernel<kVec8Threads2048>,
+                                           static_cast<const bf16*>(y_s.data),
+                                           static_cast<const float*>(pinj_s.data),
+                                           static_cast<std::uint8_t*>(res_s.data),
+                                           static_cast<float*>(rsc_s.data), hidden, res_s.ne[0], eps,
+                                           static_cast<float*>(inv_s.data));
+                if (st != cudaSuccess) { check_launch("inject_inv_rms_fp8_all4"); }
+            } else {
+                const pdl::LaunchConfig cfg{dim3(streams, y_s.ne[1]), dim3(threads), 0, stream};
+                const cudaError_t st =
+                    (threads == kVec8Threads)
+                        ? pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                           inject_inv_rms_fp8_vec8_kernel<kVec8Threads>,
+                                           static_cast<const bf16*>(y_s.data),
+                                           static_cast<const float*>(pinj_s.data),
+                                           static_cast<std::uint8_t*>(res_s.data),
+                                           static_cast<float*>(rsc_s.data), hidden, streams, res_s.ne[0],
+                                           eps, static_cast<float*>(inv_s.data))
+                        : pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                           inject_inv_rms_fp8_vec8_kernel<kVec8Threads2048>,
+                                           static_cast<const bf16*>(y_s.data),
+                                           static_cast<const float*>(pinj_s.data),
+                                           static_cast<std::uint8_t*>(res_s.data),
+                                           static_cast<float*>(rsc_s.data), hidden, streams, res_s.ne[0],
+                                           eps, static_cast<float*>(inv_s.data));
+                if (st != cudaSuccess) { check_launch("inject_inv_rms_fp8"); }
+            }
+        };
+        if (T >= 256 && streams == 4 && down.prepacked_fp8 != nullptr && up.prepacked_fp8 != nullptr) {
+            constexpr std::int32_t kSlab = 1024;
+            const std::int32_t alloc_t   = std::min(T, kSlab + 256);
+            Tensor hn_fp8                = workspace.alloc(DType::U8, {residual.ne[0], alloc_t});
+            Tensor mix_fp8               = workspace.alloc(DType::U8, {rank, alloc_t});
+            const auto* w_inj_fp8 =
+                (inject != nullptr) ? (down.prepacked_fp8 + static_cast<std::size_t>(rank) * residual.ne[0])
+                                    : nullptr;
+            for (std::int32_t t0 = 0; t0 < T;) {
+                std::int32_t n = std::min(kSlab, T - t0);
+                if (T - (t0 + n) > 0 && T - (t0 + n) < 256) { n = T - t0; }
+                const Tensor y_s    = y.slice(1, t0, n);
+                const Tensor pinj_s = pending_inject.slice(1, t0, n);
+                Tensor res_s        = residual.slice(1, t0, n);
+                Tensor rsc_s        = residual_fp8_scale->slice(1, t0, n);
+                Tensor x_s          = x.slice(1, t0, n);
+                Tensor hn_s         = hn_fp8.slice(1, 0, n);
+                Tensor mix_s        = mix_fp8.slice(1, 0, n);
+                std::optional<Tensor> inj_s;
+                if (inject != nullptr) { inj_s = inject->slice(1, t0, n); }
+                launch_hc_fp8_inject_norm_winj(y_s, pinj_s, res_s, rsc_s, norm_weight, w_inj_fp8, hidden,
+                                               threads, eps, hn_s, inj_s ? &*inj_s : nullptr, stream);
+                detail::hc_down_hn_fp8_gates(hn_s, down, streams, rank, mix_s, stream);
+                detail::hc_up_collapse_hn_fp8(mix_s, up, hn_s, streams, x_s, stream);
+                t0 += n;
+            }
+            return;
+        }
+        Tensor eff_inv_rms = workspace.alloc(DType::FP32, {streams, T});
+        run_inject(y, pending_inject, residual, *residual_fp8_scale, eff_inv_rms);
+        hyper_connection_mix_with_inv_rms(residual, norm_weight, eff_inv_rms, down, up, streams, rank, x, inject,
+                                          workspace, stream);
+        return;
+    }
     if (detail::hc_mix_fused_supported(down, up, hidden, streams, rank, T)) {
         const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
         detail::hc_inject_mix_fused(y, pending_inject, residual, norm_weight, down, up, streams, rank, eps, x, inject,
@@ -1127,6 +1832,103 @@ void hyper_connection_stream_mean(const Tensor& residual, std::int32_t streams, 
         static_cast<const bf16*>(residual.data), hidden, streams, columns, pitch,
         static_cast<bf16*>(out.data));
     check_launch("stream mean");
+}
+
+void hyper_connection_quantize_fp8(const Tensor& residual_bf16, Tensor& h_fp8, Tensor& h_scale,
+                                   Tensor& eff_inv_rms, std::int32_t streams, float eps,
+                                   cudaStream_t stream) {
+    require(contiguous_2d(residual_bf16, DType::BF16) && contiguous_2d(h_fp8, DType::U8) &&
+                contiguous_2d(h_scale, DType::FP32) && contiguous_2d(eff_inv_rms, DType::FP32) &&
+                streams > 0 && eps > 0.0F,
+            "quantize_fp8 requires contiguous BF16/U8/FP32 tensors");
+    const std::int32_t T = residual_bf16.ne[1], W = residual_bf16.ne[0], hidden = W / streams;
+    require(T > 0 && W == streams * hidden && h_fp8.ne[0] == W && h_fp8.ne[1] == T &&
+                h_scale.ne[0] == streams && h_scale.ne[1] == T &&
+                eff_inv_rms.ne[0] == streams && eff_inv_rms.ne[1] == T &&
+                (hidden == kVec8Threads * 8 || hidden == kVec8Threads2048 * 8),
+            "quantize_fp8 shapes disagree");
+    const int threads = (hidden == kVec8Threads * 8) ? kVec8Threads : kVec8Threads2048;
+    if (threads == kVec8Threads) {
+        quantize_fp8_vec8_kernel<kVec8Threads><<<dim3(streams, T), threads, 0, stream>>>(
+            static_cast<const bf16*>(residual_bf16.data), static_cast<std::uint8_t*>(h_fp8.data),
+            static_cast<float*>(h_scale.data), static_cast<float*>(eff_inv_rms.data), hidden, streams, W, eps);
+    } else {
+        quantize_fp8_vec8_kernel<kVec8Threads2048><<<dim3(streams, T), threads, 0, stream>>>(
+            static_cast<const bf16*>(residual_bf16.data), static_cast<std::uint8_t*>(h_fp8.data),
+            static_cast<float*>(h_scale.data), static_cast<float*>(eff_inv_rms.data), hidden, streams, W, eps);
+    }
+    check_launch("quantize_fp8");
+}
+
+void hyper_connection_dequantize_fp8(const Tensor& h_fp8, const Tensor& h_scale, Tensor& residual_bf16,
+                                     std::int32_t streams, cudaStream_t stream) {
+    require(contiguous_2d(h_fp8, DType::U8) && contiguous_2d(h_scale, DType::FP32) &&
+                contiguous_2d(residual_bf16, DType::BF16) && streams > 0,
+            "dequantize_fp8 requires contiguous U8/FP32/BF16 tensors");
+    const std::int32_t T = h_fp8.ne[1], W = h_fp8.ne[0], hidden = W / streams;
+    require(T > 0 && W == streams * hidden && residual_bf16.ne[0] == W && residual_bf16.ne[1] == T &&
+                h_scale.ne[0] == streams && h_scale.ne[1] == T &&
+                (hidden == kVec8Threads * 8 || hidden == kVec8Threads2048 * 8),
+            "dequantize_fp8 shapes disagree");
+    const int threads = (hidden == kVec8Threads * 8) ? kVec8Threads : kVec8Threads2048;
+    if (threads == kVec8Threads) {
+        dequantize_fp8_vec8_kernel<kVec8Threads><<<dim3(streams, T), threads, 0, stream>>>(
+            static_cast<const std::uint8_t*>(h_fp8.data), static_cast<const float*>(h_scale.data),
+            static_cast<bf16*>(residual_bf16.data), hidden, streams, W);
+    } else {
+        dequantize_fp8_vec8_kernel<kVec8Threads2048><<<dim3(streams, T), threads, 0, stream>>>(
+            static_cast<const std::uint8_t*>(h_fp8.data), static_cast<const float*>(h_scale.data),
+            static_cast<bf16*>(residual_bf16.data), hidden, streams, W);
+    }
+    check_launch("dequantize_fp8");
+}
+
+HcPrepackedFp8Bytes hyper_connection_prepack_fp8_bytes(const Weight& down, const Weight& up,
+                                                       std::int32_t hidden, std::int32_t streams,
+                                                       std::int32_t rank) noexcept {
+    if (streams != 4 || rank != 256 || (hidden != 2048 && hidden != 2560) || (hidden % 32) != 0) {
+        return {};
+    }
+    if (down.qtype != QType::Q8_G32_FP16 || down.layout != QuantLayout::RowSplit ||
+        down.qdata == nullptr || down.scales == nullptr ||
+        down.n < 256 || down.n > 260 || down.k != streams * hidden || down.padded_shape[1] != down.k) {
+        return {};
+    }
+    if (up.qtype != QType::Q8_G32_FP16 || up.layout != QuantLayout::RowSplit ||
+        up.qdata == nullptr || up.scales == nullptr ||
+        up.n != streams * hidden || up.k != rank || up.padded_shape[1] != up.k) {
+        return {};
+    }
+    const std::int32_t padded_down_rows = down.n <= 256 ? 256 : 264;
+    return {
+        .down = static_cast<std::size_t>(padded_down_rows) * down.k,
+        .up   = static_cast<std::size_t>(up.n) * up.k,
+    };
+}
+
+void hyper_connection_prepack_fp8(const Weight& down, const Weight& up, std::int32_t hidden,
+                                  std::int32_t streams, std::int32_t rank, std::uint8_t* down_fp8,
+                                  std::uint8_t* up_fp8, cudaStream_t stream) {
+    const HcPrepackedFp8Bytes bytes = hyper_connection_prepack_fp8_bytes(down, up, hidden, streams, rank);
+    require(bytes.down > 0 && bytes.up > 0 && down_fp8 != nullptr && up_fp8 != nullptr,
+            "prepack_fp8 requires supported Q8_G32_FP16 HC weights");
+    const int padded_down_rows = down.n <= 256 ? 256 : 264;
+    const int down_kg          = down.padded_shape[1] / 32;
+    const int down_k8          = down.k / 8;
+    const int down_threads     = 256;
+    const dim3 down_grid(static_cast<unsigned>((down_k8 + down_threads - 1) / down_threads),
+                         static_cast<unsigned>(padded_down_rows));
+    prepack_down_q8_to_fp8_kernel<<<down_grid, down_threads, 0, stream>>>(
+        static_cast<const std::uint8_t*>(down.qdata), static_cast<const std::uint16_t*>(down.scales),
+        down.n, down.k, down_kg, down_fp8);
+    check_launch("prepack_down_fp8");
+
+    const int panels = hidden / 32;
+    const int up_kg  = up.padded_shape[1] / 32;
+    prepack_up_q8_to_fp8_kernel<<<static_cast<unsigned>(panels), 256, 0, stream>>>(
+        static_cast<const std::uint8_t*>(up.qdata), static_cast<const std::uint16_t*>(up.scales),
+        hidden, up.k, up_kg, up_fp8);
+    check_launch("prepack_up_fp8");
 }
 
 } // namespace infernix::ops

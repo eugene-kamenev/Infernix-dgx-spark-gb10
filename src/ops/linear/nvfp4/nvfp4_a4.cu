@@ -278,4 +278,48 @@ void launch_nvfp4_rht16_bf16(const Tensor& x, __nv_bfloat16* output, cudaStream_
     CUDA_CHECK(cudaGetLastError());
 }
 
+void launch_nvfp4_a4_gated_rmsnorm_quantize(const Tensor& x, const Tensor& z,
+                                            const Tensor& norm_weight, bool sigmoid_gate, float eps,
+                                            const Weight& weight, Nvfp4A4Workspace workspace,
+                                            Nvfp4ScaleLayout layout, cudaStream_t stream) {
+    if (workspace.codes == nullptr || workspace.scales == nullptr ||
+        workspace.row_scales == nullptr ||
+        (layout != Nvfp4ScaleLayout::Tiled128 && layout != Nvfp4ScaleLayout::Tiled256) ||
+        weight.k != Nvfp4Activation4096Geometry::kInputRows) {
+        throw std::invalid_argument("nvfp4 A4 gated rmsnorm quantize: unsupported geometry");
+    }
+    const std::int32_t tokens         = x.ne[1];
+    const std::int32_t written_tokens = nvfp4_a4_padded_tokens(tokens, layout);
+    const auto* x_ptr   = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* z_ptr   = static_cast<const __nv_bfloat16*>(z.data);
+    const auto* w_ptr   = static_cast<const __nv_bfloat16*>(norm_weight.data);
+    const bool rht16    = weight.layout == QuantLayout::BlockScaleK16M128x4Rht16;
+    if (layout == Nvfp4ScaleLayout::Tiled128) {
+        if (rht16) {
+            nvfp4_a4_gated_rmsnorm_quantize_kernel<Nvfp4ScaleLayout::Tiled128, true>
+                <<<written_tokens, 256, 0, stream>>>(x_ptr, z_ptr, w_ptr, workspace.codes,
+                                                     workspace.scales, workspace.row_scales,
+                                                     tokens, written_tokens, eps, sigmoid_gate);
+        } else {
+            nvfp4_a4_gated_rmsnorm_quantize_kernel<Nvfp4ScaleLayout::Tiled128, false>
+                <<<written_tokens, 256, 0, stream>>>(x_ptr, z_ptr, w_ptr, workspace.codes,
+                                                     workspace.scales, workspace.row_scales,
+                                                     tokens, written_tokens, eps, sigmoid_gate);
+        }
+    } else {
+        if (rht16) {
+            nvfp4_a4_gated_rmsnorm_quantize_kernel<Nvfp4ScaleLayout::Tiled256, true>
+                <<<written_tokens, 256, 0, stream>>>(x_ptr, z_ptr, w_ptr, workspace.codes,
+                                                     workspace.scales, workspace.row_scales,
+                                                     tokens, written_tokens, eps, sigmoid_gate);
+        } else {
+            nvfp4_a4_gated_rmsnorm_quantize_kernel<Nvfp4ScaleLayout::Tiled256, false>
+                <<<written_tokens, 256, 0, stream>>>(x_ptr, z_ptr, w_ptr, workspace.codes,
+                                                     workspace.scales, workspace.row_scales,
+                                                     tokens, written_tokens, eps, sigmoid_gate);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix::ops::detail

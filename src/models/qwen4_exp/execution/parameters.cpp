@@ -412,7 +412,7 @@ Parameters::Parameters(const Model& source) : model(source) {
         output_head_lora = prepare_output_head_lora(*source.lora(), c.lossless);
     }
     if (const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
-        env != nullptr && env[0] == '1' && env[1] == '\0' && c.hidden_size == 2048 && !output_head_lora) {
+        env != nullptr && env[0] == '1' && env[1] == '\0' && c.hidden_size == 2048 && !output_head_lora && !c.lossless) {
         const bool ok_q8   = output_head_q8 && !output_head_q8->is_ggml() &&
                              output_head_q8->weight.qtype == QType::Q8_G32_FP16;
         const bool ok_bf16 = !output_head_q8 && output_head.data != nullptr && output_head.dtype == DType::BF16;

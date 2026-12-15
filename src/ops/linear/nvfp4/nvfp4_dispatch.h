@@ -21,4 +21,14 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
                     WorkspaceArena* workspace, cudaStream_t stream,
                     LinearRoutes routes = LinearRoutes::Exact);
 
+[[nodiscard]] bool nvfp4_gated_rmsnorm_supported(const Weight& weight, const Tensor& norm_weight,
+                                                 std::int32_t head_dim, LinearPolicy policy,
+                                                 LinearRoutes routes, std::int32_t columns) noexcept;
+
+void nvfp4_gated_rmsnorm_dispatch(const Tensor& x, const Tensor& z, const Tensor& norm_weight,
+                                  std::int32_t head_dim, bool sigmoid_gate, float eps,
+                                  const Weight& weight, Tensor& out, LinearPolicy policy,
+                                  WorkspaceArena* workspace, cudaStream_t stream,
+                                  LinearRoutes routes = LinearRoutes::Exact);
+
 } // namespace infernix::ops::detail

@@ -37,14 +37,17 @@ struct TieredLmHeadWeights {
     DeviceBuffer w_q1_cold;
     DeviceBuffer w_rs1_cold;
     DeviceBuffer w_cold_ids;
+    // Exact per-row L2 quantization residual norm ||w_v - w_hat_v||_2 * 1.0001f (FP32 [valid_rows])
+    // for provable 0-TV Cauchy-Schwarz upper-bound screening: |dot(w_v - w_hat_v, x)| <= row_radius[v] * ||x||_2.
+    DeviceBuffer row_radius;
 
     [[nodiscard]] bool valid() const noexcept {
-        return hidden == 2048 && valid_rows >= kTieredLmHeadTopK && padded_rows > 0;
+        return hidden == 2048 && valid_rows >= kTieredLmHeadTopK && padded_rows > 0 && row_radius.p != nullptr;
     }
 
     [[nodiscard]] std::size_t device_bytes() const noexcept {
         return w_q3_hot.bytes + w_s3_hot.bytes + w_hot_ids.bytes + w_q1_cold.bytes + w_rs1_cold.bytes +
-               w_cold_ids.bytes;
+               w_cold_ids.bytes + row_radius.bytes;
     }
 };
 

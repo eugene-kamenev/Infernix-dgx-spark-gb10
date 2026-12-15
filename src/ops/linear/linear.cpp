@@ -1,4 +1,5 @@
 #include "core/weight.h"
+#include "infernix/ops/gated_rmsnorm.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/rg16_linear.h"
 
@@ -313,6 +314,20 @@ void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, Li
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     dispatch_linear(x, w, out, LinearPolicy::A16Only, LinearRoutes::Exact, nullptr, stream);
+}
+
+bool linear_gated_rmsnorm_supported(const Weight& w, const Tensor& norm_weight,
+                                    std::int32_t head_dim, LinearPolicy policy,
+                                    LinearRoutes routes, std::int32_t columns) noexcept {
+    return detail::nvfp4_gated_rmsnorm_supported(w, norm_weight, head_dim, policy, routes, columns);
+}
+
+void linear_gated_rmsnorm(const Tensor& x, const Tensor& z, const Tensor& norm_weight,
+                          std::int32_t head_dim, RmsGate gate, float eps, const Weight& w,
+                          Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+                          cudaStream_t stream, LinearRoutes routes) {
+    detail::nvfp4_gated_rmsnorm_dispatch(x, z, norm_weight, head_dim, gate == RmsGate::Sigmoid, eps,
+                                         w, out, policy, &workspace, stream, routes);
 }
 
 } // namespace infernix::ops

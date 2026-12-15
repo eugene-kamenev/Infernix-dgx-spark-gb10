@@ -82,8 +82,14 @@ Nvfp4A4Workspace allocate_nvfp4_a4_workspace(Arena& arena, std::int32_t tokens,
         nvfp4_a4_padded_tokens(tokens), static_cast<std::size_t>(input_rows) / 16);
     const DeviceSpan codes  = arena.alloc_bytes(code_bytes, 256);
     const DeviceSpan scales = arena.alloc_bytes(scale_bytes, 256);
+    float* row_scales       = nullptr;
+    if (row_scaled) {
+        const DeviceSpan rs =
+            arena.alloc_bytes(nvfp4_a4_checked_bytes(tokens, sizeof(float)), 256);
+        row_scales = static_cast<float*>(rs.data);
+    }
     return {static_cast<std::uint8_t*>(codes.data), static_cast<std::uint8_t*>(scales.data),
-            scale_bytes};
+            scale_bytes, 1, code_bytes, scale_bytes, row_scales};
 }
 
 inline std::size_t nvfp4_a4_workspace_capacity_bytes(std::int32_t tokens, std::int32_t input_rows,
@@ -132,6 +138,10 @@ constexpr bool nvfp4_a4_prefer_narrow_token_tile(std::int32_t rows, std::int32_t
 void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Workspace workspace,
                               Nvfp4ScaleLayout layout, cudaStream_t stream,
                               bool reciprocal_quotient = false);
+void launch_nvfp4_a4_gated_rmsnorm_quantize(const Tensor& x, const Tensor& z,
+                                            const Tensor& norm_weight, bool sigmoid_gate, float eps,
+                                            const Weight& weight, Nvfp4A4Workspace workspace,
+                                            Nvfp4ScaleLayout layout, cudaStream_t stream);
 
 void launch_nvfp4_rht16_bf16(const Tensor& x, __nv_bfloat16* output, cudaStream_t stream);
 

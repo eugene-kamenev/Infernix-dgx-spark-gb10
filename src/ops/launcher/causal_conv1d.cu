@@ -125,22 +125,22 @@ void smallt_split_launch(const Tensor& x, const Tensor& weight, const Tensor& co
 
 namespace {
 
-template <std::int32_t Rows0, std::int32_t Rows1, std::int32_t Rows2, int Block, bool Publish>
+template <std::int32_t Rows0, std::int32_t Rows1, std::int32_t Rows2, int TokensPerTile,
+          int Block, bool Publish>
 void launch_temporal_split(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                            Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
                            cudaStream_t stream) {
     constexpr int kChannels      = Rows0 + Rows1 + Rows2;
-    constexpr int kTokens        = 2;
     constexpr int kChannelBlocks = (kChannels / 2 + Block - 1) / Block;
     const std::int64_t blocks =
-        (static_cast<std::int64_t>(x.ne[1]) + kTokens - 1) / kTokens * kChannelBlocks;
+        (static_cast<std::int64_t>(x.ne[1]) + TokensPerTile - 1) / TokensPerTile * kChannelBlocks;
     if (blocks > std::numeric_limits<int>::max()) {
         throw std::overflow_error("causal_conv1d: temporal split grid exceeds CUDA limit");
     }
     const CausalConvSplitOutput3<__nv_bfloat162, Rows0 / 2, Rows1 / 2, Rows2 / 2> out_map{
         reinterpret_cast<__nv_bfloat162*>(out0.data), reinterpret_cast<__nv_bfloat162*>(out1.data),
         reinterpret_cast<__nv_bfloat162*>(out2.data)};
-    causal_conv_temporal_kernel<kChannels, kTokens, Block, Publish>
+    causal_conv_temporal_kernel<kChannels, TokensPerTile, Block, Publish>
         <<<static_cast<unsigned int>(blocks), Block, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat162*>(x.data),
             reinterpret_cast<const __nv_bfloat162*>(weight.data),
@@ -149,20 +149,21 @@ void launch_temporal_split(const Tensor& x, const Tensor& weight, const Tensor& 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_split_10240(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
-                        Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
-                        cudaStream_t stream) {
+template <std::int32_t Rows0, std::int32_t Rows1, std::int32_t Rows2, int TokensPerTile>
+void launch_split_temporal(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
+                           Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
+                           cudaStream_t stream) {
     constexpr int kChannelBlock = 256;
     const std::int32_t C        = x.ne[0];
     const std::int32_t T        = x.ne[1];
-    if (2048 + 2048 + 6144 != C) {
+    if (Rows0 + Rows1 + Rows2 != C) {
         throw std::invalid_argument("causal_conv1d: split geometry does not cover the channels");
     }
     if (conv_state_in.data != conv_state_out.data) {
-        launch_temporal_split<2048, 2048, 6144, 128, true>(
+        launch_temporal_split<Rows0, Rows1, Rows2, TokensPerTile, 128, true>(
             x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream);
     } else {
-        launch_temporal_split<2048, 2048, 6144, 128, false>(
+        launch_temporal_split<Rows0, Rows1, Rows2, TokensPerTile, 128, false>(
             x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream);
         // Other token tiles can still be reading the old history in the first kernel.
         causal_conv1d_prefill_state_kernel<<<grid_for(C, kChannelBlock, "prefill state"),
@@ -187,7 +188,8 @@ void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
         return;
     case CausalConvSplitGeometry::Rows2048x2048x6144:
         if (x.ne[1] > 16) {
-            launch_split_10240(x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream);
+            launch_split_temporal<2048, 2048, 6144, 2>(x, weight, conv_state_in, conv_state_out, out0, out1,
+                                                         out2, stream);
             return;
         }
         smallt_split_launch<2048, 2048, 6144>(x, weight, conv_state_in, conv_state_out, out0, out1,
@@ -238,11 +240,17 @@ void causal_conv1d_prefill_split_launch(const Tensor& x, const Tensor& weight,
                                         CausalConvSplitGeometry geometry, cudaStream_t stream) {
     switch (geometry) {
     case CausalConvSplitGeometry::Rows2048x2048x4096:
+        if (x.ne[1] >= 128) {
+            launch_split_temporal<2048, 2048, 4096, 16>(x, weight, conv_state_in, conv_state_out, out0, out1,
+                                                          out2, stream);
+            return;
+        }
         prefill_split_launch<2048, 2048, 4096>(x, weight, conv_state_in, conv_state_out, out0, out1,
                                                out2, stream);
         return;
     case CausalConvSplitGeometry::Rows2048x2048x6144:
-        launch_split_10240(x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream);
+        launch_split_temporal<2048, 2048, 6144, 2>(x, weight, conv_state_in, conv_state_out, out0, out1,
+                                                     out2, stream);
         return;
     case CausalConvSplitGeometry::Rows2048x2048x8192:
         prefill_split_launch<2048, 2048, 8192>(x, weight, conv_state_in, conv_state_out, out0, out1,

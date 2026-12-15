@@ -24,4 +24,9 @@ void hc_down_norm_gates(const Tensor& residual, const Tensor& norm_weight, const
                         const Weight& down, std::int32_t streams, std::int32_t rank,
                         Tensor& mix, Tensor* inject, cudaStream_t stream);
 
+// Pure pre-normalized FP8 path: reads L2-resident hn_fp8 [S*H, T] (already normed) and down.prepacked_fp8
+// rows [0, rank), emitting FP8 E4M3 mix_fp8 [rank, T] using a 48-SM-saturating 32x64 tile (no tail rows).
+void hc_down_hn_fp8_gates(const Tensor& hn_fp8, const Weight& down, std::int32_t streams,
+                          std::int32_t rank, Tensor& mix_fp8, cudaStream_t stream);
+
 } // namespace infernix::ops::detail

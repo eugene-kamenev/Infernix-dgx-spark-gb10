@@ -57,6 +57,13 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
     if ((out.dtype == DType::BF16 || out.dtype == DType::FP32) && N > 0 && K > 0 && (N % 32) == 0 &&
         (K % 128) == 0 && reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
         reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) {
+        if (out.dtype == DType::BF16 && T >= 512 && N >= 64 && (N % 64) == 0 && K <= 256) {
+            with_linear_output(out, N, [&](auto output) {
+                launch_bf16_a16_tma_mma<Bf16A16TmaR64T128K64S2Rows>(
+                    bf16_a16_operands(x, weight), output, LinearIdentityEpilogue{}, stream);
+            });
+            return;
+        }
         with_linear_output(out, N, [&](auto output) {
             launch_bf16_a16_mma<Bf16A16MmaR32T32K128S3>(bf16_a16_operands(x, weight), output,
                                                        LinearIdentityEpilogue{}, stream);

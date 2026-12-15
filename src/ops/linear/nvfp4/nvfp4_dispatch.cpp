@@ -5,6 +5,7 @@
 #include "ops/linear/nvfp4/nvfp4_a4_tma_launch.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -32,6 +33,14 @@ bool uses_pair(const Nvfp4LinearShape& shape, LinearPolicy policy, LinearRoutes 
     return (allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
            shape.pair != nullptr && tokens >= shape.pair_min_tokens &&
            !(allows_a4(policy) && shape.uses_a4(tokens, tokens));
+}
+
+bool nvfp4_single_term_prefill_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFERNIX_PREFILL_NVFP4_A4_TERMS");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    return enabled;
 }
 } // namespace
 
@@ -62,18 +71,23 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
         if (workspace == nullptr)
             throw std::invalid_argument("nvfp4 A4 pair linear requires caller workspace");
         auto scope = workspace->scope();
-        static const bool single_term_prefill = [] {
-            const char* env = std::getenv("INFERNIX_PREFILL_NVFP4_A4_TERMS");
-            return env != nullptr && env[0] == '1' && env[1] == '\0';
-        }();
-        const bool k_tma_ok = weight.k == 2048 || weight.k == 2560 || weight.k == 4096 ||
-                              weight.k == 5120 || weight.k == 6144 || weight.k == 17408;
-        if (single_term_prefill && x.ne[1] >= 256 && k_tma_ok) {
+        const bool k_tma_ok = weight.k == 512 || weight.k == 2048 || weight.k == 2560 ||
+                              weight.k == 4096 || weight.k == 5120 || weight.k == 6144 ||
+                              weight.k == 17408;
+        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 256 && k_tma_ok &&
+            weight.input_scale_divisor > 0.0F && std::isfinite(weight.input_scale_divisor)) {
+            const bool narrow = nvfp4_a4_prefer_narrow_token_tile(weight.n, weight.k, x.ne[1]);
+            const Nvfp4ScaleLayout layout =
+                narrow ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;
             const auto scratch = allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, 1, true);
-            launch_nvfp4_a4_quantize(x, weight, scratch, Nvfp4ScaleLayout::Tiled256, stream);
-            launch_nvfp4_a4_tma_linear(
-                nvfp4_a4_operands(weight, scratch, x.ne[1], Nvfp4ScaleLayout::Tiled256),
-                static_cast<__nv_bfloat16*>(out.data), stream);
+            launch_nvfp4_a4_quantize(x, weight, scratch, layout, stream);
+            const auto operands = nvfp4_a4_operands(weight, scratch, x.ne[1], layout);
+            if (narrow) {
+                launch_nvfp4_a4_tma_linear_narrow(operands, static_cast<__nv_bfloat16*>(out.data),
+                                                  stream);
+            } else {
+                launch_nvfp4_a4_tma_linear(operands, static_cast<__nv_bfloat16*>(out.data), stream);
+            }
             return;
         }
         const auto scratch =
@@ -102,5 +116,57 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
     auto scope         = workspace->scope();
     const auto scratch = allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k);
     shape.a4(x, weight, out, scratch, stream);
+}
+
+bool nvfp4_gated_rmsnorm_supported(const Weight& weight, const Tensor& norm_weight,
+                                   std::int32_t head_dim, LinearPolicy policy,
+                                   LinearRoutes routes, std::int32_t columns) noexcept {
+    if (!nvfp4_single_term_prefill_enabled() || columns < 256 || head_dim != 128 ||
+        weight.qtype != QType::NVFP4 || weight.k != 4096 || weight.n <= 0 ||
+        (weight.n % 128) != 0 || weight.qdata == nullptr || weight.scales == nullptr ||
+        !(weight.input_scale_divisor > 0.0F && std::isfinite(weight.input_scale_divisor)) ||
+        norm_weight.data == nullptr || norm_weight.dtype != DType::BF16 ||
+        !norm_weight.is_contiguous() || norm_weight.ne[0] != 128 ||
+        (reinterpret_cast<std::uintptr_t>(norm_weight.data) % 16) != 0 ||
+        !valid_linear_policy(policy) || column_invariant(policy)) {
+        return false;
+    }
+    for (const auto* shape : kShapes) {
+        if (shape->n == weight.n && shape->k == weight.k) {
+            return uses_pair(*shape, policy, routes, columns);
+        }
+    }
+    return false;
+}
+
+void nvfp4_gated_rmsnorm_dispatch(const Tensor& x, const Tensor& z, const Tensor& norm_weight,
+                                  std::int32_t head_dim, bool sigmoid_gate, float eps,
+                                  const Weight& weight, Tensor& out, LinearPolicy policy,
+                                  WorkspaceArena* workspace, cudaStream_t stream,
+                                  LinearRoutes routes) {
+    validate_nvfp4_weight(weight, "nvfp4 gated rmsnorm linear");
+    if (!nvfp4_gated_rmsnorm_supported(weight, norm_weight, head_dim, policy, routes, x.ne[1]) ||
+        x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[0] != weight.k || x.ne[1] <= 0 ||
+        z.dtype != DType::BF16 || !z.is_contiguous() || z.ne[0] != weight.k || z.ne[1] != x.ne[1] ||
+        out.dtype != DType::BF16 || !out.is_contiguous() || out.ne[0] != weight.n ||
+        out.ne[1] != x.ne[1] || !(eps > 0.0F && std::isfinite(eps)) || workspace == nullptr ||
+        (reinterpret_cast<std::uintptr_t>(x.data) % 16) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(z.data) % 16) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(out.data) % 16) != 0) {
+        throw std::invalid_argument("nvfp4 gated rmsnorm linear: unsupported shape or alignment");
+    }
+    auto scope         = workspace->scope();
+    const bool narrow  = nvfp4_a4_prefer_narrow_token_tile(weight.n, weight.k, x.ne[1]);
+    const Nvfp4ScaleLayout layout =
+        narrow ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;
+    const auto scratch = allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, 1, true);
+    launch_nvfp4_a4_gated_rmsnorm_quantize(x, z, norm_weight, sigmoid_gate, eps, weight, scratch,
+                                           layout, stream);
+    const auto operands = nvfp4_a4_operands(weight, scratch, x.ne[1], layout);
+    if (narrow) {
+        launch_nvfp4_a4_tma_linear_narrow(operands, static_cast<__nv_bfloat16*>(out.data), stream);
+    } else {
+        launch_nvfp4_a4_tma_linear(operands, static_cast<__nv_bfloat16*>(out.data), stream);
+    }
 }
 } // namespace infernix::ops::detail

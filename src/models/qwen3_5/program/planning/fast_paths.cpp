@@ -418,7 +418,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
         return configuration.kv == KvCacheStorage::Int8Group64 && configuration.query_heads == 24;
     case FastPath::Q8SlicedK:
     case FastPath::GdnConvFused:
-    case FastPath::QsaPrepareFused: return false; // Qwen3.8-Flash-Next kernels only
+    case FastPath::QsaPrepareFused:
+    case FastPath::QsaBlk16Pool:
+    case FastPath::QsaHier64_16:
+    case FastPath::HcI8Residual: return false; // Qwen3.8-Flash-Next kernels only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive
     // (adaptive-speculation selected), see ExecutionSchedule::adaptive_mtp. A fixed --draft-tokens N
     // drafts N.

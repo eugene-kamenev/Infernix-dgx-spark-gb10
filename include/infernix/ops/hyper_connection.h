@@ -62,7 +62,8 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, 
                                  const Tensor& norm_weight, const Weight& down, const Weight& up,
                                  LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
                                  Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
-                                 LinearRoutes routes = LinearRoutes::Exact);
+                                 LinearRoutes routes = LinearRoutes::Exact,
+                                 Tensor* residual_fp8_scale = nullptr);
 /// hyper_connection_mix where the injection rows are their own projection: down [rank, S*H] and inject_rows
 /// [S, S*H] in different formats or parents (a GGUF import whose down is Q8_0 and whose inject rows are plain
 /// values, stored as the GGUF holds them). It runs the composed route: z's two parts by their own linears (each
@@ -130,6 +131,31 @@ void hyper_connection_expand(const Tensor& x, std::int32_t streams, Tensor& resi
 /// residual: contiguous BF16 [S*H, T]; out: BF16 [H, T] with contiguous columns of any even
 /// pitch of at least H elements (a row slice of a wider feature matrix).
 void hyper_connection_stream_mean(const Tensor& residual, std::int32_t streams, Tensor& out,
+                                  cudaStream_t stream);
+
+/// Quantize BF16 residual [S*H, T] into FP8 E4M3 U8 h_fp8 [S*H, T] with per-(stream, token) scale
+/// h_scale [S, T] and effective inv_rms (h_scale * inv_rms_true) [S, T].
+void hyper_connection_quantize_fp8(const Tensor& residual_bf16, Tensor& h_fp8, Tensor& h_scale,
+                                   Tensor& eff_inv_rms, std::int32_t streams, float eps,
+                                   cudaStream_t stream);
+
+/// Dequantize FP8 E4M3 U8 h_fp8 [S*H, T] with h_scale [S, T] back to BF16 residual [S*H, T].
+void hyper_connection_dequantize_fp8(const Tensor& h_fp8, const Tensor& h_scale, Tensor& residual_bf16,
+                                     std::int32_t streams, cudaStream_t stream);
+
+struct HcPrepackedFp8Bytes {
+    std::size_t down = 0;
+    std::size_t up   = 0;
+};
+
+/// Returns pre-packed FP8 E4M3 buffer byte sizes for Q8_G32_FP16 RowSplit HC weights, or {0, 0} if unsupported.
+[[nodiscard]] HcPrepackedFp8Bytes hyper_connection_prepack_fp8_bytes(const Weight& down, const Weight& up,
+                                                                    std::int32_t hidden, std::int32_t streams,
+                                                                    std::int32_t rank) noexcept;
+
+/// Pre-packs Q8_G32_FP16 RowSplit HC down and up weights into FP8 E4M3 buffers for hc-i8-residual fast path.
+void hyper_connection_prepack_fp8(const Weight& down, const Weight& up, std::int32_t hidden, std::int32_t streams,
+                                  std::int32_t rank, std::uint8_t* down_fp8, std::uint8_t* up_fp8,
                                   cudaStream_t stream);
 
 } // namespace infernix::ops

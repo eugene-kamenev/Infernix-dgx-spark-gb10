@@ -250,6 +250,7 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
                    std::int32_t max_context, void* workspace, std::size_t workspace_bytes,
                    Tensor& out, cudaStream_t stream, const QsaAppend* append = nullptr,
                    const Tensor* gate = nullptr, bool allow_fast_paths = false,
-                   const Tensor* tree_rows = nullptr);
+                   const Tensor* tree_rows = nullptr, bool pool_blk16 = false,
+                   bool hier64_16 = false);
 
 } // namespace infernix::ops

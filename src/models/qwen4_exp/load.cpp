@@ -649,11 +649,14 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 throw ArtifactError("--fast-path screened-lm-head requires vocab_size to be a multiple of 16; this artifact has " +
                                     std::to_string(out->config.text.vocab_size));
             }
-            if (!has_screen) {
+            const char* tiered_env    = std::getenv("INFERNIX_TIERED_LM_HEAD");
+            const bool can_tiered_gpu = tiered_env != nullptr && tiered_env[0] == '1' && tiered_env[1] == '\0' &&
+                                        out->config.text.hidden_size == 2048 && !out->config.text.lossless;
+            if (!has_screen && !can_tiered_gpu) {
                 throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen (screen/output_head): "
                                     "convert the artifact with --screen-heads");
             }
-            if (!valid_screen) {
+            if (has_screen && !valid_screen) {
                 throw ArtifactError(
                     "--fast-path screened-lm-head requires a single-object [vocab_size, hidden_size] row-split "
                     "q2_g64_fp16 screen/output_head");

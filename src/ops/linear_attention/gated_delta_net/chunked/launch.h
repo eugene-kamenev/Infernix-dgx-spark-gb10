@@ -26,6 +26,11 @@ struct Arguments {
     int qk_heads, value_heads, tokens;
     float scale;
     DType state_dtype = DType::FP32;
+    // Optional fused gated RMSNorm over head dimension 128 when DV=128 (disabled when norm_weight == nullptr).
+    const __nv_bfloat16* z           = nullptr;
+    const __nv_bfloat16* norm_weight = nullptr;
+    float norm_eps                   = 0.0f;
+    bool norm_sigmoid_gate           = false;
 };
 
 // Q/K are independent of value-head gates. One packet is shared by the entire Q/K group.

@@ -1195,14 +1195,428 @@ void reserve_shared(Kernel kernel, std::size_t bytes, std::atomic<std::size_t>& 
     while (seen < bytes && !reserved.compare_exchange_weak(seen, bytes, std::memory_order_acq_rel)) {}
 }
 
+constexpr std::int32_t kBlk16MinWidth    = 2048;
+constexpr std::int32_t kHier64MinBlocks  = 4096; // 64K tokens at ratio=16
+
+struct Blk16Layout {
+    std::int32_t blk_cols   = 0;
+    std::int32_t top_blocks = 0;
+    std::int32_t max_coarse = 0;
+    std::int32_t k_coarse   = 0;
+    bool use_hier           = false;
+    std::size_t index_q_off = 0;
+    std::size_t pos_off     = 0;
+    std::size_t sel_off     = 0;
+    std::size_t cnt_off     = 0;
+    std::size_t coarse_off  = 0;
+    std::size_t sel_c_off   = 0;
+    std::size_t cnt_c_off   = 0;
+    std::size_t total       = 0;
+};
+
+Blk16Layout blk16_layout(const QsaGeometry& g, std::int32_t columns, std::int32_t max_context) {
+    Blk16Layout b;
+    if (columns < kBlk16MinWidth) { return b; }
+    b.blk_cols               = (columns + 15) / 16;
+    b.top_blocks             = g.budget / g.ratio;
+    const std::int32_t max_b = max_context / g.ratio;
+    b.use_hier               = max_b >= kHier64MinBlocks;
+    b.max_coarse             = b.use_hier ? (max_b / 4) : 0;
+    b.k_coarse               = b.use_hier ? std::min(b.max_coarse, std::max(b.top_blocks / 2, 1)) : 0;
+
+    std::size_t off = 0;
+    b.index_q_off   = off;
+    off += align256(sizeof(bf16) * static_cast<std::size_t>(kIndexDim) * g.index_heads * b.blk_cols);
+    b.pos_off = off;
+    off += align256(sizeof(std::int32_t) * static_cast<std::size_t>(b.blk_cols));
+    b.sel_off = off;
+    off += align256(sizeof(std::int32_t) * static_cast<std::size_t>(b.top_blocks) * b.blk_cols);
+    b.cnt_off = off;
+    off += align256(sizeof(std::int32_t) * static_cast<std::size_t>(b.blk_cols));
+    if (b.use_hier) {
+        b.coarse_off = off;
+        off += align256(sizeof(bf16) * static_cast<std::size_t>(kIndexDim) * b.max_coarse);
+        b.sel_c_off = off;
+        off += align256(sizeof(std::int32_t) * static_cast<std::size_t>(b.k_coarse) * b.blk_cols);
+        b.cnt_c_off = off;
+        off += align256(sizeof(std::int32_t) * static_cast<std::size_t>(b.blk_cols));
+    }
+    b.total = off;
+    return b;
+}
+
+__global__ void __launch_bounds__(kIndexDim)
+    qsa_pool_index_q_blk16_kernel(const bf16* __restrict__ index_q, const std::int32_t* __restrict__ positions,
+                                  bf16* __restrict__ index_q_blk, std::int32_t* __restrict__ pos_blk,
+                                  int index_heads, int columns) {
+    const int b   = static_cast<int>(blockIdx.x);
+    const int d   = static_cast<int>(threadIdx.x);
+    const int t0  = b * 16;
+    const int t1  = min(t0 + 16, columns);
+    const float inv_cnt = 1.0f / static_cast<float>(t1 - t0);
+    if (d == 0) { pos_blk[b] = positions[t0]; }
+    for (int h = 0; h < index_heads; ++h) {
+        float acc = 0.0f;
+        for (int t = t0; t < t1; ++t) {
+            acc += __bfloat162float(index_q[(static_cast<std::size_t>(t) * index_heads + h) * kIndexDim + d]);
+        }
+        index_q_blk[(static_cast<std::size_t>(b) * index_heads + h) * kIndexDim + d] =
+            __float2bfloat16(acc * inv_cnt);
+    }
+}
+
+__global__ void __launch_bounds__(kIndexDim)
+    qsa_build_coarse64_keys_kernel(const bf16* __restrict__ pooled, QsaPageSpaces spaces,
+                                   const std::int32_t* __restrict__ tables, int table_stride,
+                                   const std::int32_t* __restrict__ table_rows,
+                                   const std::int32_t* __restrict__ pos_blk, int blk_cols, int ratio,
+                                   int rotary, float theta, float yarn_factor, bf16* __restrict__ coarse_keys) {
+    __shared__ int sh_max_pos;
+    __shared__ int warp_max[4];
+    __shared__ float sh_sub[3][kIndexDim];
+    const int d = static_cast<int>(threadIdx.x);
+
+    int local_max = 0;
+    for (int i = d; i < blk_cols; i += kIndexDim) { local_max = max(local_max, pos_blk[i]); }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = max(local_max, __shfl_xor_sync(kFullMask, local_max, off));
+    }
+    if ((d & 31) == 0) { warp_max[d >> 5] = local_max; }
+    __syncthreads();
+    if (d == 0) { sh_max_pos = max(max(warp_max[0], warp_max[1]), max(warp_max[2], warp_max[3])); }
+    __syncthreads();
+
+    const int active_coarse = ((sh_max_pos + 1) / ratio) / 4;
+    if (active_coarse <= 0) { return; }
+
+    const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+    const int slot_width      = kIndexDim / ratio;
+    const bool single_page    = (4 * ratio == kPagedKVPageSize) && ((kPagedKVPageSize % ratio) == 0);
+    const bool unrot          = (rotary > 0 && d < rotary && yarn_factor == 1.0F && theta > 1.0F);
+    const int half            = rotary / 2;
+    const int partner         = unrot ? (d < half ? d + half : d - half) : d;
+    float c1 = 1.0F, s1 = 0.0F, c2 = 1.0F, s2 = 0.0F, c3 = 1.0F, s3 = 0.0F;
+    if (unrot) {
+        const int pair  = d % half;
+        const float inv = 1.0F / powf(theta, static_cast<float>(2 * pair) / static_cast<float>(rotary));
+        const float a1  = static_cast<float>(ratio) * inv;
+        __sincosf(a1, &s1, &c1);
+        __sincosf(2.0F * a1, &s2, &c2);
+        __sincosf(3.0F * a1, &s3, &c3);
+    }
+
+    for (int cb = static_cast<int>(blockIdx.x); cb < active_coarse; cb += static_cast<int>(gridDim.x)) {
+        float k0, k1, k2, k3;
+        if (single_page) {
+            int local;
+            const bf16* plane = qsa_pooled_plane(spaces, pooled, table[cb], local);
+            const bf16* p     = plane + static_cast<std::int64_t>(slot_width) * kPagedKVPageSize * local;
+            k0                = __bfloat162float(p[d]);
+            k1                = __bfloat162float(p[kIndexDim + d]);
+            k2                = __bfloat162float(p[2 * kIndexDim + d]);
+            k3                = __bfloat162float(p[3 * kIndexDim + d]);
+        } else {
+            const int tok_off = d / slot_width;
+            const int slot    = d % slot_width;
+            k0 = __bfloat162float(*pooled_element(pooled, spaces, table, (cb * 4 + 0) * ratio + tok_off, slot_width, slot));
+            k1 = __bfloat162float(*pooled_element(pooled, spaces, table, (cb * 4 + 1) * ratio + tok_off, slot_width, slot));
+            k2 = __bfloat162float(*pooled_element(pooled, spaces, table, (cb * 4 + 2) * ratio + tok_off, slot_width, slot));
+            k3 = __bfloat162float(*pooled_element(pooled, spaces, table, (cb * 4 + 3) * ratio + tok_off, slot_width, slot));
+        }
+        sh_sub[0][d] = k1;
+        sh_sub[1][d] = k2;
+        sh_sub[2][d] = k3;
+        __syncthreads();
+        if (unrot) {
+            const float sign = (d < half) ? 1.0F : -1.0F;
+            k1               = k1 * c1 + sign * sh_sub[0][partner] * s1;
+            k2               = k2 * c2 + sign * sh_sub[1][partner] * s2;
+            k3               = k3 * c3 + sign * sh_sub[2][partner] * s3;
+        }
+        coarse_keys[static_cast<std::size_t>(cb) * kIndexDim + d] = __float2bfloat16_rn(0.25F * (k0 + k1 + k2 + k3));
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
+    qsa_score_coarse_kernel(const bf16* __restrict__ index_q, int index_heads,
+                            const bf16* __restrict__ coarse_keys, const std::int32_t* __restrict__ positions,
+                            int coarse_ratio, int k_coarse, int group_begin, const ScoreTiles tiles,
+                            float* __restrict__ scores, int score_stride, std::uint32_t* __restrict__ clear,
+                            int clear_words) {
+    pdl::enter_streaming();
+    if (clear != nullptr) {
+        const int total_threads = static_cast<int>(gridDim.x * gridDim.y) * kScoreThreads;
+        const int global_tid =
+            static_cast<int>(blockIdx.y * gridDim.x + blockIdx.x) * kScoreThreads + static_cast<int>(threadIdx.x);
+        for (int i = global_tid; i < clear_words; i += total_threads) { clear[i] = 0; }
+    }
+    __shared__ uint2 qs[kScoreTileColumns][kScoreHeadSlots][32];
+    __shared__ int column_blocks[kScoreTileColumns];
+    const int tile = static_cast<int>(blockIdx.y);
+    const int c0 = tiles.first[tile], nc = tiles.columns[tile];
+    const int t0    = group_begin + c0;
+    int tile_blocks = 0;
+    for (int c = 0; c < nc; ++c) { tile_blocks = max(tile_blocks, (positions[t0 + c] + 1) / coarse_ratio); }
+    const int steps      = (tile_blocks + kScoreStepBlocks - 1) / kScoreStepBlocks;
+    const int first_step = static_cast<int>(blockIdx.x) * kScoreWarps;
+    if (tile_blocks <= k_coarse || first_step >= steps) {
+        pdl::trigger_dependents();
+        return;
+    }
+    if (static_cast<int>(threadIdx.x) < nc) {
+        column_blocks[threadIdx.x] = (positions[t0 + static_cast<int>(threadIdx.x)] + 1) / coarse_ratio;
+    }
+    for (int i = static_cast<int>(threadIdx.x); i < nc * kScoreHeadSlots * kIndexDim; i += kScoreThreads) {
+        const int c = i / (kScoreHeadSlots * kIndexDim), h = (i / kIndexDim) % kScoreHeadSlots, d = i % kIndexDim;
+        const std::uint16_t value =
+            h < index_heads
+                ? __bfloat16_as_ushort(index_q[(static_cast<std::size_t>(t0 + c) * index_heads + h) * kIndexDim + d])
+                : 0U;
+        reinterpret_cast<std::uint16_t*>(&qs[c][h][d % 32])[d / 32] = value;
+    }
+    __syncthreads();
+
+    const int warp    = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
+    const float scale = rsqrtf(static_cast<float>(kIndexDim));
+    for (int step = first_step + warp; step < steps; step += static_cast<int>(gridDim.x) * kScoreWarps) {
+        const int b0 = step * kScoreStepBlocks;
+        float key[kScoreStepBlocks][kLanePartials];
+#pragma unroll
+        for (int bb = 0; bb < kScoreStepBlocks; ++bb) {
+            const int cb = b0 + bb;
+            if (cb >= tile_blocks) {
+#pragma unroll
+                for (int j = 0; j < kLanePartials; ++j) { key[bb][j] = 0.0F; }
+            } else {
+                const bf16* ck = coarse_keys + static_cast<std::size_t>(cb) * kIndexDim;
+#pragma unroll
+                for (int j = 0; j < kLanePartials; ++j) { key[bb][j] = __bfloat162float(ck[lane + 32 * j]); }
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            const int blocks = column_blocks[c];
+            if (b0 >= blocks) { continue; }
+            float4 q[kScoreHeadSlots];
+#pragma unroll
+            for (int h = 0; h < kScoreHeadSlots; ++h) {
+                const uint2 raw = qs[c][h][lane];
+                const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+                const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+                q[h]            = make_float4(lo.x, lo.y, hi.x, hi.y);
+            }
+            float v[32];
+#pragma unroll
+            for (int bb = 0; bb < kScoreStepBlocks; ++bb) {
+#pragma unroll
+                for (int h = 0; h < kScoreHeadSlots; ++h) {
+                    float dot = 0.0F;
+                    dot += q[h].x * key[bb][0];
+                    dot += q[h].y * key[bb][1];
+                    dot += q[h].z * key[bb][2];
+                    dot += q[h].w * key[bb][3];
+                    v[bb * kScoreHeadSlots + h] = dot;
+                }
+            }
+            const float relu  = fmaxf(reduce_scatter_32(v, lane), 0.0F);
+            const float relu1 = __shfl_down_sync(kFullMask, relu, 1);
+            const float relu2 = __shfl_down_sync(kFullMask, relu, 2);
+            const float relu3 = __shfl_down_sync(kFullMask, relu, 3);
+            const int b       = b0 + lane / kScoreHeadSlots;
+            if (lane % kScoreHeadSlots == 0 && b < blocks) {
+                float score = 0.0F;
+                score += relu;
+                if (index_heads > 1) { score += relu1; }
+                if (index_heads > 2) { score += relu2; }
+                if (index_heads > 3) { score += relu3; }
+                scores[static_cast<std::size_t>(c0 + c) * score_stride + b] = score * scale;
+            }
+        }
+    }
+    pdl::trigger_dependents();
+}
+
+__global__ void __launch_bounds__(256)
+    qsa_hier64_refine_kernel(const bf16* __restrict__ index_q_blk, int index_heads,
+                             const bf16* __restrict__ pooled, QsaPageSpaces spaces,
+                             const std::int32_t* __restrict__ tables, int table_stride,
+                             const std::int32_t* __restrict__ table_rows,
+                             const std::int32_t* __restrict__ pos_blk,
+                             const std::int32_t* __restrict__ sel_coarse,
+                             const std::int32_t* __restrict__ cnt_coarse, int ratio, int top_blocks,
+                             int k_coarse, int max_cand, std::int32_t* __restrict__ sel_blk,
+                             std::int32_t* __restrict__ cnt_blk) {
+    extern __shared__ __align__(16) unsigned char refine_smem[];
+    __shared__ int sh_warp_totals[8];
+
+    auto* sq          = reinterpret_cast<bf16*>(refine_smem); // [kScoreHeadSlots * kIndexDim]
+    auto* cand_scores = reinterpret_cast<float*>(sq + kScoreHeadSlots * kIndexDim);
+    auto* cand_ids    = reinterpret_cast<std::int32_t*>(cand_scores + max_cand);
+    auto* sel_flags   = reinterpret_cast<int*>(cand_ids + max_cand);
+
+    const int b   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_b = (pos_blk[b] + 1) / ratio;
+    if (n_b <= top_blocks) {
+        if (tid == 0) { cnt_blk[b] = -1; }
+        return;
+    }
+
+    const int c_coarse   = cnt_coarse[b];
+    const int n_coarse_b = n_b / 4;
+    const int tail_base  = n_coarse_b * 4;
+    const int tail_cnt   = n_b - tail_base;
+    const int C          = (c_coarse < 0) ? n_b : (c_coarse * 4 + tail_cnt);
+
+    const std::int32_t* coarse_list = sel_coarse + static_cast<std::size_t>(b) * k_coarse;
+    for (int i = tid; i < C; i += 256) {
+        if (c_coarse < 0) {
+            cand_ids[i] = i;
+        } else if (i < c_coarse * 4) {
+            cand_ids[i] = coarse_list[i >> 2] * 4 + (i & 3);
+        } else {
+            cand_ids[i] = tail_base + (i - c_coarse * 4);
+        }
+    }
+    for (int i = tid; i < index_heads * kIndexDim; i += 256) {
+        sq[i] = index_q_blk[(static_cast<std::size_t>(b) * index_heads) * kIndexDim + i];
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+    const int slot_width      = kIndexDim / ratio;
+    const bool block_in_page  = ratio <= kPagedKVPageSize;
+    int token_offset[kLanePartials], slot[kLanePartials];
+#pragma unroll
+    for (int j = 0; j < kLanePartials; ++j) {
+        token_offset[j] = (lane + 32 * j) / slot_width;
+        slot[j]         = (lane + 32 * j) % slot_width;
+    }
+
+    float q_reg[kScoreHeadSlots][kLanePartials];
+#pragma unroll
+    for (int h = 0; h < kScoreHeadSlots; ++h) {
+        if (h < index_heads) {
+#pragma unroll
+            for (int j = 0; j < kLanePartials; ++j) {
+                q_reg[h][j] = __bfloat162float(sq[h * kIndexDim + lane + 32 * j]);
+            }
+        }
+    }
+
+    const float scale = rsqrtf(static_cast<float>(kIndexDim));
+    for (int idx = warp; idx < C; idx += 8) {
+        const int fb = cand_ids[idx];
+        float key[kLanePartials];
+        if (block_in_page) {
+            int local;
+            const bf16* plane = qsa_pooled_plane(spaces, pooled, table[(ratio * fb) >> kPagedKVPageShift], local);
+            const std::int64_t page = static_cast<std::int64_t>(slot_width) * kPagedKVPageSize * local;
+#pragma unroll
+            for (int j = 0; j < kLanePartials; ++j) {
+                const int token = ratio * fb + token_offset[j];
+                key[j] = __bfloat162float(
+                    plane[page + static_cast<std::int64_t>(slot_width) * (token & kPagedKVPageMask) + slot[j]]);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < kLanePartials; ++j) {
+                key[j] = __bfloat162float(
+                    *pooled_element(pooled, spaces, table, ratio * fb + token_offset[j], slot_width, slot[j]));
+            }
+        }
+        float score = 0.0F;
+#pragma unroll
+        for (int h = 0; h < kScoreHeadSlots; ++h) {
+            if (h < index_heads) {
+                float dot = 0.0F;
+#pragma unroll
+                for (int j = 0; j < kLanePartials; ++j) { dot += q_reg[h][j] * key[j]; }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) { dot += __shfl_xor_sync(kFullMask, dot, off); }
+                score += fmaxf(dot, 0.0F);
+            }
+        }
+        if (lane == 0) { cand_scores[idx] = score * scale; }
+    }
+    __syncthreads();
+
+    if (C <= top_blocks) {
+        for (int i = tid; i < C; i += 256) {
+            sel_blk[static_cast<std::size_t>(b) * top_blocks + i] = cand_ids[i];
+        }
+        if (tid == 0) { cnt_blk[b] = C; }
+        return;
+    }
+
+    for (int i = tid; i < C; i += 256) {
+        const std::uint64_t my_key = score_id_order_key(cand_scores[i], cand_ids[i]);
+        int better                 = 0;
+        for (int j = 0; j < C; ++j) {
+            if (score_id_order_key(cand_scores[j], cand_ids[j]) > my_key) { ++better; }
+        }
+        sel_flags[i] = (better < top_blocks) ? 1 : 0;
+    }
+    __syncthreads();
+
+    int base_out = 0;
+    for (int off = 0; off < C; off += 256) {
+        const int i    = off + tid;
+        const int take = (i < C) ? sel_flags[i] : 0;
+        int incl       = take;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int other = __shfl_up_sync(kFullMask, incl, o);
+            if (lane >= o) { incl += other; }
+        }
+        if (lane == 31) { sh_warp_totals[warp] = incl; }
+        __syncthreads();
+        if (warp == 0) {
+            int wv = (lane < 8) ? sh_warp_totals[lane] : 0;
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                const int other = __shfl_up_sync(kFullMask, wv, o);
+                if (lane >= o) { wv += other; }
+            }
+            if (lane < 8) { sh_warp_totals[lane] = wv; }
+        }
+        __syncthreads();
+        const int pos_in_chunk = (warp == 0 ? 0 : sh_warp_totals[warp - 1]) + incl - take;
+        if (take != 0) { sel_blk[static_cast<std::size_t>(b) * top_blocks + base_out + pos_in_chunk] = cand_ids[i]; }
+        base_out += sh_warp_totals[7];
+        __syncthreads();
+    }
+    if (tid == 0) { cnt_blk[b] = top_blocks; }
+}
+
+__global__ void __launch_bounds__(256)
+    qsa_broadcast_blk16_kernel(const std::int32_t* __restrict__ sel_blk, const std::int32_t* __restrict__ cnt_blk,
+                               const std::int32_t* __restrict__ positions, int ratio, int top_blocks,
+                               std::int32_t* __restrict__ selected, std::int32_t* __restrict__ counts) {
+    const int t     = static_cast<int>(blockIdx.x);
+    const int b     = t >> 4;
+    const int n_blk = (positions[t] + 1) / ratio;
+    const int c_blk = cnt_blk[b];
+    if (n_blk <= top_blocks || c_blk < 0) {
+        if (threadIdx.x == 0) { counts[t] = -1; }
+        return;
+    }
+    if (threadIdx.x == 0) { counts[t] = c_blk; }
+    const std::int32_t* src = sel_blk + static_cast<std::size_t>(b) * top_blocks;
+    std::int32_t* dst       = selected + static_cast<std::size_t>(t) * top_blocks;
+    for (int i = static_cast<int>(threadIdx.x); i < c_blk; i += static_cast<int>(blockDim.x)) { dst[i] = src[i]; }
+}
+
 std::atomic<std::size_t> g_global_reserved{0};
 std::atomic<std::size_t> g_wide_reserved{0};
+std::atomic<std::size_t> g_refine_reserved{0};
 
 } // namespace
 
 std::size_t qsa_select_scratch_bytes(const QsaGeometry& geometry, std::int32_t columns, std::int32_t max_context) {
     require(columns > 0 && max_context > 0 && geometry.ratio > 0, "columns and max_context must be positive");
-    return layout(geometry, columns, max_context).total;
+    return layout(geometry, columns, max_context).total + blk16_layout(geometry, columns, max_context).total;
 }
 
 QsaSelectScores qsa_select_scores(const void* scratch, const QsaGeometry& geometry, std::int32_t max_context) {
@@ -1213,7 +1627,7 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 const QsaGeometry& geometry, std::int32_t max_context, void* scratch,
                 std::size_t scratch_bytes, const QsaSelectOutput& output, cudaStream_t stream,
                 const QsaPageSpaces& spaces, bool allow_mma_score,
-                const SpeculativeTreeRow* tree_rows) {
+                const SpeculativeTreeRow* tree_rows, bool pool_blk16, bool hier64_16) {
     const std::int32_t columns = batch.batch * batch.width;
     require(geometry.index_head_dim == kIndexDim && geometry.index_heads >= 1 &&
                 geometry.index_heads <= kScoreHeadSlots && geometry.ratio > 1 && kIndexDim % geometry.ratio == 0 &&
@@ -1226,8 +1640,95 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 pooled_pages.ne[0] == kIndexDim / geometry.ratio,
             "pooled pages must be the layer's BF16 plane");
     require(output.selected != nullptr && output.counts != nullptr, "selection outputs are missing");
-    const Layout l = layout(geometry, columns, max_context);
-    require(scratch != nullptr && scratch_bytes >= l.total, "scratch is too small");
+    const Layout l           = layout(geometry, columns, max_context);
+    const Blk16Layout bl     = blk16_layout(geometry, columns, max_context);
+    const bool use_pooled    = pool_blk16 || hier64_16;
+    require(scratch != nullptr && scratch_bytes >= l.total + (use_pooled ? bl.total : 0), "scratch is too small");
+
+    if (use_pooled && batch.batch == 1 && batch.width >= kBlk16MinWidth && tree_rows == nullptr) {
+        auto* pool_base    = static_cast<unsigned char*>(scratch) + l.total;
+        auto* index_q_blk  = reinterpret_cast<bf16*>(pool_base + bl.index_q_off);
+        auto* pos_blk      = reinterpret_cast<std::int32_t*>(pool_base + bl.pos_off);
+        auto* sel_blk      = reinterpret_cast<std::int32_t*>(pool_base + bl.sel_off);
+        auto* cnt_blk      = reinterpret_cast<std::int32_t*>(pool_base + bl.cnt_off);
+        const auto* positions = static_cast<const std::int32_t*>(batch.positions.data);
+
+        qsa_pool_index_q_blk16_kernel<<<bl.blk_cols, kIndexDim, 0, stream>>>(
+            static_cast<const bf16*>(index_q.data), positions, index_q_blk, pos_blk, geometry.index_heads, columns);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (hier64_16 && bl.use_hier) {
+            auto* coarse_keys = reinterpret_cast<bf16*>(pool_base + bl.coarse_off);
+            auto* sel_coarse  = reinterpret_cast<std::int32_t*>(pool_base + bl.sel_c_off);
+            auto* cnt_coarse  = reinterpret_cast<std::int32_t*>(pool_base + bl.cnt_c_off);
+            const auto* tables    = static_cast<const std::int32_t*>(batch.block_tables.data);
+            const int table_stride = static_cast<int>(batch.block_tables.ne[0]);
+            const auto* rows      = static_cast<const std::int32_t*>(batch.table_rows.data);
+            const auto* pooled    = static_cast<const bf16*>(pooled_pages.data);
+
+            const int build_blocks = std::max(1, std::min<int>(bl.max_coarse, 1024));
+            qsa_build_coarse64_keys_kernel<<<build_blocks, kIndexDim, 0, stream>>>(
+                pooled, spaces, tables, table_stride, rows, pos_blk, bl.blk_cols, geometry.ratio,
+                geometry.rotary_dim, geometry.theta, geometry.yarn_factor, coarse_keys);
+            CUDA_CHECK(cudaGetLastError());
+
+            const std::int32_t coarse_ratio = geometry.ratio * 4;
+            const Layout cl                 = layout(geometry, bl.blk_cols, max_context);
+            auto* c_base                    = static_cast<unsigned char*>(scratch);
+            auto* c_scores                  = reinterpret_cast<float*>(c_base);
+            auto* c_state                   = reinterpret_cast<std::uint32_t*>(c_base + cl.scores);
+            auto* c_arrivals                = c_state;
+            auto* c_histograms              = c_state + cl.group;
+            const std::size_t select_smem =
+                kCandidateBytes + sizeof(unsigned) * 4 * static_cast<std::size_t>(ceil_div(bl.max_coarse + 1, 128));
+            reserve_shared(qsa_select_global_kernel, select_smem, g_global_reserved);
+
+            const int sms       = multiprocessors();
+            const int max_steps = ceil_div(bl.max_coarse + 1, kScoreStepBlocks);
+            for (std::int32_t begin = 0; begin < bl.blk_cols; begin += cl.group) {
+                const std::int32_t n = std::min(cl.group, bl.blk_cols - begin);
+                const int slices = std::clamp(std::min(ceil_div(bl.max_coarse, kSliceBlocks),
+                                                       ceil_div(std::int64_t{16} * sms, n)),
+                                              1, kMaxSlices);
+                const int pass_clear_words =
+                    (slices > 1 && bl.max_coarse > bl.k_coarse) ? (cl.group + n * kScoreBins) : 0;
+                std::uint32_t* pass_state = pass_clear_words > 0 ? c_state : nullptr;
+                const ScoreTiles tiles    = score_tiles(begin, n, bl.blk_cols);
+                const int slices_score    = std::clamp(ceil_div(max_steps, kScoreWarps), 1,
+                                                       std::max(1, (2 * kScoreCtasPerSm * sms) / std::max(1, tiles.count)));
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(slices_score, tiles.count), dim3(kScoreThreads), 0, stream},
+                    qsa_score_coarse_kernel, index_q_blk, geometry.index_heads, coarse_keys, pos_blk,
+                    coarse_ratio, bl.k_coarse, begin, tiles, c_scores, cl.stride, pass_state, pass_clear_words));
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(slices, n), dim3(kSelectThreads), select_smem, stream},
+                    qsa_select_global_kernel, pos_blk, static_cast<const SpeculativeTreeRow*>(nullptr),
+                    bl.blk_cols, coarse_ratio, bl.k_coarse, begin, c_scores, cl.stride,
+                    c_histograms, c_arrivals, sel_coarse, cnt_coarse));
+            }
+            const int max_cand = 4 * bl.k_coarse + 4;
+            const std::size_t refine_smem =
+                static_cast<std::size_t>(kScoreHeadSlots) * kIndexDim * sizeof(bf16) +
+                static_cast<std::size_t>(max_cand) * (sizeof(float) + sizeof(std::int32_t) + sizeof(int));
+            reserve_shared(qsa_hier64_refine_kernel, refine_smem, g_refine_reserved);
+            qsa_hier64_refine_kernel<<<bl.blk_cols, 256, refine_smem, stream>>>(
+                index_q_blk, geometry.index_heads, pooled, spaces, tables, table_stride, rows, pos_blk,
+                sel_coarse, cnt_coarse, geometry.ratio, bl.top_blocks, bl.k_coarse, max_cand, sel_blk, cnt_blk);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            Tensor blk_iq(index_q_blk, DType::BF16, {kIndexDim, geometry.index_heads, bl.blk_cols});
+            QsaBatch blk_batch  = batch;
+            blk_batch.width     = bl.blk_cols;
+            blk_batch.positions = Tensor(pos_blk, DType::I32, {bl.blk_cols});
+            qsa_select(blk_iq, pooled_pages, blk_batch, geometry, max_context, scratch, l.total, {sel_blk, cnt_blk},
+                       stream, spaces, allow_mma_score, nullptr, /*pool_blk16=*/false, /*hier64_16=*/false);
+        }
+
+        qsa_broadcast_blk16_kernel<<<columns, 256, 0, stream>>>(sel_blk, cnt_blk, positions, geometry.ratio,
+                                                                bl.top_blocks, output.selected, output.counts);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const std::int32_t top_blocks = geometry.budget / geometry.ratio;
     const std::int32_t max_blocks = max_context / geometry.ratio;

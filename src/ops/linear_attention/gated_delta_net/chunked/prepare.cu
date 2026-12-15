@@ -371,14 +371,14 @@ __launch_bounds__(256, 4) void prepare_group_kernel(Arguments args,
     }
 }
 
-// Group size 3 is the first measured win for the shared route (Qwen3.8-Flash-Next and Qwen3.5
-// checkpoints run group 3: value_heads 48, qk_heads 16).
+// Group size 3 is the general win for the shared route; group 2 (Qwen4-35B-A3B: 32 value heads,
+// 16 qk heads) also wins once tokens >= 512 where Q/K packets exceed L2 capacity.
 inline constexpr int kGroupSharedMinGroup = 3;
 
 template <bool Normalize, bool Fp16Packet>
 void launch_pair(const Arguments& args, QkChunk* qk, ControlChunk* control, cudaStream_t stream) {
     const int group = args.value_heads / args.qk_heads;
-    if (group >= kGroupSharedMinGroup) {
+    if (group >= kGroupSharedMinGroup || (group >= 2 && args.tokens >= 512)) {
         const unsigned blocks = static_cast<unsigned>(static_cast<std::int64_t>(args.qk_heads) *
                                                       chunk_count(args.tokens));
         prepare_group_kernel<Normalize, Fp16Packet><<<blocks, 256, 0, stream>>>(args, qk, control);

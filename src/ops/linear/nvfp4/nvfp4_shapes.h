@@ -81,4 +81,12 @@ void launch_nvfp4_n12288_k2048_conv_snapshot(const Tensor& x, const Weight& weig
                                              Tensor& key, Tensor& value, Tensor& z,
                                              cudaStream_t stream,
                                              WorkspaceArena* workspace = nullptr);
+// Qwen4-35B-A3B [9856,2048] QSA input + indexer projection: split rows
+// [0,4096) q, [4096,8192) gate, [8192,8704) k, [8704,9216) v, [9216,9728) iq, [9728,9856) ik.
+void launch_nvfp4_n9856_k2048_split(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
+                                    Tensor& k, Tensor& v, Tensor& iq, Tensor& ik,
+                                    cudaStream_t stream,
+                                    LinearPolicy policy = LinearPolicy::A16Only,
+                                    LinearRoutes routes = LinearRoutes::Exact,
+                                    WorkspaceArena* workspace = nullptr);
 } // namespace infernix::ops::detail

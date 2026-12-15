@@ -39,7 +39,8 @@ __global__ void __launch_bounds__(kPlanThreads)
                 const std::int32_t* __restrict__ cpu_flags, std::int32_t* __restrict__ tail_flags,
                 const std::uint8_t** __restrict__ job_records, std::int32_t* __restrict__ tiles,
                 std::int32_t* __restrict__ pass_tiles, std::int32_t* __restrict__ narrow_jobs,
-                std::int32_t* __restrict__ pass_narrow, std::int32_t* __restrict__ entry_map, int entry_map_ints) {
+                std::int32_t* __restrict__ pass_narrow, std::int32_t* __restrict__ entry_map, int entry_map_ints,
+                bool absorb_narrow_tail = false) {
     __shared__ int scan[kPlanThreads];
     __shared__ int base;
     __shared__ int narrow_base;
@@ -93,7 +94,9 @@ __global__ void __launch_bounds__(kPlanThreads)
             }
             const bool on_gpu = !tail && (cpu_flags == nullptr || cpu_flags[job] == 0);
             if (!tail) {
-                if (wide_route(columns, source.scales[expert])) {
+                const ExpertScales sc = source.scales[expert];
+                if (wide_route(columns, sc) ||
+                    (absorb_narrow_tail && on_gpu && columns > 0 && sc.input_gate == sc.input_up)) {
                     n = (columns + kTileColumns - 1) / kTileColumns;
                 } else if (on_gpu) {
                     nn = 1;
@@ -259,7 +262,10 @@ __global__ void __launch_bounds__(kQuantizeThreads, 3)
         }
         const unsigned active_mask = __ballot_sync(0xFFFFFFFFU, slot_active);
         if (active_mask == 0U) { continue; }
-        const auto* token_x = x + static_cast<std::size_t>(t) * G::kHidden;
+        const int first_active  = __ffs(active_mask) - 1;
+        const float first_scale = __shfl_sync(0xFFFFFFFFU, slot_scale, first_active);
+        const bool same_scale   = (__ballot_sync(0xFFFFFFFFU, slot_active && slot_scale != first_scale) == 0U);
+        const auto* token_x     = x + static_cast<std::size_t>(t) * G::kHidden;
         // One 16-element block per lane at a time keeps the registers low enough for three CTAs per SM.
 #pragma unroll 1
         for (int m = 0; m < kPerLane; ++m) {
@@ -281,19 +287,35 @@ __global__ void __launch_bounds__(kQuantizeThreads, 3)
                 amax           = a1 > amax ? a1 : amax;
             }
             const int position = plane_block(b);
-            unsigned rem       = active_mask;
-#pragma unroll 1
-            while (rem != 0U) {
-                const int slot          = __ffs(rem) - 1;
-                rem &= rem - 1U;
-                const int p             = __shfl_sync(0xFFFFFFFFU, slot_p, slot);
-                const float input_scale = __shfl_sync(0xFFFFFFFFU, slot_scale, slot);
+            if (same_scale) {
                 unsigned low = 0U, high = 0U;
                 std::uint8_t scale_word = 0U;
-                canon::quantize_a4_plane_from_f32(v, amax, input_scale, low, high, scale_word);
-                std::uint8_t* const row = plane + static_cast<std::size_t>(p) * A4Planes<G>::kXRowBytes;
-                *reinterpret_cast<uint2*>(row + 8 * position)   = make_uint2(low, high);
-                row[A4Planes<G>::kXCodeBytes + position]        = scale_word;
+                canon::quantize_a4_plane_from_f32(v, amax, first_scale, low, high, scale_word);
+                unsigned rem = active_mask;
+#pragma unroll 1
+                while (rem != 0U) {
+                    const int slot          = __ffs(rem) - 1;
+                    rem &= rem - 1U;
+                    const int p             = __shfl_sync(0xFFFFFFFFU, slot_p, slot);
+                    std::uint8_t* const row = plane + static_cast<std::size_t>(p) * A4Planes<G>::kXRowBytes;
+                    *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(low, high);
+                    row[A4Planes<G>::kXCodeBytes + position]      = scale_word;
+                }
+            } else {
+                unsigned rem = active_mask;
+#pragma unroll 1
+                while (rem != 0U) {
+                    const int slot          = __ffs(rem) - 1;
+                    rem &= rem - 1U;
+                    const int p             = __shfl_sync(0xFFFFFFFFU, slot_p, slot);
+                    const float input_scale = __shfl_sync(0xFFFFFFFFU, slot_scale, slot);
+                    unsigned low = 0U, high = 0U;
+                    std::uint8_t scale_word = 0U;
+                    canon::quantize_a4_plane_from_f32(v, amax, input_scale, low, high, scale_word);
+                    std::uint8_t* const row = plane + static_cast<std::size_t>(p) * A4Planes<G>::kXRowBytes;
+                    *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(low, high);
+                    row[A4Planes<G>::kXCodeBytes + position]      = scale_word;
+                }
             }
         }
     }
@@ -1042,6 +1064,7 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
                                     (x.ne[1] <= kMaxColumns || (source.routing_weights != nullptr &&
                                                                  source.activation == ExpertActivation::kA4 &&
                                                                  workspace.x_plane != nullptr));
+    const bool absorb_narrow_tail = false;
     const bool map_tokens = source.activation == ExpertActivation::kA4 && source.wide_a16 != WideA16::kLossless &&
                             entries == static_cast<int>(x.ne[1]) * top_k && workspace.entry_map != nullptr;
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, top_k, max_jobs, pass_jobs, call.passes,
@@ -1049,7 +1072,7 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
                                                 resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
                                                 workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs,
                                                 workspace.pass_narrow, map_tokens ? workspace.entry_map : nullptr,
-                                                map_tokens ? entries * 2 : 0);
+                                                map_tokens ? entries * 2 : 0, absorb_narrow_tail);
     check_launch("plan");
     if (source.activation == ExpertActivation::kA16 && source.wide_a16 == WideA16::kA8) {
         // W4A16 on 8-bit activations: every token's codes are already in the x region (moe_experts encodes them

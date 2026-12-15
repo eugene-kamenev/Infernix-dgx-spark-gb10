@@ -1410,6 +1410,177 @@ INFERNIX_OP_TEST(screened_head) {
                 check_tiered_policy("tiered BF16 margin policy", exact_sp_bf16, d_exact_sp_bf16, t_bf16, s_bf16_head,
                                     Weight{}, {.margin = 0.0F, .rescored = 128}, false);
 
+                const auto check_tiered_radius_certificate =
+                    [&](const char* label, const infernix::ops::TieredLmHeadWeights& tw,
+                        const std::function<double(int, int)>& exact_w) {
+                        check(tw.row_radius.bytes == static_cast<std::size_t>(tw.valid_rows) * sizeof(float),
+                              std::string(label) + " row_radius buffer size == valid_rows * sizeof(float)");
+                        std::vector<float> radii(static_cast<std::size_t>(tw.valid_rows));
+                        cuda(cudaMemcpy(radii.data(), tw.row_radius.p, radii.size() * sizeof(float),
+                                        cudaMemcpyDeviceToHost),
+                             "copy row_radius");
+
+                        const auto decode_fp8_e4m3_host = [](std::uint8_t b) -> double {
+                            const int exp  = (b >> 3) & 0xF;
+                            const int mant = b & 0x7;
+                            if (exp == 0) { return (static_cast<double>(mant) / 8.0) * std::ldexp(1.0, -6); }
+                            return (1.0 + static_cast<double>(mant) / 8.0) * std::ldexp(1.0, exp - 7);
+                        };
+                        const auto decode_u3_lm_host = [](std::uint32_t q) -> double {
+                            const double a = (q & 1U) ? 0.75601 : 0.24509;
+                            const double b = (q & 1U) ? 2.15195 : 1.34391;
+                            const double w = (q & 2U) ? b : a;
+                            return (q & 4U) ? -w : w;
+                        };
+                        const auto had32_host = [](std::vector<double>& v) {
+                            const double inv_sqrt32 = 0.17677669529663688;
+                            for (int g = 0; g < kH2048 / 32; ++g) {
+                                double* p = v.data() + g * 32;
+                                for (int s = 1; s < 32; s <<= 1) {
+                                    for (int i = 0; i < 32; ++i) {
+                                        if ((i & s) == 0) {
+                                            const double a = p[i];
+                                            const double b = p[i + s];
+                                            p[i]           = a + b;
+                                            p[i + s]       = a - b;
+                                        }
+                                    }
+                                }
+                                for (int i = 0; i < 32; ++i) { p[i] *= inv_sqrt32; }
+                            }
+                        };
+
+                        std::vector<std::uint32_t> h_q3(tw.w_q3_hot.bytes / sizeof(std::uint32_t));
+                        std::vector<std::uint32_t> h_s3(tw.w_s3_hot.bytes / sizeof(std::uint32_t));
+                        std::vector<std::uint32_t> h_q1(tw.w_q1_cold.bytes / sizeof(std::uint32_t));
+                        std::vector<std::uint16_t> h_rs1(tw.w_rs1_cold.bytes / sizeof(std::uint16_t));
+                        if (!h_q3.empty()) {
+                            cuda(cudaMemcpy(h_q3.data(), tw.w_q3_hot.p, tw.w_q3_hot.bytes, cudaMemcpyDeviceToHost),
+                                 "copy q3");
+                            cuda(cudaMemcpy(h_s3.data(), tw.w_s3_hot.p, tw.w_s3_hot.bytes, cudaMemcpyDeviceToHost),
+                                 "copy s3");
+                        }
+                        if (!h_q1.empty()) {
+                            cuda(cudaMemcpy(h_q1.data(), tw.w_q1_cold.p, tw.w_q1_cold.bytes, cudaMemcpyDeviceToHost),
+                                 "copy q1");
+                            cuda(cudaMemcpy(h_rs1.data(), tw.w_rs1_cold.p, tw.w_rs1_cold.bytes, cudaMemcpyDeviceToHost),
+                                 "copy rs1");
+                        }
+
+                        std::vector<std::vector<double>> x_raw(4, std::vector<double>(kH2048));
+                        std::vector<std::vector<double>> x_had(4, std::vector<double>(kH2048));
+                        double x_norm[4] = {};
+                        for (int col = 0; col < 4; ++col) {
+                            double n2 = 0.0;
+                            for (int k = 0; k < kH2048; ++k) {
+                                const double xv = qw::bf16_to_f32(hx[static_cast<std::size_t>(col) * kH2048 + k]);
+                                x_raw[col][k]   = xv;
+                                x_had[col][k]   = xv;
+                                n2 += xv * xv;
+                            }
+                            had32_host(x_had[col]);
+                            x_norm[col] = std::sqrt(n2);
+                        }
+
+                        int bad_radii = 0;
+                        int violations = 0;
+                        std::vector<double> w_hat(kH2048);
+                        for (int v = 0; v < tw.valid_rows; ++v) {
+                            if (!std::isfinite(radii[v]) || radii[v] < 0.0F) {
+                                ++bad_radii;
+                                continue;
+                            }
+                            std::fill(w_hat.begin(), w_hat.end(), 0.0);
+                            if (v < tw.hot_rows) {
+                                const int n_blk    = v >> 5;
+                                const int row_lane = v & 31;
+                                for (int sg = 0; sg < 16; ++sg) {
+                                    const std::size_t qb =
+                                        (static_cast<std::size_t>(n_blk) * 16 + sg) * 96ULL + row_lane;
+                                    const std::uint32_t q[12] = {
+                                        h_q3[(qb + 0 * 32) * 4 + 0], h_q3[(qb + 0 * 32) * 4 + 1],
+                                        h_q3[(qb + 0 * 32) * 4 + 2], h_q3[(qb + 0 * 32) * 4 + 3],
+                                        h_q3[(qb + 1 * 32) * 4 + 0], h_q3[(qb + 1 * 32) * 4 + 1],
+                                        h_q3[(qb + 1 * 32) * 4 + 2], h_q3[(qb + 1 * 32) * 4 + 3],
+                                        h_q3[(qb + 2 * 32) * 4 + 0], h_q3[(qb + 2 * 32) * 4 + 1],
+                                        h_q3[(qb + 2 * 32) * 4 + 2], h_q3[(qb + 2 * 32) * 4 + 3],
+                                    };
+                                    const std::uint32_t sp =
+                                        h_s3[(static_cast<std::size_t>(n_blk) * 16 + sg) * 32 + row_lane];
+                                    for (int g4 = 0; g4 < 4; ++g4) {
+                                        const std::uint32_t u0 = q[g4 * 3 + 0];
+                                        const std::uint32_t u1 = q[g4 * 3 + 1];
+                                        const std::uint32_t u2 = q[g4 * 3 + 2];
+                                        const std::uint8_t sfp8 =
+                                            static_cast<std::uint8_t>((sp >> (8 * g4)) & 0xFFU);
+                                        const double eff_s =
+                                            decode_fp8_e4m3_host(sfp8) * static_cast<double>(tw.ws2_3b);
+                                        const int gbase = (sg * 4 + g4) * 32;
+                                        for (int j = 0; j < 10; ++j) {
+                                            w_hat[gbase + j] =
+                                                eff_s > 0.0 ? decode_u3_lm_host((u0 >> (3 * j)) & 7U) * eff_s : 0.0;
+                                            w_hat[gbase + 10 + j] =
+                                                eff_s > 0.0 ? decode_u3_lm_host((u1 >> (3 * j)) & 7U) * eff_s : 0.0;
+                                            w_hat[gbase + 20 + j] =
+                                                eff_s > 0.0 ? decode_u3_lm_host((u2 >> (3 * j)) & 7U) * eff_s : 0.0;
+                                        }
+                                        const std::uint32_t q30 = (u0 >> 30) | ((u2 >> 28) & 4U);
+                                        const std::uint32_t q31 = (u1 >> 30) | ((u2 >> 29) & 4U);
+                                        w_hat[gbase + 30] = eff_s > 0.0 ? decode_u3_lm_host(q30) * eff_s : 0.0;
+                                        w_hat[gbase + 31] = eff_s > 0.0 ? decode_u3_lm_host(q31) * eff_s : 0.0;
+                                    }
+                                }
+                            } else {
+                                const int r        = v - tw.hot_rows;
+                                const int n_blk    = r >> 5;
+                                const int row_lane = r & 31;
+                                const double rs    = qw::f16_to_f32(h_rs1[r]);
+                                for (int sg = 0; sg < 16; ++sg) {
+                                    const std::size_t qb =
+                                        (static_cast<std::size_t>(n_blk) * 16 + sg) * 32ULL + row_lane;
+                                    for (int g4 = 0; g4 < 4; ++g4) {
+                                        const std::uint32_t wbit = h_q1[qb * 4 + g4];
+                                        const int gbase          = (sg * 4 + g4) * 32;
+                                        for (int lane = 0; lane < 32; ++lane) {
+                                            w_hat[gbase + lane] = ((wbit >> lane) & 1U) ? -rs : rs;
+                                        }
+                                    }
+                                }
+                            }
+
+                            for (int col = 0; col < 4; ++col) {
+                                double dot_ex = 0.0;
+                                double dot_ht = 0.0;
+                                for (int k = 0; k < kH2048; ++k) {
+                                    dot_ex += exact_w(v, k) * x_raw[col][k];
+                                    dot_ht += w_hat[k] * x_had[col][k];
+                                }
+                                if (std::abs(dot_ex - dot_ht) > static_cast<double>(radii[v]) * x_norm[col]) {
+                                    ++violations;
+                                }
+                            }
+                            if (v == 42 || v == tw.hot_rows + 17) {
+                                // Adversarial x = w_v - w_hat_v in physical space saturates Cauchy-Schwarz.
+                                std::vector<double> w_hat_phys = w_hat;
+                                had32_host(w_hat_phys);
+                                double diff_norm2 = 0.0;
+                                for (int k = 0; k < kH2048; ++k) {
+                                    const double d = exact_w(v, k) - w_hat_phys[k];
+                                    diff_norm2 += d * d;
+                                }
+                                const double diff_norm = std::sqrt(diff_norm2);
+                                if (diff_norm > static_cast<double>(radii[v])) { ++violations; }
+                            }
+                        }
+                        check(bad_radii == 0, std::string(label) + " all row_radius values finite and non-negative");
+                        check(violations == 0,
+                              std::string(label) + " Cauchy-Schwarz certificate holds across all valid rows");
+                    };
+
+                check_tiered_radius_certificate("tiered BF16 radius certificate", t_bf16, [&](int r, int k) -> double {
+                    return qw::bf16_to_f32(sw_bf16[static_cast<std::size_t>(r) * kH2048 + k]);
+                });
+
                 // 2. Q8_G32_FP16 exact head:
                 std::vector<std::int8_t> sq8_codes(static_cast<std::size_t>(kRows2048) * kH2048);
                 std::vector<std::uint16_t> sq8_scales(static_cast<std::size_t>(kRows2048) * (kH2048 / 32));
@@ -1472,6 +1643,11 @@ INFERNIX_OP_TEST(screened_head) {
                                     {.margin = 1000.0F, .rescored = 64}, true);
                 check_tiered_policy("tiered Q8 margin policy", exact_sp_q8, d_exact_sp_q8, t_q8, Tensor{}, sw_q8,
                                     {.margin = 0.0F, .rescored = 128}, false);
+                check_tiered_radius_certificate("tiered Q8 radius certificate", t_q8, [&](int r, int k) -> double {
+                    return static_cast<double>(sq8_codes[static_cast<std::size_t>(r) * kH2048 + k]) *
+                           static_cast<double>(
+                               qw::f16_to_f32(sq8_scales[static_cast<std::size_t>(r) * (kH2048 / 32) + k / 32]));
+                });
             }
             {
                 // Dedicated Top-16 ordering and lower-ID tie-break test for tiered_lm_head_topk

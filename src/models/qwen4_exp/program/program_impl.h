@@ -703,9 +703,9 @@ public:
                                         std::to_string(c.context_ceiling()) +
                                         " positions of the model (native positions x the YaRN factor)");
         }
-        if (o.ngram_draft_tokens > 31 ||
+        if (o.ngram_draft_tokens > 63 ||
             (o.ngram_draft_tokens > 0 && (o.ngram_min_match < 4 || o.ngram_min_match > 64))) {
-            throw std::invalid_argument("Qwen4Exp: n-gram drafts must be 0..31 with a minimum match of 4..64");
+            throw std::invalid_argument("Qwen4Exp: n-gram drafts must be 0..63 with a minimum match of 4..64");
         }
         if (config.mtp && (o.mtp_draft_tokens == 0 || o.mtp_draft_tokens > 7)) {
             throw std::invalid_argument("Qwen4Exp: MTP needs 1..7 draft tokens");
@@ -1240,8 +1240,9 @@ public:
         dflash_process_calibration_.reset();
         dflash_sampled_process_calibration_.reset_sampled();
         screened_head_ = options_.screened_lm_head;
-        if (screened_head_ && !parameters_.output_head_screen) {
-            throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen");
+        if (screened_head_ && !parameters_.output_head_screen &&
+            !(parameters_.output_head_tiered && parameters_.output_head_tiered->valid())) {
+            throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen or tiered index");
         }
         if (options_.ngram_draft_tokens > 0 && max_width_ > 1 &&
             !options_.gumbel_sampling && options_.pair_speculation && !c_.lossless) {
@@ -5236,8 +5237,27 @@ private:
                 tier_losses_at_span_ = tier_losses();
             }
             wide.emplace(*this, batch * width);
-            forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
-                         /*decode_round=*/false, screened);
+            const bool fixed_wide_workspace =
+                !wide_active_ || (options_.device_experts && wide_fallback_.p != nullptr &&
+                                  !work_lease_.valid() && !stream_lease_.valid());
+            const bool can_graph_prefill =
+                options_.use_cuda_graph && options_.device_experts && !c_.lossless && !options_.causal_scoring &&
+                !scoring_ && fixed_wide_workspace && !walk_.active && !streamed &&
+                batch == 1 && host_lanes_[0] == 0 && width == chunk_ &&
+                (width == 1024 || width == 2048 || width == 4096) &&
+                chunk == nullptr && vision == nullptr && gate == nullptr &&
+                next_waits_[0].empty() && next_waits_[1].empty() && (logit_columns == 0 || logit_columns == 1);
+            if (can_graph_prefill) {
+                const std::size_t w_idx = width == 1024 ? 0U : (width == 2048 ? 1U : 2U);
+                const std::size_t slot_idx = logit_columns == 0 ? 0U : (screened ? 2U : 1U);
+                replay_prefill_graph(prefill_graphs_[w_idx][slot_idx], [&] {
+                    forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
+                                 /*decode_round=*/false, screened);
+                });
+            } else {
+                forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
+                             /*decode_round=*/false, screened);
+            }
             if (dflash2_) { dflash2_call_context(batch, width); }
         } catch (...) {
             // A failed call (an unreadable record, the wide workspace's allocation, say) still returns the
@@ -5790,15 +5810,18 @@ private:
             }
             if (!work_lease_.valid() && wide_fallback_.p == nullptr) {
                 const std::size_t lend = std::max(need, pending_wide_bytes(columns));
-                if (residency_->frames() > 0 && lend + residency_->lend_pitch() <= residency_->lendable_bytes()) {
+                if (!options_.device_experts && residency_->frames() > 0 &&
+                    lend + residency_->lend_pitch() <= residency_->lendable_bytes()) {
                     const cudaStream_t writers[] = {device_.stream};
                     work_lease_ = residency_->lend(lend, device_.stream, writers);
                 } else {
-                    diagnostic("the prefill workspace could not be lent from the expert cache; " +
-                                   std::to_string(wide_work_ >> 20) + " MiB are allocated for the prompt",
-                               DiagnosticLevel::Warning);
-                    // The cache shrank under VRAM pressure: a failed allocation fails this prompt's
-                    // requests, not the Engine.
+                    if (!options_.device_experts) {
+                        diagnostic("the prefill workspace could not be lent from the expert cache; " +
+                                       std::to_string(wide_work_ >> 20) + " MiB are allocated for the prompt",
+                                   DiagnosticLevel::Warning);
+                    }
+                    // The cache shrank under VRAM pressure (or experts stay resident on device): a failed
+                    // allocation fails this prompt's requests, not the Engine.
                     try {
                         wide_fallback_ = DeviceBuffer(wide_work_);
                     } catch (const std::exception& error) {
@@ -5828,7 +5851,7 @@ private:
     void return_wide_work() {
         if (work_lease_.valid()) { residency_->give_back(work_lease_, device_.stream); }
         work_lease_ = {};
-        if (wide_fallback_.p != nullptr) {
+        if (!options_.device_experts && wide_fallback_.p != nullptr) {
             device_.synchronize();
             wide_fallback_ = DeviceBuffer{};
         }
@@ -5954,7 +5977,8 @@ private:
         // the chat template's reasoning close (the reasoning -> content/tool-call boundary) — where a missed row
         // showed up as a whitespace run (2026-12-04). TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the old
         // behaviour, for the A/B.
-        if (screened_turn_boundary_) {
+        const bool tiered_exact = parameters_.output_head_tiered && parameters_.output_head_tiered->valid();
+        if (!tiered_exact && screened_turn_boundary_) {
             for (const std::uint32_t lane : lanes) {
                 const Lane& row = lanes_[lane];
                 const std::int32_t previous = row.history.empty() ? -1 : row.history.back();
@@ -5964,9 +5988,9 @@ private:
                 }
             }
         }
-        // A verification round commits draft tokens: the screen's approximate logits can accept a draft the exact
-        // head would reject (the true top row outside the screen's candidate rows), so drafts are verified by the
-        // exact head. Plain decode (one column) keeps the screen.
+        // A verification round commits draft tokens: the approximate 2-bit screen's logits can accept a
+        // draft the exact head would reject, and multi-column speculative verification is faster through
+        // the exact single-pass Q8 LM head than the multi-pass tiered screen.
         if (screened_verify_exact_ && columns > 1) { return false; }
         constexpr std::int32_t kMaxRescored = ops::ScreenedHeadPolicy{}.rescored;
         for (std::size_t b = 0; b < lanes.size(); ++b) {
@@ -6110,6 +6134,23 @@ private:
         prepare_graph(graph, [&] { graph.definition.capture(s, body); });
     }
 
+    void replay_prefill_graph(DecodeGraph& graph, const std::function<void()>& body) {
+        const cudaStream_t s = device_.stream;
+        if (!options_.use_cuda_graph) {
+            body();
+            return;
+        }
+        if (graph.executable.ready()) {
+            if (!graph_set_.capturing) {
+                reset_l2_persist_for_prefill();
+                graph.executable.launch(s);
+            }
+            return;
+        }
+        reset_l2_persist_for_prefill();
+        prepare_graph(graph, [&] { graph.definition.capture(s, body); }, /*enable_decode_l2=*/false);
+    }
+
     // replay for a chain of `steps` bodies whose body j > 0 runs only while the gate after body
     // j - 1 passes (DecodeGraphDefinition::capture_gated_chain).
     void replay_gated(DecodeGraph& graph, std::int32_t steps, const std::function<void(std::int32_t)>& body,
@@ -6135,7 +6176,7 @@ private:
     // A graph's capture (`capture` records its body on the device stream) and instantiation, then its first
     // launch; while capture_graph_set captures the startup set, its upload instead (nothing runs: a graph
     // reads its inputs by address when it is launched).
-    void prepare_graph(DecodeGraph& graph, const std::function<void()>& capture) {
+    void prepare_graph(DecodeGraph& graph, const std::function<void()>& capture, bool enable_decode_l2 = true) {
         const cudaStream_t s = device_.stream;
         // A first-use capture's host latency must not enter the online draft-length cost fit.
         last_round_verify_k_   = -1;
@@ -6146,7 +6187,7 @@ private:
             throw std::logic_error("Qwen4Exp: a graph capture inside a wide call or with pending layer waits");
         }
         const std::size_t free_before = trace_ ? trace_free() : 0;
-        if (graph_set_.capturing) {
+        if (graph_set_.capturing || !enable_decode_l2) {
             capture();
         } else {
             const DecodeL2PersistGuard l2_guard(*this);
@@ -6158,7 +6199,7 @@ private:
             ++graph_set_.captured;
         } else {
             graph.executable.launch(s);
-            if (graph_set_.at_startup) {
+            if (enable_decode_l2 && graph_set_.at_startup) {
                 diagnostic("CUDA graph " + graph_label(graph) +
                                " captured at its first use: the startup capture did not "
                                "include its shape",
@@ -7855,16 +7896,12 @@ private:
             ext_tail.resize(hist_keep + drafts_[b].size());
             std::copy(lane.history.end() - static_cast<std::ptrdiff_t>(hist_keep), lane.history.end(), ext_tail.begin());
             std::copy(drafts_[b].begin(), drafts_[b].end(), ext_tail.begin() + static_cast<std::ptrdiff_t>(hist_keep));
-            const std::uint32_t stitch_min = std::min<std::uint32_t>(options_.ngram_min_match, 5U);
+            const std::uint32_t stitch_min = options_.ngram_min_match;
             auto match                     = lane.proposer->propose(ext_tail, max_stitch, stitch_min);
             if (cross_request_proposer_ && match.tokens.empty()) {
-                const std::uint32_t cross_stitch_min = std::max<std::uint32_t>(stitch_min, 6U);
-                match = cross_request_proposer_->propose(ext_tail, max_stitch, cross_stitch_min);
+                match = cross_request_proposer_->propose(ext_tail, max_stitch, stitch_min);
             }
             if (match.tokens.empty()) { continue; }
-            if (!(match.matched >= 8U || (match.matched >= 6U && (match.occurrences >= 2U || match.distance <= 2048U)))) {
-                continue;
-            }
             const std::int32_t prefix_len = extents[b];
             double prefix_reach = 1.0, prefix_exp_tok = 1.0;
             if (is_dflash2) {
@@ -9340,6 +9377,7 @@ private:
     std::vector<DecodeGraph> screened_verify_graphs_, screened_verify_tail_graphs_;
     std::vector<DecodeGraph> tree_verify_graphs_, tree_verify_tail_graphs_;
     std::vector<DecodeGraph> screened_tree_verify_graphs_, screened_tree_verify_tail_graphs_;
+    std::array<std::array<DecodeGraph, 3>, 3> prefill_graphs_; // [1024,2048,4096][0:mid, 1:last, 2:screened]
     // The startup capture (capture_graph_set, candidates §23 NU-04):
     // whether it is capturing now (graphs upload instead of launching), whether it ran (a later capture is
     // reported), how many graphs it captured and the device memory they took.

@@ -361,14 +361,19 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
 
 void attn_input_proj(const Tensor& x, const Weight& projection_weight, Tensor& q, Tensor& gate,
                      Tensor& k, Tensor& v, Tensor& iq, Tensor& ik, cudaStream_t stream) {
-    constexpr std::int32_t kHidden = 2560;
-    constexpr std::int32_t kQRows  = 6144;
+    const std::int32_t cols = x.ne[1];
+    if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    const bool is_2560           = x.ne[0] == 2560;
+    const bool is_2048           = x.ne[0] == 2048;
+    const std::int32_t kHidden   = is_2048 ? 2048 : 2560;
+    const std::int32_t kQRows    = is_2048 ? 4096 : 6144;
     constexpr std::int32_t kKvRows = 512;
     constexpr std::int32_t kIqRows = 512;
     constexpr std::int32_t kIkRows = 128;
-    constexpr std::int32_t kRows   = 2 * kQRows + 2 * kKvRows + kIqRows + kIkRows;
-    const std::int32_t cols        = x.ne[1];
-    if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    const std::int32_t kRows     = 2 * kQRows + 2 * kKvRows + kIqRows + kIkRows;
+    if (!is_2560 && !is_2048) {
+        throw std::invalid_argument("nvfp4 attn_input_proj: unsupported hidden dimension");
+    }
     require_matrix(x, kHidden, cols, "x");
     require_matrix(q, kQRows, cols, "q");
     require_matrix(gate, kQRows, cols, "gate");
@@ -380,7 +385,11 @@ void attn_input_proj(const Tensor& x, const Weight& projection_weight, Tensor& q
     if (projection_weight.n != kRows || projection_weight.k != kHidden) {
         throw std::invalid_argument("nvfp4 attn_input_proj: unsupported weight shape");
     }
-    detail::launch_nvfp4_n13952_k2560_split(x, projection_weight, q, gate, k, v, iq, ik, stream);
+    if (is_2048) {
+        detail::launch_nvfp4_n9856_k2048_split(x, projection_weight, q, gate, k, v, iq, ik, stream);
+    } else {
+        detail::launch_nvfp4_n13952_k2560_split(x, projection_weight, q, gate, k, v, iq, ik, stream);
+    }
 }
 
 void attn_input_proj(const Tensor& x, const Weight& projection_weight, Tensor& q, Tensor& gate,
@@ -390,14 +399,19 @@ void attn_input_proj(const Tensor& x, const Weight& projection_weight, Tensor& q
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("attn_input_proj: unsupported route set");
     }
-    constexpr std::int32_t kHidden = 2560;
-    constexpr std::int32_t kQRows  = 6144;
+    const std::int32_t cols = x.ne[1];
+    if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    const bool is_2560           = x.ne[0] == 2560;
+    const bool is_2048           = x.ne[0] == 2048;
+    const std::int32_t kHidden   = is_2048 ? 2048 : 2560;
+    const std::int32_t kQRows    = is_2048 ? 4096 : 6144;
     constexpr std::int32_t kKvRows = 512;
     constexpr std::int32_t kIqRows = 512;
     constexpr std::int32_t kIkRows = 128;
-    constexpr std::int32_t kRows   = 2 * kQRows + 2 * kKvRows + kIqRows + kIkRows;
-    const std::int32_t cols        = x.ne[1];
-    if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    const std::int32_t kRows     = 2 * kQRows + 2 * kKvRows + kIqRows + kIkRows;
+    if (!is_2560 && !is_2048) {
+        throw std::invalid_argument("nvfp4 attn_input_proj: unsupported hidden dimension");
+    }
     require_matrix(x, kHidden, cols, "x");
     require_matrix(q, kQRows, cols, "q");
     require_matrix(gate, kQRows, cols, "gate");
@@ -409,8 +423,13 @@ void attn_input_proj(const Tensor& x, const Weight& projection_weight, Tensor& q
     if (projection_weight.n != kRows || projection_weight.k != kHidden) {
         throw std::invalid_argument("nvfp4 attn_input_proj: unsupported weight shape");
     }
-    detail::launch_nvfp4_n13952_k2560_split(x, projection_weight, q, gate, k, v, iq, ik, stream,
-                                            policy, routes, &workspace);
+    if (is_2048) {
+        detail::launch_nvfp4_n9856_k2048_split(x, projection_weight, q, gate, k, v, iq, ik, stream,
+                                                policy, routes, &workspace);
+    } else {
+        detail::launch_nvfp4_n13952_k2560_split(x, projection_weight, q, gate, k, v, iq, ik, stream,
+                                                policy, routes, &workspace);
+    }
 }
 
 } // namespace infernix::ops

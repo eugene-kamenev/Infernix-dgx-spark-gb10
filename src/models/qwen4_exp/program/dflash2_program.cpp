@@ -141,8 +141,10 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
     std::int32_t* host_candidates = dflash_host(dflash_io_.verify_candidates);
     auto* host_q                  = reinterpret_cast<float*>(dflash_host(dflash_io_.verify_q));
     for (std::int32_t b = 0; b < batch; ++b) {
-        const auto n = static_cast<std::int32_t>(drafts_[b].size());
-        if (n == 0) { continue; }
+        const auto n       = static_cast<std::int32_t>(drafts_[b].size());
+        const auto side_n  = (tree_round && row_is_tree_[b] && row_is_dual_chain_[b]) ? tree_side_count_[b] : 0;
+        const auto total_n = n + side_n;
+        if (total_n == 0) { continue; }
         const std::size_t row = static_cast<std::size_t>(b) * K * C;
         const std::int32_t neural_n =
             from_ngram_[b] ? 0 : (stitched_ngram_[b] ? neural_draft_count_[b] : n);
@@ -154,7 +156,7 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
             CUDA_CHECK(cudaMemcpyAsync(dflash_device(dflash_io_.verify_q + row),
                                        dflash_device(dflash_io_.q + from), 4ULL * C * neural_n,
                                        cudaMemcpyDeviceToDevice, s));
-            if (tree_round && row_is_tree_[b] && n < K) {
+            if (tree_round && row_is_tree_[b] && !row_is_dual_chain_[b] && n < K) {
                 const std::int32_t sides = std::min(tree_side_count_[b], K - n);
                 for (std::int32_t s_i = 0; s_i < sides; ++s_i) {
                     const std::int32_t parent =
@@ -171,16 +173,34 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
                 }
             }
         }
-        if (neural_n < n) {
-            for (std::int32_t j = neural_n; j < n; ++j) {
-                const std::int32_t token = drafts_[b][static_cast<std::size_t>(j)];
+        if (neural_n < total_n) {
+            for (std::int32_t j = neural_n; j < total_n; ++j) {
+                const std::int32_t token = j < n ? drafts_[b][static_cast<std::size_t>(j)]
+                                                 : tree_side_tokens_[b][static_cast<std::size_t>(j - n)];
+                if (j == 0 && tree_round && row_is_tree_[b] && from_ngram_[b] && tree_side_tokens_[b][0] != token) {
+                    const float q0           = ngram_alt_q0_[b];
+                    host_candidates[row + 0] = token;
+                    host_q[row + 0]          = q0;
+                    host_candidates[row + 1] = tree_side_tokens_[b][0];
+                    host_q[row + 1]          = 1.0F - q0;
+                    std::int32_t filler      = (token + 1) % token_domain_;
+                    for (std::int32_t c = 2; c < C; ++c) {
+                        while (filler == token || filler == tree_side_tokens_[b][0]) {
+                            filler = (filler + 1) % token_domain_;
+                        }
+                        host_candidates[row + c] = filler;
+                        host_q[row + c]          = 0.0F;
+                        filler                   = (filler + 1) % token_domain_;
+                    }
+                    continue;
+                }
                 for (std::int32_t c = 0; c < C; ++c) {
                     host_candidates[row + j * C + c] = (token + c) % token_domain_;
                     host_q[row + j * C + c]          = c == 0 ? 1.0F : 0.0F;
                 }
             }
             const std::size_t offset = row + static_cast<std::size_t>(neural_n) * C;
-            const std::size_t bytes  = 4ULL * C * static_cast<std::size_t>(n - neural_n);
+            const std::size_t bytes  = 4ULL * C * static_cast<std::size_t>(total_n - neural_n);
             upload_pinned(dflash_device(dflash_io_.verify_candidates + offset), host_candidates + offset, bytes, s);
             upload_pinned(dflash_device(dflash_io_.verify_q + offset), host_q + offset, bytes, s);
         }

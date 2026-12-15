@@ -1,6 +1,10 @@
 #include "ops/op_family.h"
+#include "core/device.h"
+#include "ops/op_tester.h"
 #include "ops/linear/linear_test_common.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <vector>
 #include <exception>
 #include <iostream>
@@ -155,6 +159,94 @@ int run_nvfp4_a4() {
                           {1024, 2048, 826U, Comparison::Sampled, true, n1024_pair});
     failures += run_shape("NVFP4_QWEN4_RHT16_PAIR", ActivationCompute::A4, make_nvfp4_rht16_weight,
                           {1024, 2048, 895U, Comparison::Sampled, true, n1024_rht16_pair});
+    {
+        // Consumer-fused GDN gated_rmsnorm + 1-term row-scaled NVFP4 TMA parity check on [2048, 4096].
+        DeviceContext ctx;
+        int sm_count = 0;
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
+        const std::int32_t N = 2048, K = 4096, D = 128, H = K / D;
+        auto packed_plain = make_nvfp4_weight(N, K, 911U);
+        auto packed_rht16 = make_nvfp4_rht16_weight(N, K, 912U);
+        std::vector<float> nw(D);
+        infernix::test::fill_uniform(nw, 913U, 0.25F, 1.5F);
+        infernix::test::round_to_bf16(nw);
+        DeviceBuffer nw_buf = infernix::test::to_device_bf16(nw);
+        Tensor nw_t(nw_buf.p, DType::BF16, {D});
+
+        if (ops::linear_gated_rmsnorm_supported(packed_plain.weight, nw_t, D,
+                                                ops::LinearPolicy::A16Only,
+                                                ops::LinearRoutes::Nvfp4A4Pair, 255)) {
+            std::cerr << "linear_gated_rmsnorm_supported should reject columns < 256\n";
+            ++failures;
+        }
+        for (const auto& [label, w_ptr] :
+             {std::pair{"plain", &packed_plain.weight}, std::pair{"rht16", &packed_rht16.weight}}) {
+            for (const std::int32_t T : {256, 513}) {
+                for (const ops::RmsGate gate : {ops::RmsGate::Silu, ops::RmsGate::Sigmoid}) {
+                    if (!ops::linear_gated_rmsnorm_supported(
+                            *w_ptr, nw_t, D, ops::LinearPolicy::A16Only,
+                            ops::LinearRoutes::Nvfp4A4Pair, T)) {
+                        continue; // Active when INFERNIX_PREFILL_NVFP4_A4_TERMS=1.
+                    }
+                    std::vector<float> hx(static_cast<std::size_t>(K) * T);
+                    std::vector<float> hz(static_cast<std::size_t>(K) * T);
+                    infernix::test::fill_uniform(hx, 920U + T, -2.0F, 2.0F);
+                    infernix::test::fill_uniform(hz, 930U + T, -2.0F, 2.0F);
+                    infernix::test::round_to_bf16(hx);
+                    infernix::test::round_to_bf16(hz);
+                    DeviceBuffer dx = infernix::test::to_device_bf16(hx);
+                    DeviceBuffer dz = infernix::test::to_device_bf16(hz);
+                    DeviceBuffer dnormed(static_cast<std::size_t>(K) * T * 2ULL);
+                    DeviceBuffer dref(static_cast<std::size_t>(N) * T * 2ULL);
+                    DeviceBuffer dfused(static_cast<std::size_t>(N) * T * 2ULL);
+                    DeviceBuffer dwork(ops::linear_workspace_capacity_bytes(
+                        QType::NVFP4, N, K, ops::LinearPolicy::A16Only, T, T));
+                    WorkspaceArena work(DeviceSpan{dwork.p, dwork.bytes});
+
+                    Tensor tx(dx.p, DType::BF16, {K, T});
+                    Tensor tz(dz.p, DType::BF16, {K, T});
+                    Tensor tnorm_x(dx.p, DType::BF16, {D, H * T});
+                    Tensor tnorm_z(dz.p, DType::BF16, {D, H * T});
+                    Tensor tnorm_out(dnormed.p, DType::BF16, {D, H * T});
+                    Tensor tnorm_flat(dnormed.p, DType::BF16, {K, T});
+                    Tensor tref(dref.p, DType::BF16, {N, T});
+                    Tensor tfused(dfused.p, DType::BF16, {N, T});
+
+                    ops::gated_rmsnorm(tnorm_x, nw_t, tnorm_z, gate, 1.0e-6F, tnorm_out,
+                                       DeviceExecutionView{ctx.stream, sm_count});
+                    ops::linear(tnorm_flat, *w_ptr, tref, ops::LinearPolicy::A16Only, work,
+                                ctx.stream, ops::LinearRoutes::Nvfp4A4Pair);
+                    ops::linear_gated_rmsnorm(tx, tz, nw_t, D, gate, 1.0e-6F, *w_ptr, tfused,
+                                              ops::LinearPolicy::A16Only, work, ctx.stream,
+                                              ops::LinearRoutes::Nvfp4A4Pair);
+                    ctx.synchronize();
+
+                    const auto ref_f = infernix::test::from_device_bf16(
+                        dref, static_cast<std::size_t>(N) * T);
+                    const auto got_f = infernix::test::from_device_bf16(
+                        dfused, static_cast<std::size_t>(N) * T);
+                    double err2 = 0.0, ref2 = 0.0, max_abs = 0.0;
+                    for (std::size_t i = 0; i < ref_f.size(); ++i) {
+                        if (!std::isfinite(got_f[i]) || !std::isfinite(ref_f[i])) {
+                            std::cerr << "linear_gated_rmsnorm non-finite output\n";
+                            ++failures;
+                            break;
+                        }
+                        const double diff = static_cast<double>(got_f[i]) - ref_f[i];
+                        err2 += diff * diff;
+                        ref2 += static_cast<double>(ref_f[i]) * ref_f[i];
+                        max_abs = std::max(max_abs, std::abs(diff));
+                    }
+                    const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+                    if (rel_l2 > 0.02) {
+                        std::cerr << "linear_gated_rmsnorm mismatch (" << label << ", T=" << T
+                                  << "): rel_l2=" << rel_l2 << " max_abs=" << max_abs << '\n';
+                        ++failures;
+                    }
+                }
+            }
+        }
+    }
     return failures;
 }
 

@@ -299,8 +299,8 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     extern __shared__ __align__(1024) unsigned char shared_bytes[];
     auto& shared = *reinterpret_cast<Storage<S>*>(shared_bytes);
     const int tile_begin = call.pass_tiles[pass];
-    const int tile_end   = call.pass_tiles[pass + 1];
-    const int work       = (tile_end - tile_begin) * kRowBlocks;
+    const int num_tiles  = call.pass_tiles[pass + 1] - tile_begin;
+    const int work       = num_tiles * kRowBlocks;
     if (static_cast<int>(blockIdx.x) >= work) { return; }
     // The 16-byte scale box of the TMA map covers the (2m, 2m + 1) K-tile pair, so an odd k_tile's
     // load is the even one's duplicate. The odd tile instead reads the box from the even tile's
@@ -322,6 +322,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     constexpr bool kColTileInner =
         (static_cast<std::uint64_t>(kKTiles) * S::kRowGroups * S::kUnitRunBytes >= (1ULL << 16)) ||
         kEvictWeights;
+    constexpr bool kRowBlockOuter = (M == Matrix::Down) && kEvictWeights;
 
     if (threadIdx.x == 0) {
 #pragma unroll
@@ -344,10 +345,59 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
 #endif
             const std::uint64_t weight_policy = kEvictWeights ? l2_evict_first_policy() : 0ULL;
             int it = 0;
+            if constexpr (kRowBlockOuter) {
+                const int rb_init   = static_cast<int>(blockIdx.x) / num_tiles;
+                const int rel_init  = static_cast<int>(blockIdx.x) - rb_init * num_tiles;
+                const int step_rb   = static_cast<int>(gridDim.x) / num_tiles;
+                const int step_rel  = static_cast<int>(gridDim.x) - step_rb * num_tiles;
+                const int step_pack = (step_rb << 16) | step_rel;
+#pragma unroll 1
+                for (int rb_rel = (rb_init << 16) | rel_init; rb_rel < (kRowBlocks << 16);) {
+                    const int row_block = rb_rel >> 16;
+                    const int tile      = tile_begin + (rb_rel & 0xFFFF);
+                    const int job = call.tiles[2 * tile] & 0xFFFF, column = call.tiles[2 * tile + 1];
+                    const int row = call.dispatch.offsets[call.dispatch.jobs[job]] + column;
+                    const std::uint8_t* matrix = call.job_records[job] + Shape::kOffset +
+                                                 static_cast<std::size_t>(row_block) * S::kRowGroups * Shape::kBlocks *
+                                                     kUnitBytes;
+#pragma unroll 1
+                    for (int k_tile = 0; k_tile < kKTiles; ++k_tile, ++it) {
+                        const int stage = it % S::kStages;
+                        const bool skip_scales = kScalesDedupe && (k_tile & 1) != 0;
+                        cta_mbarrier_wait(&shared.empty[stage], 1U ^ ((static_cast<unsigned>(it) / S::kStages) & 1U));
+                        cta_mbarrier_arrive_expect_tx(&shared.full[stage],
+                                                      S::kStageBytes - (skip_scales ? kScaleStageBytes : 0U));
+#pragma unroll
+                        for (int term = 0; term < S::kTerms; ++term) {
+                            detail::nvfp4_tma_load_2d(shared.a_codes[stage][term], codes_map[term],
+                                                      k_tile * S::kCodeRowBytes, row, &shared.full[stage]);
+                            if (!skip_scales) {
+                                detail::nvfp4_tma_load_2d(shared.a_scales[stage][term], scales_map[term],
+                                                          (k_tile / 2) * 16, row, &shared.full[stage]);
+                            }
+                        }
+#pragma unroll
+                        for (int g = 0; g < S::kRowGroups; ++g) {
+                            const void* src = matrix + (static_cast<std::size_t>(g) * Shape::kBlocks +
+                                                        static_cast<std::size_t>(k_tile) * S::kUnitsPerKTile) *
+                                                           kUnitBytes;
+                            if constexpr (kEvictWeights) {
+                                bulk_load_hinted(shared.b_units[stage] + g * S::kUnitRunBytes, src, S::kUnitRunBytes,
+                                                 &shared.full[stage], weight_policy);
+                            } else {
+                                bulk_load(shared.b_units[stage] + g * S::kUnitRunBytes, src, S::kUnitRunBytes,
+                                          &shared.full[stage]);
+                            }
+                        }
+                    }
+                    rb_rel += step_pack;
+                    if ((rb_rel & 0xFFFF) >= num_tiles) { rb_rel += (1 << 16) - num_tiles; }
+                }
+            } else {
 #pragma unroll 1
             for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
                 int tile = 0, row_block = 0;
-                map_work_unit<kColTileInner>(call, tile_begin, tile_end, w, kRowBlocks, tile, row_block);
+                map_work_unit<kColTileInner>(call, tile_begin, tile_begin + num_tiles, w, kRowBlocks, tile, row_block);
                 const int job = call.tiles[2 * tile] & 0xFFFF, column = call.tiles[2 * tile + 1];
                 const int row = call.dispatch.offsets[call.dispatch.jobs[job]] + column;
                 const std::uint8_t* matrix = call.job_records[job] + Shape::kOffset +
@@ -386,6 +436,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                     }
                 }
             }
+            }
         }
         return;
     }
@@ -404,10 +455,24 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     const int sfa_row       = ((lane & 1) << 3) | (lane >> 2);
 
     int it = 0;
+    const int rb_init   = kRowBlockOuter ? (static_cast<int>(blockIdx.x) / num_tiles) : 0;
+    const int rel_init  = kRowBlockOuter ? (static_cast<int>(blockIdx.x) - rb_init * num_tiles) : 0;
+    const int step_rb   = kRowBlockOuter ? (static_cast<int>(gridDim.x) / num_tiles) : 0;
+    const int step_rel  = kRowBlockOuter ? (static_cast<int>(gridDim.x) - step_rb * num_tiles) : 0;
+    const int step_pack = (step_rb << 16) | step_rel;
+    int rb_rel          = (rb_init << 16) | rel_init;
 #pragma unroll 1
-    for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
+    for (int w = static_cast<int>(blockIdx.x); kRowBlockOuter ? (rb_rel < (kRowBlocks << 16)) : (w < work);
+         w += static_cast<int>(gridDim.x)) {
         int tile = 0;
-        map_work_unit<kColTileInner>(call, tile_begin, tile_end, w, kRowBlocks, tile, ctx.row_block);
+        if constexpr (kRowBlockOuter) {
+            ctx.row_block = rb_rel >> 16;
+            tile          = tile_begin + (rb_rel & 0xFFFF);
+            rb_rel += step_pack;
+            if ((rb_rel & 0xFFFF) >= num_tiles) { rb_rel += (1 << 16) - num_tiles; }
+        } else {
+            map_work_unit<kColTileInner>(call, tile_begin, tile_begin + num_tiles, w, kRowBlocks, tile, ctx.row_block);
+        }
         const int job = call.tiles[2 * tile] & 0xFFFF, column = call.tiles[2 * tile + 1];
         ctx.expert    = call.dispatch.jobs[job];
         const int begin = call.dispatch.offsets[ctx.expert];

@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "infernix/ops/gated_rmsnorm.h"
 
 #include <cuda_runtime.h>
 
@@ -345,5 +346,18 @@ inline constexpr std::int32_t kQsaGroupSegments = 6;
                                               LinearPolicy policy) noexcept;
 void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, LinearPolicy policy,
                       WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
+
+/**
+ * Evaluates gated_rmsnorm over `x` ([head_dim, (K/head_dim)*T]) with `norm_weight` ([head_dim]),
+ * gate `z` ([K, T]), and feeds the result directly into `w` (`[N, K]`) -> `out` (`[N, T]`) when
+ * supported by the NVFP4 1-term A4 TMA route.
+ */
+[[nodiscard]] bool linear_gated_rmsnorm_supported(const Weight& w, const Tensor& norm_weight,
+                                                  std::int32_t head_dim, LinearPolicy policy,
+                                                  LinearRoutes routes, std::int32_t columns) noexcept;
+void linear_gated_rmsnorm(const Tensor& x, const Tensor& z, const Tensor& norm_weight,
+                          std::int32_t head_dim, RmsGate gate, float eps, const Weight& w,
+                          Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+                          cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 
 } // namespace infernix::ops

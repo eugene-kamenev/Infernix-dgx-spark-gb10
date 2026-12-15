@@ -288,9 +288,18 @@ enum class FastPath : std::uint8_t {
     // such rounds; a plain round where drafting does not pay. The shared length couples the rows, so a request's
     // tokens depend on the rows it shares its rounds with. Without it rounds of two or more rows decode plain.
     MtpRows,
+    // Pooled Qwen3.8-Flash-Next QSA selection: 16 consecutive prefill queries (>= 2048 columns) share
+    // one block-16 pooled index-query scoring and top-k selection pass.
+    QsaBlk16Pool,
+    // Two-level hierarchical QSA selection (64-token coarse -> 16-token fine) on top of blk16 query
+    // pooling for wide prefill (>= 2048 columns, max_context >= 64K).
+    QsaHier64_16,
+    // 8-bit FP8 E4M3 Hyper-Connection residual stream H for wide prefill (>= 2048 columns): halves
+    // residual DRAM bandwidth across HC/MoE sub-layers.
+    HcI8Residual,
 };
 
-inline constexpr std::array<FastPath, 45> kFastPaths{
+inline constexpr std::array<FastPath, 48> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -314,7 +323,8 @@ inline constexpr std::array<FastPath, 45> kFastPaths{
     FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
     FastPath::Bf16GdnState,        FastPath::BlockVerification,
     FastPath::UniverTrees,         FastPath::GdnTreeClosedForm,
-    FastPath::GumbelSampling, FastPath::MtpRows};
+    FastPath::GumbelSampling, FastPath::MtpRows,
+    FastPath::QsaBlk16Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -363,6 +373,9 @@ inline constexpr std::array<FastPath, 45> kFastPaths{
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
     case FastPath::MtpRows: return "mtp-rows";
+    case FastPath::QsaBlk16Pool: return "qsa-blk16-pool";
+    case FastPath::QsaHier64_16: return "qsa-hier64-16";
+    case FastPath::HcI8Residual: return "hc-i8-residual";
     }
     return "unknown";
 }

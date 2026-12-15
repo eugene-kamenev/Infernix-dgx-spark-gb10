@@ -392,7 +392,7 @@ struct RoundCostModel {
 [[nodiscard]] inline constexpr std::int32_t bucket_verify_width(std::int32_t width,
                                                                 std::int32_t max_width) noexcept {
     if (width <= 8 || width >= max_width) { return std::min(width, max_width); }
-    constexpr std::int32_t kBuckets[] = {10, 12, 16, 20, 24, 28, 32};
+    constexpr std::int32_t kBuckets[] = {10, 12, 16, 20, 24, 28, 32, 40, 48, 64};
     for (const std::int32_t b : kBuckets) {
         if (b >= width) { return std::min(b, max_width); }
     }
@@ -414,7 +414,7 @@ struct RoundCostModel {
     if (width <= 8) { return width; }
     const std::int32_t clamped = std::min(width, max_width);
     if (clamped == max_width) { return max_width; }
-    constexpr std::int32_t kBuckets[] = {32, 28, 24, 20, 16, 12, 10, 8};
+    constexpr std::int32_t kBuckets[] = {64, 48, 40, 32, 28, 24, 20, 16, 12, 10, 8};
     for (const std::int32_t b : kBuckets) {
         if (b <= clamped) { return b; }
     }
