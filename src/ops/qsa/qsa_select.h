@@ -65,7 +65,7 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 const QsaGeometry& geometry, std::int32_t max_context, void* scratch,
                 std::size_t scratch_bytes, const QsaSelectOutput& output, cudaStream_t stream,
                 const QsaPageSpaces& spaces = {}, bool allow_mma_score = false,
-                const SpeculativeTreeRow* tree_rows = nullptr, bool pool_blk16 = false,
+                const SpeculativeTreeRow* tree_rows = nullptr, bool pool_blk8 = false,
                 bool hier64_16 = false);
 
 /// After qsa_select, the FP32 scores of its last group: column c of the group (c counted from

@@ -8,5 +8,5 @@ export INFERNIX_TIERED_LM_HEAD="${INFERNIX_TIERED_LM_HEAD:-1}"
 
 exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_qwen4_35b_common.sh" qwen4-35b-a3b-fast \
     --fast-path hc-i8-residual \
-    --fast-path qsa-blk16-pool \
+    --fast-path qsa-blk8-pool \
     "$@"

@@ -20,8 +20,8 @@ struct ForwardFastPaths {
     bool gdn_conv_fused = false;
     // qsa-prepare-fused: one QSA prepare kernel (norms, rotations, K/V and index-key appends).
     bool qsa_prepare_fused = false;
-    // qsa-blk16-pool: pool QSA index-query scoring/selection across 16-column blocks for wide prefill.
-    bool qsa_blk16_pool = false;
+    // qsa-blk8-pool: pool QSA index-query scoring/selection across 16-column blocks for wide prefill.
+    bool qsa_blk8_pool = false;
     // qsa-hier64-16: two-level coarse-64 -> fine-16 QSA selection for wide prefill (>= 64K context).
     bool qsa_hier64_16 = false;
     // hc-i8-residual: keep the 4-stream HC residual H in FP8 E4M3 for wide prefill (>= 2048 columns).

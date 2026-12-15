@@ -11,5 +11,5 @@ export INFERNIX_PREFILL_MOE_MASS_CAP="${INFERNIX_PREFILL_MOE_MASS_CAP:-0.10}"
 exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_qwen3_8_common.sh" qwen3.8-fastq-fast \
     --fast-path mxfp8-a8 \
     --fast-path hc-i8-residual \
-    --fast-path qsa-blk16-pool \
+    --fast-path qsa-blk8-pool \
     "$@"

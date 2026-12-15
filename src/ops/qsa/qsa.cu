@@ -2187,7 +2187,7 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
                    const QsaBatch& batch, const QsaGeometry& geometry, float scale,
                    std::int32_t max_context, void* workspace, std::size_t workspace_bytes,
                    Tensor& out, cudaStream_t stream, const QsaAppend* append, const Tensor* gate,
-                   bool allow_fast_paths, const Tensor* tree_rows, bool pool_blk16, bool hier64_16) {
+                   bool allow_fast_paths, const Tensor* tree_rows, bool pool_blk8, bool hier64_16) {
     require_geometry(geometry);
     const int columns = q.ne[2];
     require_batch(batch, columns);
@@ -2265,14 +2265,14 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     const auto* rows     = static_cast<const std::int32_t*>(batch.table_rows.data);
     const auto* pos      = static_cast<const std::int32_t*>(batch.positions.data);
     detail::qsa_select(index_q, layer.pooled_pages, batch, geometry, max_context, ws.select, ws.select_bytes,
-                       {ws.selected, ws.counts}, stream, layer.spaces, allow_fast_paths, trees_p, pool_blk16,
+                       {ws.selected, ws.counts}, stream, layer.spaces, allow_fast_paths, trees_p, pool_blk8,
                        hier64_16);
     // Calls this kernel would run unsplit take the Tensor Core prompt route (qsa_prompt.h): the same
     // width-invariance class, so a column's bits still do not depend on its call's width there.
     const int splits = attention_splits(columns, geometry);
     if (trees_p == nullptr && splits == 1 && detail::qsa_prompt_supported(layer, geometry)) {
         detail::qsa_prompt_attention(q, layer, batch, geometry, scale, ws.selected, ws.counts, out, stream,
-                                     vq_args, gate, allow_fast_paths, pool_blk16);
+                                     vq_args, gate, allow_fast_paths, pool_blk8);
         commit();
         return;
     }

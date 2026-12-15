@@ -290,8 +290,8 @@ enum class FastPath : std::uint8_t {
     MtpRows,
     // Pooled Qwen3.8-Flash-Next QSA selection: 16 consecutive prefill queries (>= 2048 columns) share
     // one block-16 pooled index-query scoring and top-k selection pass.
-    QsaBlk16Pool,
-    // Two-level hierarchical QSA selection (64-token coarse -> 16-token fine) on top of blk16 query
+    QsaBlk8Pool,
+    // Two-level hierarchical QSA selection (64-token coarse -> 16-token fine) on top of blk8 query
     // pooling for wide prefill (>= 2048 columns, max_context >= 64K).
     QsaHier64_16,
     // 8-bit FP8 E4M3 Hyper-Connection residual stream H for wide prefill (>= 2048 columns): halves
@@ -324,7 +324,7 @@ inline constexpr std::array<FastPath, 48> kFastPaths{
     FastPath::Bf16GdnState,        FastPath::BlockVerification,
     FastPath::UniverTrees,         FastPath::GdnTreeClosedForm,
     FastPath::GumbelSampling, FastPath::MtpRows,
-    FastPath::QsaBlk16Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual};
+    FastPath::QsaBlk8Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -373,7 +373,7 @@ inline constexpr std::array<FastPath, 48> kFastPaths{
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
     case FastPath::MtpRows: return "mtp-rows";
-    case FastPath::QsaBlk16Pool: return "qsa-blk16-pool";
+    case FastPath::QsaBlk8Pool: return "qsa-blk8-pool";
     case FastPath::QsaHier64_16: return "qsa-hier64-16";
     case FastPath::HcI8Residual: return "hc-i8-residual";
     }

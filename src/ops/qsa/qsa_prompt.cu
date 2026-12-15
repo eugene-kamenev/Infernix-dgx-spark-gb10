@@ -863,7 +863,7 @@ constexpr int kFp8Tc16DynSmemBytes = 8 * 8 * 2 * 32 * 4 + 4 * 16 * 4 + 4 * 16 * 
 
 // 8-query/CTA double-buffered FP8 E4M3 Tensor-Core QSA sparse prompt kernel (ported from ALDRISE w10_qsa_k).
 // Serves aligned 8-query halves within each 16-query pooled block of Fp8E4M3Row256 (H=16, HKV=2, ratio=4,
-// budget<=512) under qsa-blk16-pool: all queries in the pooled 16-block share their selected block list and
+// budget<=512) under qsa-blk8-pool: all queries in the pooled 16-block share their selected block list and
 // attend to those blocks plus their causal local tail from the pooled block start.
 // Sink groups (< 4, tokens 0..15) and local tail tiles use FP16 P x V (mma_f16); remote tiles use native
 // FP8 E4M3 P x V (mma_fp8_e4m3) over raw FP8 KV rows with per-pair vsc normalization folded into gain.
@@ -975,8 +975,8 @@ __global__ void __launch_bounds__(256, 1)
     }
     __syncthreads();
 
-    const int blk16_first = b * width + ((first - b * width) & ~15);
-    const int loc_p0      = ((positions[blk16_first] + 1) / ratio) * ratio;
+    const int blk8_first = b * width + ((first - b * width) & ~7);
+    const int loc_p0     = ((positions[blk8_first] + 1) / ratio) * ratio;
     const int loc_end     = qpos_at(7) + 1;
     const int n_u_tiles   = (U + 3) >> 2;
     const int n_loc_tiles = ((loc_end - loc_p0) + 15) >> 4;
@@ -2350,7 +2350,7 @@ template <KvCacheStorage Storage>
 void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, const QsaGeometry& g, float scale,
             const std::int32_t* selected, const std::int32_t* counts, const bf16* gate_ptr,
             std::int64_t gate_col_stride, Tensor& out, cudaStream_t stream, const QsaVqWindow& vq,
-            bool allow_fast_paths, bool pool_blk16) {
+            bool allow_fast_paths, bool pool_blk8) {
     static const int sms = [] {
         int device = 0, count = 0;
         if (cudaGetDevice(&device) != cudaSuccess ||
@@ -2391,7 +2391,7 @@ void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, con
             // selected blocks. Leftover odd/boundary sparse tokens run on the single-query fallback.
             if constexpr (GroupHeadsPerKv == 8) {
                 if constexpr (Storage == KvCacheStorage::Fp8E4M3Row256) {
-                    if (pool_blk16 && allow_fast_paths && batch.batch == 1 && g.ratio == 4 &&
+                    if (pool_blk8 && allow_fast_paths && batch.batch == 1 && g.ratio == 4 &&
                         (g.budget / g.ratio) <= 512 && batch.width >= 16) {
                         launch_grouped_sparse_fp8_tc<GroupQueries>(q, layer, batch, g, scale, selected, counts,
                                                                    gate_ptr, gate_col_stride, out, stream);
@@ -2469,7 +2469,7 @@ bool qsa_prompt_supported(const QsaKVLayer& layer, const QsaGeometry& geometry) 
 void qsa_prompt_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch,
                           const QsaGeometry& geometry, float scale, const std::int32_t* selected,
                           const std::int32_t* counts, Tensor& out, cudaStream_t stream, const QsaVqWindow& vq,
-                          const Tensor* gate, bool allow_fast_paths, bool pool_blk16) {
+                          const Tensor* gate, bool allow_fast_paths, bool pool_blk8) {
     require(qsa_prompt_supported(layer, geometry), "the prompt route does not serve this layer");
     const bf16* gate_ptr         = nullptr;
     std::int64_t gate_col_stride = 0;
@@ -2477,31 +2477,31 @@ void qsa_prompt_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBat
     switch (layer.kv.storage) {
     case KvCacheStorage::Int8Group64:
         launch<KvCacheStorage::Int8Group64>(q, layer, batch, geometry, scale, selected, counts, gate_ptr,
-                                            gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk16);
+                                            gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk8);
         break;
     case KvCacheStorage::Fp8E4M3Row256:
         launch<KvCacheStorage::Fp8E4M3Row256>(q, layer, batch, geometry, scale, selected, counts, gate_ptr,
-                                              gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk16);
+                                              gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk8);
         break;
     case KvCacheStorage::Nvfp4Group16:
         launch<KvCacheStorage::Nvfp4Group16>(q, layer, batch, geometry, scale, selected, counts, gate_ptr,
-                                             gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk16);
+                                             gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk8);
         break;
     case KvCacheStorage::Fp8KeyNvfp4Value:
         launch<KvCacheStorage::Fp8KeyNvfp4Value>(q, layer, batch, geometry, scale, selected, counts, gate_ptr,
-                                                 gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk16);
+                                                 gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk8);
         break;
     case KvCacheStorage::Vq2:
         launch<KvCacheStorage::Vq2>(q, layer, batch, geometry, scale, selected, counts, gate_ptr, gate_col_stride,
-                                    out, stream, vq, allow_fast_paths, pool_blk16);
+                                    out, stream, vq, allow_fast_paths, pool_blk8);
         break;
     case KvCacheStorage::Q4KeyVq2Value:
         launch<KvCacheStorage::Q4KeyVq2Value>(q, layer, batch, geometry, scale, selected, counts, gate_ptr,
-                                              gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk16);
+                                              gate_col_stride, out, stream, vq, allow_fast_paths, pool_blk8);
         break;
     default:
         launch<KvCacheStorage::BFloat16>(q, layer, batch, geometry, scale, selected, counts, gate_ptr, gate_col_stride,
-                                         out, stream, vq, allow_fast_paths, pool_blk16);
+                                         out, stream, vq, allow_fast_paths, pool_blk8);
         break;
     }
 }

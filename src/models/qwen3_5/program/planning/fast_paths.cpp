@@ -419,7 +419,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Q8SlicedK:
     case FastPath::GdnConvFused:
     case FastPath::QsaPrepareFused:
-    case FastPath::QsaBlk16Pool:
+    case FastPath::QsaBlk8Pool:
     case FastPath::QsaHier64_16:
     case FastPath::HcI8Residual: return false; // Qwen3.8-Flash-Next kernels only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive

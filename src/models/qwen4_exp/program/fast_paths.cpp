@@ -1155,7 +1155,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
         return configuration.kv == KvCacheStorage::Int8Group64 || configuration.kv == KvCacheStorage::BFloat16 ||
                configuration.kv == KvCacheStorage::Fp8E4M3Row256 || configuration.kv == KvCacheStorage::Nvfp4Group16 ||
                configuration.kv == KvCacheStorage::Fp8KeyNvfp4Value;
-    case FastPath::QsaBlk16Pool:
+    case FastPath::QsaBlk8Pool:
     case FastPath::QsaHier64_16:
     case FastPath::HcI8Residual: return true;
     }
@@ -1216,7 +1216,7 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
             .prefill_routes        = prefill,
             .gdn_conv_fused        = selected(FastPath::GdnConvFused),
             .qsa_prepare_fused     = selected(FastPath::QsaPrepareFused),
-            .qsa_blk16_pool        = selected(FastPath::QsaBlk16Pool),
+            .qsa_blk8_pool        = selected(FastPath::QsaBlk8Pool),
             .qsa_hier64_16         = selected(FastPath::QsaHier64_16),
             .hc_i8_residual        = selected(FastPath::HcI8Residual),
             .expert_a4_terms       = selected(FastPath::ExpertA4Residual3) ? 3

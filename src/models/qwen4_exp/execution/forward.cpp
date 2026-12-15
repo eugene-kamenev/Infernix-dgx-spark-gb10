@@ -1435,7 +1435,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     ops::qsa_attention(qn, iq, layer, qsa_batch, geometry,
                        static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
                        span.bytes, out, s, vq ? &append : nullptr, encode_gate ? nullptr : &gate, qsa_fast,
-                       call.tree_rows, fast_.qsa_blk16_pool || fast_.qsa_hier64_16, fast_.qsa_hier64_16);
+                       call.tree_rows, fast_.qsa_blk8_pool || fast_.qsa_hier64_16, fast_.qsa_hier64_16);
     Tensor gated = out.view({QW, T});
     Tensor y     = work_.alloc(DType::BF16, {H, T});
     if (encode_gate) {

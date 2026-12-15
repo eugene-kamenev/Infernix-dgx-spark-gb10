@@ -63,7 +63,7 @@ struct FastPathConfiguration {
     case FastPath::BlockVerification:
     case FastPath::UniverTrees:
     case FastPath::GdnTreeClosedForm:
-    case FastPath::QsaBlk16Pool:
+    case FastPath::QsaBlk8Pool:
     case FastPath::QsaHier64_16:
     case FastPath::HcI8Residual: return false;
     case FastPath::ExpertA4Residual:

@@ -1195,10 +1195,10 @@ void reserve_shared(Kernel kernel, std::size_t bytes, std::atomic<std::size_t>& 
     while (seen < bytes && !reserved.compare_exchange_weak(seen, bytes, std::memory_order_acq_rel)) {}
 }
 
-constexpr std::int32_t kBlk16MinWidth    = 2048;
+constexpr std::int32_t kBlk8MinWidth    = 2048;
 constexpr std::int32_t kHier64MinBlocks  = 4096; // 64K tokens at ratio=16
 
-struct Blk16Layout {
+struct Blk8Layout {
     std::int32_t blk_cols   = 0;
     std::int32_t top_blocks = 0;
     std::int32_t max_coarse = 0;
@@ -1214,10 +1214,10 @@ struct Blk16Layout {
     std::size_t total       = 0;
 };
 
-Blk16Layout blk16_layout(const QsaGeometry& g, std::int32_t columns, std::int32_t max_context) {
-    Blk16Layout b;
-    if (columns < kBlk16MinWidth) { return b; }
-    b.blk_cols               = (columns + 15) / 16;
+Blk8Layout blk8_layout(const QsaGeometry& g, std::int32_t columns, std::int32_t max_context) {
+    Blk8Layout b;
+    if (columns < kBlk8MinWidth) { return b; }
+    b.blk_cols               = (columns + 7) / 8;
     b.top_blocks             = g.budget / g.ratio;
     const std::int32_t max_b = max_context / g.ratio;
     b.use_hier               = max_b >= kHier64MinBlocks;
@@ -1246,13 +1246,13 @@ Blk16Layout blk16_layout(const QsaGeometry& g, std::int32_t columns, std::int32_
 }
 
 __global__ void __launch_bounds__(kIndexDim)
-    qsa_pool_index_q_blk16_kernel(const bf16* __restrict__ index_q, const std::int32_t* __restrict__ positions,
+    qsa_pool_index_q_blk8_kernel(const bf16* __restrict__ index_q, const std::int32_t* __restrict__ positions,
                                   bf16* __restrict__ index_q_blk, std::int32_t* __restrict__ pos_blk,
                                   int index_heads, int columns) {
     const int b   = static_cast<int>(blockIdx.x);
     const int d   = static_cast<int>(threadIdx.x);
-    const int t0  = b * 16;
-    const int t1  = min(t0 + 16, columns);
+    const int t0  = b * 8;
+    const int t1  = min(t0 + 8, columns);
     const float inv_cnt = 1.0f / static_cast<float>(t1 - t0);
     if (d == 0) { pos_blk[b] = positions[t0]; }
     for (int h = 0; h < index_heads; ++h) {
@@ -1591,11 +1591,11 @@ __global__ void __launch_bounds__(256)
 }
 
 __global__ void __launch_bounds__(256)
-    qsa_broadcast_blk16_kernel(const std::int32_t* __restrict__ sel_blk, const std::int32_t* __restrict__ cnt_blk,
+    qsa_broadcast_blk8_kernel(const std::int32_t* __restrict__ sel_blk, const std::int32_t* __restrict__ cnt_blk,
                                const std::int32_t* __restrict__ positions, int ratio, int top_blocks,
                                std::int32_t* __restrict__ selected, std::int32_t* __restrict__ counts) {
     const int t     = static_cast<int>(blockIdx.x);
-    const int b     = t >> 4;
+    const int b     = t >> 3;
     const int n_blk = (positions[t] + 1) / ratio;
     const int c_blk = cnt_blk[b];
     if (n_blk <= top_blocks || c_blk < 0) {
@@ -1616,7 +1616,7 @@ std::atomic<std::size_t> g_refine_reserved{0};
 
 std::size_t qsa_select_scratch_bytes(const QsaGeometry& geometry, std::int32_t columns, std::int32_t max_context) {
     require(columns > 0 && max_context > 0 && geometry.ratio > 0, "columns and max_context must be positive");
-    return layout(geometry, columns, max_context).total + blk16_layout(geometry, columns, max_context).total;
+    return layout(geometry, columns, max_context).total + blk8_layout(geometry, columns, max_context).total;
 }
 
 QsaSelectScores qsa_select_scores(const void* scratch, const QsaGeometry& geometry, std::int32_t max_context) {
@@ -1627,7 +1627,7 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 const QsaGeometry& geometry, std::int32_t max_context, void* scratch,
                 std::size_t scratch_bytes, const QsaSelectOutput& output, cudaStream_t stream,
                 const QsaPageSpaces& spaces, bool allow_mma_score,
-                const SpeculativeTreeRow* tree_rows, bool pool_blk16, bool hier64_16) {
+                const SpeculativeTreeRow* tree_rows, bool pool_blk8, bool hier64_16) {
     const std::int32_t columns = batch.batch * batch.width;
     require(geometry.index_head_dim == kIndexDim && geometry.index_heads >= 1 &&
                 geometry.index_heads <= kScoreHeadSlots && geometry.ratio > 1 && kIndexDim % geometry.ratio == 0 &&
@@ -1641,11 +1641,11 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
             "pooled pages must be the layer's BF16 plane");
     require(output.selected != nullptr && output.counts != nullptr, "selection outputs are missing");
     const Layout l           = layout(geometry, columns, max_context);
-    const Blk16Layout bl     = blk16_layout(geometry, columns, max_context);
-    const bool use_pooled    = pool_blk16 || hier64_16;
+    const Blk8Layout bl     = blk8_layout(geometry, columns, max_context);
+    const bool use_pooled    = pool_blk8 || hier64_16;
     require(scratch != nullptr && scratch_bytes >= l.total + (use_pooled ? bl.total : 0), "scratch is too small");
 
-    if (use_pooled && batch.batch == 1 && batch.width >= kBlk16MinWidth && tree_rows == nullptr) {
+    if (use_pooled && batch.batch == 1 && batch.width >= kBlk8MinWidth && tree_rows == nullptr) {
         auto* pool_base    = static_cast<unsigned char*>(scratch) + l.total;
         auto* index_q_blk  = reinterpret_cast<bf16*>(pool_base + bl.index_q_off);
         auto* pos_blk      = reinterpret_cast<std::int32_t*>(pool_base + bl.pos_off);
@@ -1653,7 +1653,7 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
         auto* cnt_blk      = reinterpret_cast<std::int32_t*>(pool_base + bl.cnt_off);
         const auto* positions = static_cast<const std::int32_t*>(batch.positions.data);
 
-        qsa_pool_index_q_blk16_kernel<<<bl.blk_cols, kIndexDim, 0, stream>>>(
+        qsa_pool_index_q_blk8_kernel<<<bl.blk_cols, kIndexDim, 0, stream>>>(
             static_cast<const bf16*>(index_q.data), positions, index_q_blk, pos_blk, geometry.index_heads, columns);
         CUDA_CHECK(cudaGetLastError());
 
@@ -1721,10 +1721,10 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
             blk_batch.width     = bl.blk_cols;
             blk_batch.positions = Tensor(pos_blk, DType::I32, {bl.blk_cols});
             qsa_select(blk_iq, pooled_pages, blk_batch, geometry, max_context, scratch, l.total, {sel_blk, cnt_blk},
-                       stream, spaces, allow_mma_score, nullptr, /*pool_blk16=*/false, /*hier64_16=*/false);
+                       stream, spaces, allow_mma_score, nullptr, /*pool_blk8=*/false, /*hier64_16=*/false);
         }
 
-        qsa_broadcast_blk16_kernel<<<columns, 256, 0, stream>>>(sel_blk, cnt_blk, positions, geometry.ratio,
+        qsa_broadcast_blk8_kernel<<<columns, 256, 0, stream>>>(sel_blk, cnt_blk, positions, geometry.ratio,
                                                                 bl.top_blocks, output.selected, output.counts);
         CUDA_CHECK(cudaGetLastError());
         return;
