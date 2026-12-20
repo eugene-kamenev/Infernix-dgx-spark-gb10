@@ -43,6 +43,8 @@ extern const Fp8LinearShape kFp8N34816K5120;
 extern const Fp8LinearShape kFp8N5120K6144;
 extern const Fp8LinearShape kFp8N5120K17408;
 extern const Fp8LinearShape kFp8N248320K5120;
+// NemoChonk (Mistral 5 Nano) vocabulary head [262144, 3072] (fp8_e4m3fn_row_bf16).
+extern const Fp8LinearShape kFp8N262144K3072;
 // Qwen3.8-Flash-Next (recipe C, W8A16: A16 routes, plus the fp8-a8-pair route).
 extern const Fp8LinearShape kFp8N16384K2560;
 extern const Fp8LinearShape kFp8N13312K2560;

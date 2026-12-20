@@ -24,6 +24,9 @@ enum class TokenizerPipeline {
     Qwen,
     // Inkling 2: no normalizer, then the o200k-style Split pattern with case classes (kInklingSplitPattern).
     Inkling,
+    // Mistral "n4-v6" Tekken (NemoChonk): no normalizer, then Tekken's Split pattern with case
+    // classes and right-grouped digit runs (kTekkenSplitPattern); byte-level BPE like Qwen.
+    Tekken,
 };
 
 struct EncodeOptions {

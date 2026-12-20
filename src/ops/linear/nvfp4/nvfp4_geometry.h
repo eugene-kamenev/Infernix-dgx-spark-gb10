@@ -33,11 +33,15 @@ using Nvfp4N5120K6144  = Nvfp4Geometry<5120, 6144>;
 using Nvfp4N5120K17408 = Nvfp4Geometry<5120, 17408>;
 
 using Nvfp4Activation512Geometry   = Nvfp4ActivationGeometry<512>;
+using Nvfp4Activation768Geometry   = Nvfp4ActivationGeometry<768>;
+using Nvfp4Activation1536Geometry  = Nvfp4ActivationGeometry<1536>;
 using Nvfp4Activation2048Geometry  = Nvfp4ActivationGeometry<2048>;
 using Nvfp4Activation2560Geometry  = Nvfp4ActivationGeometry<2560>;
+using Nvfp4Activation3072Geometry  = Nvfp4ActivationGeometry<3072>;
 using Nvfp4Activation4096Geometry  = Nvfp4ActivationGeometry<4096>;
 using Nvfp4Activation5120Geometry  = Nvfp4ActivationGeometry<5120>;
 using Nvfp4Activation6144Geometry  = Nvfp4ActivationGeometry<6144>;
+using Nvfp4Activation12288Geometry = Nvfp4ActivationGeometry<12288>;
 using Nvfp4Activation17408Geometry = Nvfp4ActivationGeometry<17408>;
 
 enum class Nvfp4GeometryId : std::uint8_t {

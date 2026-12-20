@@ -112,7 +112,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     std::int64_t v_stride_d, std::int64_t v_stride_h, std::int64_t v_stride_t) {
     static_assert(Br == 16 || Br == 32 || Br == 64);
     static_assert(Bc == 16 || Bc == 32 || Bc == 64);
-    static_assert(HeadDim == 64 || HeadDim == 72);
+    static_assert(HeadDim == 64 || HeadDim == 72 || HeadDim == 128);
     constexpr int D             = HeadDim;
     constexpr int Dp            = kPackedAttentionPaddedD<HeadDim>;
     constexpr int Threads       = Br * 2;
@@ -122,7 +122,8 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     constexpr int PVKs          = Bc / 16;
     constexpr int RowBytes      = Dp * static_cast<int>(sizeof(__nv_bfloat16));
     constexpr float ScaleLog2E  =
-        (HeadDim == 64 ? 0.125f : 0.11785113019775792073f) * 1.4426950408889634074f;
+        (HeadDim == 64 ? 0.125f : (HeadDim == 72 ? 0.11785113019775792073f : 0.08838834764831844055f)) *
+        1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
 
     PackedAttentionTile tile;

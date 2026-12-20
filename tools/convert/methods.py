@@ -17,6 +17,7 @@ import torch
 
 from tools.artifact.formats import (
     DirectFormat,
+    Mxfp4GroupFormat,
     Mxfp6GroupFormat,
     QuantFormat,
     get_format,
@@ -27,6 +28,7 @@ from tools.artifact.tensor_output import TensorOutput
 
 from .quantization.fp8_row import quantize_bf16_rows
 from .quantization.groupwise import quantize_matrix, quantize_matrix_mse, quantize_matrix_mse_norm
+from .quantization.mxfp4 import quantize_mxfp4
 from .quantization.mxfp6 import quantize_mxfp6
 from .quantization.nvfp4 import E2M1_MAX, quantize_nvfp4, quantize_nvfp4_mse, weight_divisor
 from .sources.logical import EncodedRows, LogicalSource
@@ -165,7 +167,7 @@ class PrepareRequest:
 
 
 Method = Callable[[PrepareRequest], PreparedMethod]
-_DIRECT_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32, "int32": torch.int32}
+_DIRECT_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32, "int32": torch.int32, "int64": torch.int64}
 
 
 def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
@@ -233,6 +235,10 @@ def cast_direct(request: PrepareRequest) -> PreparedMethod:
                 raise ValueError(
                     "int32 conversion source is outside the representable range"
                 )
+            if dtype == torch.int64 and (
+                values.dtype.is_floating_point and bool((values != values.trunc()).any())
+            ):
+                raise ValueError("int64 conversion source is not integral")
             if values.dtype == torch.float64 and dtype == torch.bfloat16:
                 values = bf16_from_float64(values)
             else:
@@ -351,6 +357,7 @@ _IMPORT_FORMATS = (
     "fp8_e4m3fn_g32_e8m0",
     "mxfp6_e3m2_g32_e8m0",
     "mxfp6_e2m3_g32_e8m0",
+    "mxfp4_e2m1_g32_e8m0",
     "q8_g32_fp16",
 )
 
@@ -438,6 +445,7 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
         "fp8_e4m3fn_g32_e8m0",
         "mxfp6_e3m2_g32_e8m0",
         "mxfp6_e2m3_g32_e8m0",
+        "mxfp4_e2m1_g32_e8m0",
         "nvfp4_mul",
     ):
         chunk = max(16, request.rows_per_chunk // 16 * 16)  # whole 16-row scale tiles / row groups
@@ -638,6 +646,37 @@ def mxfp6_absmax(request: PrepareRequest) -> PreparedMethod:
     return _mxfp6_quantized(request, mse=False)
 
 
+def _mxfp4_quantized(request: PrepareRequest, *, mse: bool) -> PreparedMethod:
+    fmt = get_format(request.target.format)
+    if not isinstance(fmt, Mxfp4GroupFormat) or len(request.target.shape) != 2:
+        raise ValueError("MXFP4 quantization requires an mxfp4_e2m1_g32_e8m0 matrix target")
+    if request.target.layout != "g32_scale_rows16_v1":
+        raise ValueError("MXFP4 quantization requires layout 'g32_scale_rows16_v1'")
+    _preflight(request)
+    n = request.target.shape[0]
+    k = request.target.shape[1]
+    rows = max(16, request.rows_per_chunk // 16 * 16)
+
+    def produce(output):
+        for begin in range(0, n, rows):
+            end = min(n, begin + rows)
+            values = request.values(begin * k, end * k).reshape(end - begin, k).to(request.device)
+            encoded = quantize_mxfp4(values, mse=mse)
+            output.write_codes(begin, encoded.codes, encoded.scales)
+
+    return request.job(produce=produce)
+
+
+def mxfp4_mse(request: PrepareRequest) -> PreparedMethod:
+    """MXFP4 (e2m1) with block-32 UE8M0 power-of-two scale minimizing squared error."""
+    return _mxfp4_quantized(request, mse=True)
+
+
+def mxfp4_absmax(request: PrepareRequest) -> PreparedMethod:
+    """MXFP4 (e2m1) with tightest block-32 UE8M0 scale covering group absmax."""
+    return _mxfp4_quantized(request, mse=False)
+
+
 METHODS: dict[str, Method] = {
     "cast_direct": cast_direct,
     "grouped_absmax": grouped_absmax,
@@ -651,4 +690,6 @@ METHODS: dict[str, Method] = {
     "nvfp4_rht16_mse": nvfp4_rht16_mse,
     "mxfp6_mse": mxfp6_mse,
     "mxfp6_absmax": mxfp6_absmax,
+    "mxfp4_mse": mxfp4_mse,
+    "mxfp4_absmax": mxfp4_absmax,
 }

@@ -587,5 +587,32 @@ infernix_add_family_op_test(infernix_inkling2_vision_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision.cu"
   LIBRARIES infernix_ops)
 
+# NemoChonk native Ops: V=64 Gated DeltaProduct (exact FP32 + fused WY-48 + batched lanes),
+# packed MXFP4 latent MoE (exact BF16 + OMMA.16864 A4 + base-preserving draft pruning),
+# sigmoid router (streaming GEMV + pipelined BF16 MMA + 1-warp tie-breaking + unaligned fallback),
+# and wide-residual read/write/fused write-read.
+infernix_add_family_op_test(infernix_gdp_scan_test FAMILY recurrent
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdp_scan.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_mxfp4_moe_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp4_moe.cpp"
+  LIBRARIES infernix_ops)
+add_test(NAME infernix_mxfp4_moe_a4_test COMMAND ${infernix_mxfp4_moe_test_COMMAND})
+set_tests_properties(infernix_mxfp4_moe_a4_test PROPERTIES
+  SKIP_RETURN_CODE 77
+  ENVIRONMENT "INFERNIX_PREFILL_MOE_A4=1;INFERNIX_DRAFT_EXPERT_PRUNE=0.15")
+infernix_add_family_op_test(infernix_sigmoid_router_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_router.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_wide_residual_test FAMILY elementwise
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_residual.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_dsa_fp8_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dsa_fp8.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_pixtral_vision_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pixtral_vision.cpp"
+  LIBRARIES infernix_ops)
+
 # The family executables of every op test above (infernix_ops_<family>_test).
 infernix_finish_op_families()

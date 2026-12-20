@@ -1053,6 +1053,184 @@ def qwen4_35b_a3b_rht16_all(model, recipe, sources):
             )
 
 
+def nemochonk_nanobf16(model, recipe, sources):
+    """Faithful BF16 conversion of NemoChonk (Mistral 5 Nano): every BF16 tensor keeps its dtype
+    (the router biases keep FP32) and the checkpoint's pre-packed MXFP4 routed experts keep their
+    codes and UE8M0 scales verbatim (``mxfp4_e2m1_g32_e8m0`` in ``g32_scale_rows16_v1``). The
+    derived FP8 block scales (``qscale_weight``) are dropped by the adapter: the BF16 weights are
+    exact and the scales are recomputable at quantization time."""
+    if model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this official recipe requires NemoChonk mathematics")
+    experts = [name for name in model.parameters if "/moe/experts/" in name]
+    if not experts:
+        raise ValueError("this recipe requires the routed experts of a NemoChonk checkpoint")
+    recipe.assign(
+        experts,
+        format="mxfp4_e2m1_g32_e8m0",
+        layout="g32_scale_rows16_v1",
+        method=import_encoded,
+    )
+def nemochonk_nanofp8(model, recipe, sources):
+    """Quantized FP8-trunk conversion of NemoChonk (Mistral 5 Nano): routed experts keep their
+    packed MXFP4 codes and UE8M0 scales verbatim (``mxfp4_e2m1_g32_e8m0`` in
+    ``g32_scale_rows16_v1``), router biases keep FP32, embeddings/norms/convs/gates/wide-residual
+    logits stay BF16, and every trunk & MTP linear projection plus ``text/output_head`` is
+    quantized to ``fp8_e4m3fn_row_bf16`` (max-abs row scale) to halve decode memory traffic."""
+    if model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this official recipe requires NemoChonk mathematics")
+    experts = [name for name in model.parameters if "/moe/experts/" in name]
+    if not experts:
+        raise ValueError("this recipe requires the routed experts of a NemoChonk checkpoint")
+    recipe.assign(
+        experts,
+        format="mxfp4_e2m1_g32_e8m0",
+        layout="g32_scale_rows16_v1",
+        method=import_encoded,
+    )
+    skip_substrings = (
+        "/moe/experts/",
+        "/moe/gate",
+        "/moe/router_biases",
+        "token_embedding",
+        "conv1d",
+        "_norm",
+        "/norm",
+        "a_log",
+        "dt_bias",
+        "wide_residual_readout",
+        "connection/",
+        "shortcut_reader",
+    )
+    fp8_targets = []
+    for name, parameter in model.parameters.items():
+        if not (name.startswith("text/") or name.startswith("mtp/")):
+            continue
+        if any(tok in name for tok in skip_substrings):
+            continue
+        if len(parameter.shape) != 2 or parameter.shape[1] % 16 != 0:
+            continue
+        fp8_targets.append(name)
+    if fp8_targets:
+        recipe.assign(
+            fp8_targets,
+            format=FP8,
+            method=fp8_row_maxabs,
+            activation_policy="A16Only",
+        )
+
+
+def nemochonk_nanonvfp4(model, recipe, sources):
+    """Quantized NVFP4-trunk conversion of NemoChonk (Mistral 5 Nano): routed experts keep their
+    packed MXFP4 codes and UE8M0 scales verbatim (zero double quantization), ``text/output_head``
+    stays ``fp8_e4m3fn_row_bf16`` (preserving the 2-bit screened draft head), sensitive tiny
+    projections/embeddings/norms/convs/gates stay BF16, and the 14 registered heavy trunk & MTP
+    linear shapes are quantized to ``nvfp4`` (``nvfp4_mse``, ``A16Only``)."""
+    if model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this official recipe requires NemoChonk mathematics")
+    experts = [name for name in model.parameters if "/moe/experts/" in name]
+    if not experts:
+        raise ValueError("this recipe requires the routed experts of a NemoChonk checkpoint")
+    recipe.assign(
+        experts,
+        format="mxfp4_e2m1_g32_e8m0",
+        layout="g32_scale_rows16_v1",
+        method=import_encoded,
+    )
+    skip_substrings = (
+        "/moe/experts/",
+        "/moe/gate",
+        "/moe/router_biases",
+        "token_embedding",
+        "conv1d",
+        "_norm",
+        "/norm",
+        "a_log",
+        "dt_bias",
+        "wide_residual_readout",
+        "connection/",
+        "shortcut_reader",
+    )
+    nvfp4_shapes = {
+        (3072, 3072),
+        (9216, 3072),
+        (4608, 3072),
+        (3072, 1536),
+        (1536, 3072),
+        (4096, 3072),
+        (3072, 4096),
+        (256, 3072),
+        (512, 3072),
+        (768, 3072),
+        (3072, 768),
+        (12288, 3072),
+        (3072, 12288),
+        (3072, 6144),
+    }
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not (name.startswith("text/") or name.startswith("mtp/")):
+            continue
+        if name == "text/output_head":
+            recipe.assign(
+                name,
+                format=FP8,
+                method=fp8_row_maxabs,
+                activation_policy="A16Only",
+            )
+            continue
+        if any(tok in name for tok in skip_substrings):
+            continue
+        if len(parameter.shape) != 2:
+            continue
+        if (parameter.shape[0], parameter.shape[1]) in nvfp4_shapes:
+            nvfp4_targets.append(name)
+    if nvfp4_targets:
+        recipe.assign(
+            nvfp4_targets,
+            format="nvfp4",
+            method=nvfp4_mse,
+            activation_policy="A16Only",
+        )
+
+
+def deepseek_v41(model, recipe, sources):
+    """DeepSeek-V4.1-Flash from the 1214 GGUF (``tools.convert --gguf``).
+
+    The routed experts are DQVL v3 VQ blobs imported verbatim — one 4 KiB-aligned record per layer,
+    decoded fused in-kernel on SM121 (design §4) — and the dense skeleton keeps its stored Q4_K
+    blocks (``ggml_q4_k``): dense matrices in ``ggml_tiles16_v1`` (the narrow kernels' 16-row
+    tiles), the token embedding in ``ggml_rows_v1`` (a row gather). Dequantizing the skeleton to
+    BF16 would add ~11 GB to an artifact already ~108 GB of experts on the GB10's ~121.6 GiB
+    unified memory; the stored blocks are the quantized release the model is meant to run. The
+    plain tensors (norms, mHC params, sinks, router biases) keep their direct binding. The Engram
+    tables, DSpark/MTP and vision components are added by their own recipes; this one binds the
+    text component's dense weights and the VQ expert blobs.
+    """
+    if model.config.get("model_type") != "deepseek_v41":
+        raise ValueError("this recipe requires DeepSeek-V4.1 mathematics")
+    from tools.artifact.layouts import GGML_TILES16_FORMATS
+
+    from .deepseek_v41 import import_vq_expert_blob
+    from .methods import import_ggml_rows
+    for name in model.parameters:
+        if name.endswith("moe/experts_vq"):
+            recipe.assign(name, format="vq_ds41", layout="vq_blob_v1", method=import_vq_expert_blob)
+        elif name.endswith("attention/sinks"):
+            # The MLA sink logits are stored FP32 and are not BF16-exact; bind them as FP32.
+            recipe.assign(name, format="fp32")
+        else:
+            parameter = model.parameters[name]
+            source = parameter.source
+            try:
+                stored = source.read_encoded(0, 1).format
+            except (TypeError, ValueError):
+                continue  # a plain BF16/F32 tensor: the direct binding (the recipe default)
+            if stored in GGML_TILES16_FORMATS and name != "token_embd":
+                recipe.assign(name, format=stored, layout="ggml_tiles16_v1", method=import_ggml_rows)
+            else:
+                recipe.assign(name, format=stored, method=import_ggml_rows)
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
@@ -1080,4 +1258,7 @@ RECIPES = {
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
     "qwen3_8_flash_next_nvfp4_w4dense": qwen3_8_flash_next_nvfp4_w4dense,
+    "nemochonk_nanobf16": nemochonk_nanobf16,
+    "nemochonk_nanofp8": nemochonk_nanofp8,
+    "nemochonk_nanonvfp4": nemochonk_nanonvfp4,
 }

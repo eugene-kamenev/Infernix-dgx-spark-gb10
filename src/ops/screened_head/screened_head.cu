@@ -36,6 +36,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <array>
@@ -83,10 +84,12 @@ constexpr int kSelectThreads     = 512;
 constexpr int kSelectWarps       = kSelectThreads / 32;
 constexpr int kMaxRescored       = 256;
 constexpr int kEntriesPerThread  = kMaxGrid * kListLength / kSelectThreads; // candidates of one column
-static_assert(kScreenGroups<2560> % kScreenWarps == 0 && kScreenGroups<2048> % kScreenWarps == 0);
+static_assert(kScreenGroups<2560> % kScreenWarps == 0 && kScreenGroups<2048> % kScreenWarps == 0 &&
+              kScreenGroups<3072> % kScreenWarps == 0);
 static_assert(kMaxGrid * kListLength % kSelectThreads == 0);
 static_assert(kScreenThreads == 128 && kScreenStageBytes<2560> % 16 == 0 && kScreenStageCodeBytes<2560> % 16 == 0 &&
-              kScreenStageBytes<2048> % 16 == 0 && kScreenStageCodeBytes<2048> % 16 == 0);
+              kScreenStageBytes<2048> % 16 == 0 && kScreenStageCodeBytes<2048> % 16 == 0 &&
+              kScreenStageBytes<3072> % 16 == 0 && kScreenStageCodeBytes<3072> % 16 == 0);
 
 __device__ __forceinline__ float negative_infinity() { return __int_as_float(0xff800000); }
 
@@ -110,6 +113,9 @@ static_assert(screen_shared_bytes<2560, 2, false>() <= 101376, "the screen kerne
 static_assert(screen_shared_bytes<2560, 3, true>() <= 101376, "the 24-column narrow-ring screen CTA fits one SM's opt-in");
 static_assert(screen_shared_bytes<2048, 1, true>() * 2 <= 102400);
 static_assert(screen_shared_bytes<2048, 3, true>() <= 101376);
+static_assert(screen_shared_bytes<3072, 1, true>() <= 101376);
+static_assert(screen_shared_bytes<3072, 1, false>() <= 101376);
+static_assert(screen_shared_bytes<3072, 2, true>() <= 101376);
 
 constexpr int kGmemScreenTiles = 4;
 constexpr int kGmemScreenRing  = 4;
@@ -120,6 +126,7 @@ constexpr int screen_gmem_shared_bytes() {
 }
 static_assert(screen_gmem_shared_bytes<2560>() <= 101376, "the 32-column gmem-x deep-ring screen CTA fits one SM's opt-in");
 static_assert(screen_gmem_shared_bytes<2048>() <= 101376);
+static_assert(screen_gmem_shared_bytes<3072>() <= 101376);
 
 struct ScreenParams {
     const bf16* x;              // [K, T]
@@ -1326,13 +1333,14 @@ void require(bool condition, const std::string& message) {
 
 bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
 
-bool supported_hidden(std::int32_t hidden) { return hidden == 2560 || hidden == 2048; }
+bool supported_hidden(std::int32_t hidden) { return hidden == 2560 || hidden == 2048 || hidden == 3072; }
 
 template <class Fn>
 decltype(auto) with_hidden(std::int32_t hidden, Fn&& fn) {
     if (hidden == 2560) { return std::forward<Fn>(fn)(std::integral_constant<int, 2560>{}); }
     if (hidden == 2048) { return std::forward<Fn>(fn)(std::integral_constant<int, 2048>{}); }
-    throw std::invalid_argument("screened_head: hidden must be 2048 or 2560");
+    if (hidden == 3072) { return std::forward<Fn>(fn)(std::integral_constant<int, 3072>{}); }
+    throw std::invalid_argument("screened_head: hidden must be 2048, 2560 or 3072");
 }
 
 void validate_policy(const ScreenedHeadPolicy& policy) {
@@ -1607,14 +1615,22 @@ int run_screen(const ScreenParams& p, cudaStream_t stream) {
         return grid;
     }
     if (p.columns <= 16) {
-        const int grid = screen_grid<Hidden, 2, false>(items);
-        launch_screen<Hidden, 2, false, Logits, Softmax>(p, grid, stream);
-        return grid;
+        if constexpr (Hidden == 3072) {
+            const int grid = screen_grid<Hidden, 2, true>(items);
+            launch_screen<Hidden, 2, true, Logits, Softmax>(p, grid, stream);
+            return grid;
+        } else {
+            const int grid = screen_grid<Hidden, 2, false>(items);
+            launch_screen<Hidden, 2, false, Logits, Softmax>(p, grid, stream);
+            return grid;
+        }
     }
     if (p.columns <= 24) {
-        const int grid = screen_grid<Hidden, 3, true>(items);
-        launch_screen<Hidden, 3, true, Logits, Softmax>(p, grid, stream);
-        return grid;
+        if constexpr (Hidden != 3072) {
+            const int grid = screen_grid<Hidden, 3, true>(items);
+            launch_screen<Hidden, 3, true, Logits, Softmax>(p, grid, stream);
+            return grid;
+        }
     }
     CUDA_CHECK(pdl::launch_consumer({dim3(p.columns), dim3(kScreenThreads), 0, stream},
                                     quantize_columns_gmem_kernel<Hidden>, p));
@@ -1705,10 +1721,16 @@ std::size_t screened_head_workspace_bytes(std::int32_t head_rows, std::int32_t m
 
 template <int Hidden>
 int dispatch_screen_grid(int items, std::int32_t columns) {
-    if (columns > 24) { return screen_grid_gmem_x<Hidden>(items); }
-    if (columns > 16) { return screen_grid<Hidden, 3, true>(items); }
-    if (columns > 8) { return screen_grid<Hidden, 2, false>(items); }
-    return narrow_ring_device() ? screen_grid<Hidden, 1, true>(items) : screen_grid<Hidden, 1, false>(items);
+    if constexpr (Hidden == 3072) {
+        if (columns > 16) { return screen_grid_gmem_x<Hidden>(items); }
+        if (columns > 8) { return screen_grid<Hidden, 2, true>(items); }
+        return screen_grid<Hidden, 1, true>(items);
+    } else {
+        if (columns > 24) { return screen_grid_gmem_x<Hidden>(items); }
+        if (columns > 16) { return screen_grid<Hidden, 3, true>(items); }
+        if (columns > 8) { return screen_grid<Hidden, 2, false>(items); }
+        return narrow_ring_device() ? screen_grid<Hidden, 1, true>(items) : screen_grid<Hidden, 1, false>(items);
+    }
 }
 
 int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns, std::int32_t hidden) {
@@ -1718,6 +1740,7 @@ int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns, std:
     const int items = head_rows / kItemRows;
     if (hidden == 2048) { return dispatch_screen_grid<2048>(items, columns); }
     if (hidden == 2560) { return dispatch_screen_grid<2560>(items, columns); }
+    if (hidden == 3072) { return dispatch_screen_grid<3072>(items, columns); }
     throw std::invalid_argument("screened_head screen grid: unsupported hidden dimension");
 }
 
@@ -1910,6 +1933,381 @@ void screened_head_compact(const Tensor& x, const Tensor& bf16_head, const Weigh
             CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
                                             screened_audit_kernel<false, 2>, audit));
         }
+    });
+}
+
+namespace {
+
+// 16 threads per 64-weight group (1 byte = 4 consecutive E4M3 weights per thread), 16 groups per CTA.
+__global__ void __launch_bounds__(256)
+    build_fp8_screen_q2_g64_kernel(const std::uint8_t* __restrict__ w_fp8,
+                                   const bf16* __restrict__ row_scales,
+                                   std::uint8_t* __restrict__ qdata_out,
+                                   __half* __restrict__ scales_out,
+                                   std::int32_t rows, std::int32_t hidden) {
+    const std::int32_t groups_per_row = hidden >> 6;
+    const std::int32_t total_groups   = rows * groups_per_row;
+    const std::int32_t tid            = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t group_in_cta   = tid >> 4;
+    const std::int32_t b_idx          = tid & 15; // 0..15 (byte within the 16-byte group)
+    const std::int32_t global_group   = static_cast<std::int32_t>(blockIdx.x) * 16 + group_in_cta;
+    if (global_group >= total_groups) return;
+
+    const std::int32_t row   = global_group / groups_per_row;
+    const std::int32_t group = global_group % groups_per_row;
+    const std::uint8_t* src  = w_fp8 + static_cast<std::int64_t>(row) * hidden + group * 64 + b_idx * 4;
+    const uchar4 raw         = *reinterpret_cast<const uchar4*>(src);
+
+    float v[4];
+    v[0] = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(raw.x));
+    v[1] = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(raw.y));
+    v[2] = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(raw.z));
+    v[3] = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(raw.w));
+
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off));
+    }
+
+    const float inv_s = amax > 0.0F ? (1.5F / amax) : 0.0F;
+    const int q0      = max(-2, min(1, __float2int_rn(v[0] * inv_s)));
+    const int q1      = max(-2, min(1, __float2int_rn(v[1] * inv_s)));
+    const int q2      = max(-2, min(1, __float2int_rn(v[2] * inv_s)));
+    const int q3      = max(-2, min(1, __float2int_rn(v[3] * inv_s)));
+    const std::uint8_t packed = static_cast<std::uint8_t>(
+        (q0 & 3) | ((q1 & 3) << 2) | ((q2 & 3) << 4) | ((q3 & 3) << 6));
+
+    qdata_out[static_cast<std::int64_t>(row) * (hidden >> 2) + group * 16 + b_idx] = packed;
+    if (b_idx == 0) {
+        const float rs = __bfloat162float(row_scales[row]);
+        scales_out[static_cast<std::int64_t>(row) * groups_per_row + group] =
+            __float2half_rn(amax * rs * (1.0F / 1.5F));
+    }
+}
+
+// Exact FP8 row-scaled rescore over the <= cap candidate rows per column, emitting argmax token ID.
+template <int Hidden>
+__global__ void __launch_bounds__(256)
+    fp8_rescore_argmax_kernel(const bf16* __restrict__ x,
+                              const std::uint8_t* __restrict__ w_fp8,
+                              const bf16* __restrict__ row_scales,
+                              const std::int32_t* __restrict__ entries,
+                              const std::int32_t* __restrict__ counts,
+                              std::int32_t* __restrict__ token_out,
+                              std::int32_t cap, std::int32_t valid_rows) {
+    __shared__ __align__(16) bf16 s_x[Hidden];
+    __shared__ float s_scores[kMaxRescored];
+    __shared__ std::int32_t s_ids[kMaxRescored];
+
+    const std::int32_t col  = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp = tid >> 5;
+    const std::int32_t lane = tid & 31;
+
+    const uint4* x_src = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(col) * Hidden);
+    uint4* x_dst       = reinterpret_cast<uint4*>(s_x);
+    for (std::int32_t i = tid; i < (Hidden >> 3); i += 256) {
+        x_dst[i] = x_src[i];
+    }
+    const std::int32_t count = min(cap, counts[col]);
+    __syncthreads();
+
+    for (std::int32_t i = warp; i < count; i += 8) {
+        const std::int32_t r = entries[static_cast<std::int64_t>(col) * cap + i];
+        float acc = -3.402823e38F;
+        if (r >= 0 && r < valid_rows) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(
+                w_fp8 + static_cast<std::int64_t>(r) * Hidden);
+            acc = 0.0F;
+            for (std::int32_t c = lane; c < (Hidden >> 4); c += 32) {
+                const uint4 wv = w_row[c];
+                const uint4 xl = *reinterpret_cast<const uint4*>(s_x + c * 16 + 0);
+                const uint4 xh = *reinterpret_cast<const uint4*>(s_x + c * 16 + 8);
+                const std::uint8_t* wb = reinterpret_cast<const std::uint8_t*>(&wv);
+                const bf16* x_lo       = reinterpret_cast<const bf16*>(&xl);
+                const bf16* x_hi       = reinterpret_cast<const bf16*>(&xh);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float w0 = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[j]));
+                    const float w1 = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[j + 8]));
+                    acc = fmaf(w0, __bfloat162float(x_lo[j]), acc);
+                    acc = fmaf(w1, __bfloat162float(x_hi[j]), acc);
+                }
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
+            }
+            acc *= __bfloat162float(row_scales[r]);
+        }
+        if (lane == 0) {
+            s_scores[i] = acc;
+            s_ids[i]    = r;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float best_s        = -3.402823e38F;
+        std::int32_t best_r = 0;
+        bool have           = false;
+        for (std::int32_t i = 0; i < count; ++i) {
+            const std::int32_t r = s_ids[i];
+            const float s        = s_scores[i];
+            if (r >= 0 && r < valid_rows) {
+                if (!have || s > best_s || (s == best_s && r < best_r)) {
+                    best_s = s;
+                    best_r = r;
+                    have   = true;
+                }
+            }
+        }
+        token_out[col] = best_r;
+    }
+}
+
+template <int Hidden>
+__global__ void __launch_bounds__(256)
+    fp8_rescore_top_kernel(const bf16* __restrict__ x,
+                           const std::uint8_t* __restrict__ w_fp8,
+                           const bf16* __restrict__ row_scales,
+                           const std::int32_t* __restrict__ entries,
+                           const std::int32_t* __restrict__ counts,
+                           std::int32_t* __restrict__ rows_out,
+                           float* __restrict__ logprobs_out,
+                           std::int32_t n_ranks, std::int32_t cap, std::int32_t valid_rows) {
+    __shared__ __align__(16) bf16 s_x[Hidden];
+    __shared__ float s_scores[kMaxRescored];
+    __shared__ std::int32_t s_ids[kMaxRescored];
+
+    const std::int32_t col  = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp = tid >> 5;
+    const std::int32_t lane = tid & 31;
+
+    const uint4* x_src = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(col) * Hidden);
+    uint4* x_dst       = reinterpret_cast<uint4*>(s_x);
+    for (std::int32_t i = tid; i < (Hidden >> 3); i += 256) {
+        x_dst[i] = x_src[i];
+    }
+    const std::int32_t count = min(cap, counts[col]);
+    __syncthreads();
+
+    for (std::int32_t i = warp; i < count; i += 8) {
+        const std::int32_t r = entries[static_cast<std::int64_t>(col) * cap + i];
+        float acc            = -3.402823e38F;
+        if (r >= 0 && r < valid_rows) {
+            const uint4* w_row =
+                reinterpret_cast<const uint4*>(w_fp8 + static_cast<std::int64_t>(r) * Hidden);
+            acc = 0.0F;
+            for (std::int32_t c = lane; c < (Hidden >> 4); c += 32) {
+                const uint4 wv         = w_row[c];
+                const uint4 xl         = *reinterpret_cast<const uint4*>(s_x + c * 16 + 0);
+                const uint4 xh         = *reinterpret_cast<const uint4*>(s_x + c * 16 + 8);
+                const std::uint8_t* wb = reinterpret_cast<const std::uint8_t*>(&wv);
+                const bf16* x_lo       = reinterpret_cast<const bf16*>(&xl);
+                const bf16* x_hi       = reinterpret_cast<const bf16*>(&xh);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float w0 = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[j]));
+                    const float w1 =
+                        static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[j + 8]));
+                    acc = fmaf(w0, __bfloat162float(x_lo[j]), acc);
+                    acc = fmaf(w1, __bfloat162float(x_hi[j]), acc);
+                }
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
+            }
+            acc *= __bfloat162float(row_scales[r]);
+        }
+        if (lane == 0) {
+            s_scores[i] = acc;
+            s_ids[i]    = r;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float max_s = -3.402823e38F;
+        for (std::int32_t i = 0; i < count; ++i) {
+            const std::int32_t r = s_ids[i];
+            if (r >= 0 && r < valid_rows && isfinite(s_scores[i])) {
+                max_s = fmaxf(max_s, s_scores[i]);
+            }
+        }
+        float sum_exp = 0.0F;
+        for (std::int32_t i = 0; i < count; ++i) {
+            const std::int32_t r = s_ids[i];
+            if (r >= 0 && r < valid_rows && isfinite(s_scores[i])) {
+                sum_exp += expf(s_scores[i] - max_s);
+            }
+        }
+        const float lse           = (sum_exp > 0.0F) ? (max_s + logf(sum_exp)) : 0.0F;
+        std::int32_t* out_r       = rows_out + static_cast<std::int64_t>(col) * n_ranks;
+        float* out_lp             = logprobs_out + static_cast<std::int64_t>(col) * n_ranks;
+        std::int32_t emitted      = 0;
+        for (std::int32_t k = 0; k < n_ranks; ++k) {
+            std::int32_t best_idx = -1;
+            float best_s          = -3.402823e38F;
+            std::int32_t best_r   = valid_rows;
+            for (std::int32_t i = 0; i < count; ++i) {
+                const std::int32_t r = s_ids[i];
+                if (r < 0 || r >= valid_rows) continue;
+                const float s = s_scores[i];
+                if (best_idx < 0 || s > best_s || (s == best_s && r < best_r)) {
+                    best_idx = i;
+                    best_s   = s;
+                    best_r   = r;
+                }
+            }
+            if (best_idx < 0) break;
+            out_r[emitted]  = best_r;
+            out_lp[emitted] = isfinite(best_s) ? (best_s - lse) : -1e30F;
+            // Mark every occurrence of best_r taken so output IDs are strictly distinct.
+            for (std::int32_t i = 0; i < count; ++i) {
+                if (s_ids[i] == best_r) s_ids[i] = -1;
+            }
+            ++emitted;
+        }
+        std::int32_t pad_id = 0;
+        while (emitted < n_ranks) {
+            bool dup = true;
+            while (dup && pad_id < valid_rows) {
+                dup = false;
+                for (std::int32_t j = 0; j < emitted; ++j) {
+                    if (out_r[j] == pad_id) {
+                        dup = true;
+                        ++pad_id;
+                        break;
+                    }
+                }
+            }
+            out_r[emitted]  = pad_id < valid_rows ? pad_id++ : 0;
+            out_lp[emitted] = -1e30F;
+            ++emitted;
+        }
+    }
+}
+
+} // namespace
+
+void build_fp8_screen_q2_g64(const Weight& fp8_head, void* qdata_out, void* scales_out,
+                             cudaStream_t stream) {
+    require(fp8_head.qtype == QType::FP8_E4M3FN_ROW_BF16 && fp8_head.qdata != nullptr &&
+                fp8_head.scales != nullptr && qdata_out != nullptr && scales_out != nullptr,
+            "build_fp8_screen_q2_g64: invalid fp8_head or output buffers");
+    require(supported_hidden(fp8_head.k) && fp8_head.n > 0 && fp8_head.n % kItemRows == 0,
+            "build_fp8_screen_q2_g64: hidden must be 2048/2560/3072 and rows a multiple of 16");
+    const std::int64_t total_groups =
+        static_cast<std::int64_t>(fp8_head.n) * (fp8_head.k / 64);
+    const std::uint32_t blocks = static_cast<std::uint32_t>((total_groups + 15) / 16);
+    build_fp8_screen_q2_g64_kernel<<<blocks, 256, 0, stream>>>(
+        static_cast<const std::uint8_t*>(fp8_head.qdata),
+        static_cast<const bf16*>(fp8_head.scales),
+        static_cast<std::uint8_t*>(qdata_out),
+        static_cast<__half*>(scales_out),
+        fp8_head.n, fp8_head.k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void screened_head_argmax_fp8(const Tensor& x, const Weight& fp8_head, const Weight& screen,
+                              std::int32_t valid_rows, const ScreenedHeadPolicy& policy,
+                              Tensor& token_out, WorkspaceArena& workspace, cudaStream_t stream) {
+    validate_policy(policy);
+    const std::int32_t hidden = validate_x(x);
+    validate_screen(screen, hidden);
+    const std::int32_t T = x.ne[1], R = screen.n;
+    require(T >= 1 && T <= kScreenedHeadMaxColumns,
+            "screened_head_argmax_fp8: T must be in [1, 64]");
+    require(fp8_head.qtype == QType::FP8_E4M3FN_ROW_BF16 && fp8_head.n == R &&
+                fp8_head.k == hidden && fp8_head.qdata != nullptr && fp8_head.scales != nullptr,
+            "screened_head_argmax_fp8: fp8_head must match screen");
+    require(valid_rows >= 1 && valid_rows <= R, "screened_head_argmax_fp8: invalid valid_rows");
+    require(token_out.data != nullptr && token_out.dtype == DType::I32 &&
+                token_out.is_contiguous() && token_out.ne[0] >= T,
+            "screened_head_argmax_fp8: token_out must be contiguous I32 [>= T]");
+
+    auto scope            = workspace.scope();
+    const Scratch scratch = allocate_scratch(workspace, T, policy.rescored, hidden);
+    ScreenParams params   = screen_params(x, screen, valid_rows, scratch);
+    params.rows           = std::min(R, ((valid_rows + kItemRows - 1) / kItemRows) * kItemRows);
+    params.logits         = nullptr;
+    params.partials       = nullptr;
+    with_hidden(hidden, [&]<int Hidden>(std::integral_constant<int, Hidden>) {
+        const int grid = run_screen<Hidden, false, false>(params, stream);
+        const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
+                              .grid     = grid,
+                              .margin   = policy.margin,
+                              .ranks    = 1,
+                              .cap      = policy.rescored,
+                              .entries  = static_cast<std::int32_t*>(scratch.entries.data),
+                              .counts   = static_cast<std::int32_t*>(scratch.counts.data),
+                              .counters = policy.counters};
+        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                        screened_list_kernel, list));
+        fp8_rescore_argmax_kernel<Hidden><<<dim3(T), dim3(256), 0, stream>>>(
+            static_cast<const bf16*>(x.data),
+            static_cast<const std::uint8_t*>(fp8_head.qdata),
+            static_cast<const bf16*>(fp8_head.scales),
+            list.entries, list.counts,
+            static_cast<std::int32_t*>(token_out.data),
+            policy.rescored, valid_rows);
+        CUDA_CHECK(cudaGetLastError());
+    });
+}
+
+void screened_head_top_fp8(const Tensor& x, const Weight& fp8_head, const Weight& screen,
+                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy,
+                           Tensor& rows_out, Tensor& logprobs_out, WorkspaceArena& workspace,
+                           cudaStream_t stream) {
+    validate_policy(policy);
+    const std::int32_t hidden = validate_x(x);
+    validate_screen(screen, hidden);
+    const std::int32_t T = x.ne[1], R = screen.n;
+    require(T >= 1 && T <= kScreenedHeadMaxColumns,
+            "screened_head_top_fp8: T must be in [1, 64]");
+    require(fp8_head.qtype == QType::FP8_E4M3FN_ROW_BF16 && fp8_head.n == R &&
+                fp8_head.k == hidden && fp8_head.qdata != nullptr && fp8_head.scales != nullptr,
+            "screened_head_top_fp8: fp8_head must match screen");
+    require(valid_rows >= 1 && valid_rows <= R, "screened_head_top_fp8: invalid valid_rows");
+    const std::int32_t n = rows_out.ne[0];
+    require(n >= 1 && n <= 16 && n <= valid_rows, "screened_head_top_fp8: n must be in [1, min(16, valid_rows)]");
+    require(rows_out.data != nullptr && rows_out.dtype == DType::I32 && rows_out.is_contiguous() &&
+                rows_out.ne[1] == T && rows_out.ne[2] == 1 && rows_out.ne[3] == 1,
+            "screened_head_top_fp8: rows_out must be contiguous I32 [n, T]");
+    require(logprobs_out.data != nullptr && logprobs_out.dtype == DType::FP32 &&
+                logprobs_out.is_contiguous() && logprobs_out.ne[0] == n &&
+                logprobs_out.ne[1] == T && logprobs_out.ne[2] == 1 && logprobs_out.ne[3] == 1,
+            "screened_head_top_fp8: logprobs_out must be contiguous FP32 [n, T]");
+
+    auto scope            = workspace.scope();
+    const Scratch scratch = allocate_scratch(workspace, T, policy.rescored, hidden);
+    ScreenParams params   = screen_params(x, screen, valid_rows, scratch);
+    params.rows           = std::min(R, ((valid_rows + kItemRows - 1) / kItemRows) * kItemRows);
+    params.logits         = nullptr;
+    params.partials       = nullptr;
+    with_hidden(hidden, [&]<int Hidden>(std::integral_constant<int, Hidden>) {
+        const int grid = run_screen<Hidden, false, false>(params, stream);
+        const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
+                              .grid     = grid,
+                              .margin   = policy.margin,
+                              .ranks    = n,
+                              .cap      = policy.rescored,
+                              .entries  = static_cast<std::int32_t*>(scratch.entries.data),
+                              .counts   = static_cast<std::int32_t*>(scratch.counts.data),
+                              .counters = policy.counters};
+        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                        screened_list_kernel, list));
+        fp8_rescore_top_kernel<Hidden><<<dim3(T), dim3(256), 0, stream>>>(
+            static_cast<const bf16*>(x.data),
+            static_cast<const std::uint8_t*>(fp8_head.qdata),
+            static_cast<const bf16*>(fp8_head.scales),
+            list.entries, list.counts,
+            static_cast<std::int32_t*>(rows_out.data),
+            static_cast<float*>(logprobs_out.data),
+            n, policy.rescored, valid_rows);
+        CUDA_CHECK(cudaGetLastError());
     });
 }
 

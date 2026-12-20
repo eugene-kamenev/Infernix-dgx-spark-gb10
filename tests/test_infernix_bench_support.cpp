@@ -401,6 +401,8 @@ int test_measurement_contract() {
                            "DFlash2 full rounds fit the prime context");
     failures += expect_string(qb::decode_path_name(true, dflash2), "dflash2_cuda_graph",
                               "DFlash2 report route");
+    failures += expect_string(qb::decode_path_name(true, mtp5, "NemoChonkForCausalLM"), "mtp_eager",
+                              "NemoChonk MTP report route");
     auto mtp_ngram                  = mtp5;
     mtp_ngram.ngram_draft_tokens    = 31;
     auto dflash_ngram               = dflash2;

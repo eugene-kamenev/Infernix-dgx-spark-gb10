@@ -1,4 +1,5 @@
 #include "artifact/binder.h"
+#include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "artifact/safetensors.h"
 #include "artifact/safetensors_writer.h"
@@ -98,6 +99,19 @@ void geometry_and_views() {
             "FP8 view recomputed the parent scale base");
     rejects<std::invalid_argument>([&] { (void)native_weight(fp8_rows); },
                                    "complete-parent ABI accepted an FP8 submatrix");
+
+    const auto mxfp4 = weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::G32ScaleRows16,
+                                       std::array<std::uint64_t, 2>{32, 64});
+    require(mxfp4.code_bytes_per_row == 32 && mxfp4.code_bytes == 1024 &&
+                mxfp4.scale_offset == 1024 && mxfp4.scale_bytes == 64 && mxfp4.bytes == 1088,
+            "MXFP4 g32_scale_rows16_v1 geometry differs from the Python layout");
+    require(parse_format("mxfp4_e2m1_g32_e8m0") == QType::MXFP4_E2M1_G32_E8M0 &&
+                format_name(QType::MXFP4_E2M1_G32_E8M0) == "mxfp4_e2m1_g32_e8m0",
+            "MXFP4 format name did not round trip");
+    rejects<std::invalid_argument>(
+        [&] { (void)weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::G32ScaleRows16,
+                                    std::array<std::uint64_t, 2>{32, 48}); },
+        "MXFP4 group layout accepted K that is not a multiple of 32");
 
     std::vector<std::byte> nvfp4(4612);
     WeightParent nv_parent{weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,

@@ -407,6 +407,7 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.reasoning_effort          = semantics.reasoning_effort;
     input.options.preserve_thinking         = semantics.preserve_thinking;
     input.options.chat_template_kwargs_json = semantics.chat_template_kwargs_json;
+    input.options.output_constraint         = request.constraint;
     input.options.add_vision_id             = false;
     // Listed tools render in the prompt's tool section in request order; deferred ones only join
     // the output contract, so declaring one never changes the prompt.

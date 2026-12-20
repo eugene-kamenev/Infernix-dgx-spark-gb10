@@ -14,6 +14,7 @@ enum class QType : std::uint16_t {
     BF16                = 4,
     FP32                = 5,
     INT32               = 6,
+    INT64               = 27,
     NVFP4               = 7,
     FP8_E4M3FN_ROW_BF16 = 8,
     // ModelOpt NVFP4: E2M1 codes, E4M3FN scale per 16, FP32 *multiplier* per matrix.
@@ -51,6 +52,12 @@ enum class QType : std::uint16_t {
     // power-of-two scale per 32 K elements of a row (tools/artifact/codecs/mxfp6_g32.py).
     MXFP6_E3M2_G32_E8M0 = 25,
     MXFP6_E2M3_G32_E8M0 = 26,
+    // OCP MXFP4 weights in g32_scale_rows16_v1: E2M1 codes packed 2 per byte along K with one UE8M0
+    // power-of-two scale per 32 K elements of a row (tools/artifact/codecs/mxfp4_g32.py).
+    MXFP4_E2M1_G32_E8M0 = 27,
+    // DQVL v3 routed-expert VQ blobs imported verbatim (vq_blob_v1: one 4 KiB-aligned record per
+    // layer; decoded fused in-kernel by ops::vq_ds41_dequant / ops::moe_experts_vq).
+    VQ_DS41             = 28,
 };
 
 // Whether `format` is a row-scaled FP8 format (row_scale_v1: BF16 or FP32 row multipliers).
@@ -61,6 +68,11 @@ enum class QType : std::uint16_t {
 // Whether `format` is a packed OCP MXFP6 group-32 format (g32_scale_rows16_v1).
 [[nodiscard]] constexpr bool is_mxfp6(QType format) noexcept {
     return format == QType::MXFP6_E3M2_G32_E8M0 || format == QType::MXFP6_E2M3_G32_E8M0;
+}
+
+// Whether `format` is an OCP MXFP4 group-32 format (g32_scale_rows16_v1).
+[[nodiscard]] constexpr bool is_mxfp4(QType format) noexcept {
+    return format == QType::MXFP4_E2M1_G32_E8M0;
 }
 
 enum class QuantLayout : std::uint16_t {
@@ -84,8 +96,9 @@ enum class QuantLayout : std::uint16_t {
     // 16 i row_bytes; block b of its row r at (16 b + r) * block_bytes; the last tile padded with
     // zero blocks): ggml_rows_v1's bytes, each tile's block b one contiguous run.
     GgmlTiles16 = 9,
-    // g32_scale_rows16_v1: [n, k] E4M3FN codes row-major, then (256-byte aligned) the UE8M0 group
-    // scales in 16-row tiles: row r, group g at (r / 16) * (k / 32) * 16 + g * 16 + r % 16.
+    // g32_scale_rows16_v1: [n, k] code plane row-major (E4M3FN k bytes, MXFP6 3k/4, MXFP4 k/2), then
+    // (256-byte aligned) the UE8M0 group scales in 16-row tiles: row r, group g at
+    // (r / 16) * (k / 32) * 16 + g * 16 + r % 16.
     G32ScaleRows16 = 10,
     // nvfp4_rg16_v1: one dense nvfp4_mul [n, k] matrix in the expert record's matrix layout (16-row
     // groups of 144-byte units, row-group major, block ascending), then (256-byte aligned) its FP32
@@ -99,6 +112,8 @@ enum class QuantLayout : std::uint16_t {
     P12Rows = 13,
     // mxfp8_expert_rg16_v1 (FP8_E4M3FN_G32_E8M0 only).
     Mxfp8ExpertRg16 = 14,
+    // vq_blob_v1: one DQVL v3 VQ blob per routed-expert layer, a single record aligned to 4 KiB.
+    VqBlob = 15,
 };
 
 // Whether `layout` stores a matrix in BlockScaleK16M128x4 geometry (standard or RHT-16).

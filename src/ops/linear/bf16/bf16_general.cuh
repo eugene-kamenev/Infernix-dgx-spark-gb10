@@ -94,4 +94,104 @@ __global__ void bf16_general_gemm_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// BF16 Tensor-Core (mma.sync.aligned.m16n8k16) general GEMM for any (N > 0, K % 16 == 0, T > 8),
+// covering non-32-aligned projections such as NemoChonk w_decay [24, 3072], w_beta [72, 3072],
+// and weights_proj [4, 3072] without falling back to the scalar SIMT loop.
+// Tile: 64 tokens x 32 rows x 32 K, 8 warps (4x2 -> 16 tokens x 16 rows per warp = 8 floats/thread).
+template <class Out>
+__global__ void __launch_bounds__(256)
+    bf16_general_tc_gemm_kernel(const __nv_bfloat16* __restrict__ x,
+                                const __nv_bfloat16* __restrict__ weight,
+                                Out* __restrict__ out, std::int32_t N,
+                                std::int32_t K, std::int32_t T) {
+    constexpr int kBm     = 64;
+    constexpr int kBn     = 32;
+    constexpr int kBk     = 32;
+    constexpr int kSmemLd = 40; // 80 B/row (bank-conflict-free)
+
+    const std::int32_t n0   = static_cast<std::int32_t>(blockIdx.x) * kBn;
+    const std::int32_t m0   = static_cast<std::int32_t>(blockIdx.y) * kBm;
+    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp = tid >> 5;
+    const std::int32_t lane = tid & 31;
+    const std::int32_t wm   = warp >> 1; // 0..3 (16 tokens each)
+    const std::int32_t wn   = warp & 1;  // 0..1 (16 rows each)
+    const std::int32_t gid  = lane >> 2;
+    const std::int32_t l4   = lane & 3;
+
+    __shared__ __align__(16) __nv_bfloat16 smem_x[2][kBm][kSmemLd];
+    __shared__ __align__(16) __nv_bfloat16 smem_w[2][kBn][kSmemLd];
+
+    const auto load_stage = [&](int st, std::int32_t k0) {
+        // 256 threads load 64x32 X (256 uint4 -> 1/thread) and 32x32 W (128 uint4 -> tid < 128).
+        const std::int32_t xr = tid >> 2;      // 0..63
+        const std::int32_t xc = (tid & 3) * 8; // 0, 8, 16, 24
+        const std::int32_t tm = m0 + xr;
+        uint4 vx = make_uint4(0U, 0U, 0U, 0U);
+        if (tm < T && k0 + xc < K) {
+            vx = *reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tm) * K + k0 + xc);
+        }
+        *reinterpret_cast<uint4*>(&smem_x[st][xr][xc]) = vx;
+
+        if (tid < 128) {
+            const std::int32_t wr = tid >> 2;      // 0..31
+            const std::int32_t wc = (tid & 3) * 8; // 0, 8, 16, 24
+            const std::int32_t nr = n0 + wr;
+            uint4 vw = make_uint4(0U, 0U, 0U, 0U);
+            if (nr < N && k0 + wc < K) {
+                vw = *reinterpret_cast<const uint4*>(
+                    weight + static_cast<std::int64_t>(nr) * K + k0 + wc);
+            }
+            *reinterpret_cast<uint4*>(&smem_w[st][wr][wc]) = vw;
+        }
+    };
+
+    float acc[2][4] = {};
+    const std::int32_t k_steps = (K + kBk - 1) / kBk;
+    load_stage(0, 0);
+    __syncthreads();
+
+    for (std::int32_t ks = 0; ks < k_steps; ++ks) {
+        const int st = ks & 1;
+        if (ks + 1 < k_steps) { load_stage(st ^ 1, (ks + 1) * kBk); }
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int kk = sub * 16 + l4 * 2;
+            const int mb = wm * 16;
+            const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(&smem_x[st][mb + gid][kk]);
+            const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(&smem_x[st][mb + gid + 8][kk]);
+            const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(&smem_x[st][mb + gid][kk + 8]);
+            const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(&smem_x[st][mb + gid + 8][kk + 8]);
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int nr = wn * 16 + ni * 8 + gid;
+                const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&smem_w[st][nr][kk]);
+                const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&smem_w[st][nr][kk + 8]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(acc[ni][0]), "+f"(acc[ni][1]), "+f"(acc[ni][2]), "+f"(acc[ni][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        __syncthreads();
+    }
+
+    const std::int32_t t0 = m0 + wm * 16 + gid;
+    const std::int32_t t1 = t0 + 8;
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        const std::int32_t r0 = n0 + wn * 16 + ni * 8 + l4 * 2;
+        const std::int32_t r1 = r0 + 1;
+        if (t0 < T) {
+            if (r0 < N) bf16_linear_store(&out[static_cast<std::int64_t>(t0) * N + r0], acc[ni][0]);
+            if (r1 < N) bf16_linear_store(&out[static_cast<std::int64_t>(t0) * N + r1], acc[ni][1]);
+        }
+        if (t1 < T) {
+            if (r0 < N) bf16_linear_store(&out[static_cast<std::int64_t>(t1) * N + r0], acc[ni][2]);
+            if (r1 < N) bf16_linear_store(&out[static_cast<std::int64_t>(t1) * N + r1], acc[ni][3]);
+        }
+    }
+}
+
 } // namespace infernix::ops::detail

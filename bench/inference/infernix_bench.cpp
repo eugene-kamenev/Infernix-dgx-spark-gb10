@@ -168,8 +168,11 @@ void run_repetition(infernix::Engine& engine, const infernix::bench::BenchEnviro
         const bool eos_done = env.stop_at_eos && result.finish_reason == infernix::FinishReason::StopToken &&
                               count <= test.requested_output_tokens();
         if (!at_limit && !grammar_done && !eos_done) {
-            throw std::runtime_error(test.label +
-                                     " did not finish at its output limit or grammar EOS");
+            throw std::runtime_error(test.label + " generated " + std::to_string(count) + "/" +
+                                     std::to_string(test.requested_output_tokens()) +
+                                     " tokens with finish reason " +
+                                     std::to_string(static_cast<unsigned>(result.finish_reason)) +
+                                     "; expected output limit or grammar EOS");
         }
         if (measured) {
             measured->reps.push_back({result.timings, std::move(result.speculative), count,

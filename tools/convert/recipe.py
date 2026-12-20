@@ -15,6 +15,7 @@ from tools.artifact.formats import (
     Fp8GroupFormat,
     Fp8RowFormat,
     GgmlFormat,
+    Mxfp4GroupFormat,
     Mxfp6GroupFormat,
     Nvfp4Format,
     Nvfp4MulFormat,
@@ -35,6 +36,8 @@ from .methods import (
     fp8_row_maxabs,
     import_encoded,
     import_ggml_rows,
+    mxfp4_absmax,
+    mxfp4_mse,
     mxfp6_absmax,
     mxfp6_mse,
     nvfp4_absmax,
@@ -80,7 +83,7 @@ def default_layout(format: str) -> str:
         return "contiguous_le_v1"
     if isinstance(kind, Fp8RowFormat):
         return "row_scale_v1"
-    if isinstance(kind, (Fp8GroupFormat, Mxfp6GroupFormat)):
+    if isinstance(kind, (Fp8GroupFormat, Mxfp6GroupFormat, Mxfp4GroupFormat)):
         return "g32_scale_rows16_v1"
     if isinstance(kind, Nvfp4Format):
         return "block_scale_k16_m128x4_v1"
@@ -419,6 +422,8 @@ class Recipe:
             fp8_row_maxabs,
             import_encoded,
             import_ggml_rows,
+            mxfp4_absmax,
+            mxfp4_mse,
             mxfp6_absmax,
             mxfp6_mse,
             nvfp4_absmax,

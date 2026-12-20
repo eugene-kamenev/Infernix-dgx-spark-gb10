@@ -1,0 +1,29 @@
+# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 fast GB10 serving recipe:
+# 8 lanes at 262,144 max context (2,097,152 per-lane FP8 KV tokens + 524,288 shared block-paged
+# prefix KV cache pool), 16,384-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
+# Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
+# (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), lossless adaptive MTP + SuffixAutomaton n-gram.
+# Measured 2026-12-20 on GB10 (presets/nemochonk-nano-fast.sh, 53.5 GiB weights + 12.6 GiB state + 3.46 GiB workspace):
+#   Cold prefill: d16k 6,771 tok/s, d64k 6,637 tok/s, d115k 6,434 tok/s, 64K NIAH 6,497 pp / 124.1 tg (32/32).
+#   Decode: c=1 greedy 89.3-107.1 tok/s (mean 93.5 across 6 d0 prompts), c=1 sampled (T=0.7) 82.0-83.0 tok/s,
+#           c=4 agg 221.7 tok/s, c=8 agg 257.4 tok/s, code_repeat 164.0 tok/s, 87K 256-needle NIAH 126.4 tok/s (255/256).
+reasoning-effort = "high"
+reasoning-loop = "off"
+no-thinking-answer-room = true
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 1.0
+top-k = 0
+min-p = 0.005
+max-context = 262144
+max-concurrency = 8
+kv-capacity = 524288
+kv-dtype = "fp8"
+prefill-chunk = 16384
+default-max-tokens = 65536
+decode-share = 0.5
+spec = "auto"
+draft-tokens = "auto"
+ngram-draft-tokens = "auto"
+vision = true
+model-id = "nemochonk-nano"

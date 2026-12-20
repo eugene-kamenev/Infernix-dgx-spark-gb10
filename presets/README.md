@@ -102,6 +102,22 @@ They share [`_inkling2_common.sh`](_inkling2_common.sh), which resolves the arti
 drafter under `models/Inkling-2-Mini-Infernix/` and exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`. Set
 `MODEL_DIR`/`MODEL`/`DRAFT` to point elsewhere, or `BINARY`, `HOST`, `PORT`.
 
+## NemoChonk-Nano-95B-A7B-Preview (NVFP4 / MXFP4)
+
+| Script | Recipe | Use |
+|---|---|---|
+| `nemochonk-nano-fast.sh` | `nemochonk-nano-fastest.toml` | eight lanes at 262,144 max context (512K shared block-paged prefix KV pool), `--vision` (Pixtral + Mistral3 `patch_merge`), 16,384 prefill chunks, adaptive MTP + SuffixAutomaton n-gram |
+
+```bash
+./tools/download_models.sh --nemochonk-nano
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
+```
+
+Resolves `models/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix`
+and exports the GB10 fast-path defaults (`INFERNIX_PREFILL_NVFP4_A4_TERMS=1`,
+`INFERNIX_PREFILL_MOE_MASS_CAP=0.20`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
+`INFERNIX_DRAFT_EXPERT_PRUNE=0.15`). Set `MODELS_DIR`/`MODEL_DIR`/`MODEL`/`RECIPE`/`BINARY`/`HOST`/`PORT` to override.
+
 ## Environment
 
 | Variable | Default |

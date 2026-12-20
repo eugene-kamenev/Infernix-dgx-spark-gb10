@@ -667,7 +667,8 @@ double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profi
     }
     if (point.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         (((point.n == 14336 || point.n == 16384) && point.k == 5120) ||
-         (point.n == 5120 && (point.k == 6144 || point.k == 17408))) &&
+         (point.n == 5120 && (point.k == 6144 || point.k == 17408)) ||
+         (point.n == 262144 && point.k == 3072)) &&
         point.t > 1 && (point.policy == LinearPolicy::A16Only || point.t <= 16)) {
         profile = "BF16_F32ACC";
         return kBf16Fp32AccumulateTFLOPs;

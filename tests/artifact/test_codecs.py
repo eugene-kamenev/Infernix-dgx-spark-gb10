@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tools.artifact.codecs.direct import decode_direct, encode_direct
+from tools.artifact.codecs import mxfp4_g32 as mxfp4
 from tools.artifact.codecs.mxfp6_g32 import (
     MAX_SCALE_WORD,
     MIN_SCALE_WORD,
@@ -60,6 +61,13 @@ def _signed_word(word: int, bits: int) -> int:
             (0, -1, -(1 << 31), (1 << 31) - 1),
             "i",
             torch.int32,
+        ),
+        (
+            "int64",
+            torch.tensor((0, -1, -(1 << 63), (1 << 63) - 1), dtype=torch.int64),
+            (0, -1, -(1 << 63), (1 << 63) - 1),
+            "q",
+            torch.int64,
         ),
     ],
 )
@@ -272,3 +280,68 @@ def test_mxfp6_pack_unpack_rows16_geometry_bounds_and_dequantize(format_name: st
         bad[0, 0] = bad_scale
         with pytest.raises(ValueError, match="UE8M0"):
             encode_mxfp6_group_scaled(packed, bad, shape, format_name)
+
+
+def test_mxfp4_pack_unpack_rows16_geometry_bounds_and_dequantize() -> None:
+    # Low nibble is the even K coordinate: [0x0, 0x1, 0x2, 0x3] -> bytes [0x10, 0x32].
+    known = torch.tensor([[0x0, 0x1, 0x2, 0x3]], dtype=torch.uint8)
+    packed_known = mxfp4.pack_mxfp4_codes(known)
+    assert bytes(packed_known.numpy()) == bytes([0x10, 0x32])
+    assert torch.equal(mxfp4.unpack_mxfp4_codes(packed_known), known)
+
+    with pytest.raises(ValueError, match="\\[0, 15\\]"):
+        mxfp4.pack_mxfp4_codes(torch.tensor([[0, 16]], dtype=torch.uint8))
+
+    shape = (32, 64)
+    geometry = group_scale_geometry(mxfp4.FORMAT, shape)
+    assert (
+        geometry.code_plane_bytes,
+        geometry.scale_plane_offset,
+        geometry.scale_plane_bytes,
+        geometry.payload_bytes,
+    ) == (32 * 32, 1024, 64, 1088)
+
+    all_codes = (torch.arange(32 * 64, dtype=torch.int64) % 16).to(torch.uint8).reshape(32, 64)
+    packed = mxfp4.pack_mxfp4_codes(all_codes)
+    scales = torch.full((32, 2), 127, dtype=torch.uint8)
+    scales[0, 0] = mxfp4.MIN_SCALE_WORD
+    scales[15, 1] = mxfp4.MAX_SCALE_WORD
+    scales[16, 0] = 120
+    scales[31, 1] = 134
+
+    payload = mxfp4.encode_mxfp4_group_scaled(packed, scales, shape)
+    assert len(payload) == 1088
+    # Verify g32_scale_rows16_v1 scale tiling: [N/16][K/32][16].
+    for r, g in ((0, 0), (15, 1), (16, 0), (31, 1)):
+        off = geometry.scale_plane_offset + ((r // 16) * 2 + g) * 16 + (r % 16)
+        assert payload[off] == int(scales[r, g])
+
+    dec_packed, dec_scales = mxfp4.decode_mxfp4_group_scaled_words(payload, shape)
+    assert torch.equal(dec_packed, packed)
+    assert torch.equal(dec_scales, scales)
+
+    # Independent reconstruction oracle from the E2M1 magnitude table and 2^(e - 127).
+    magnitudes = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+    lut = torch.tensor(
+        [(-magnitudes[c & 7] if c & 8 else magnitudes[c & 7]) for c in range(16)],
+        dtype=torch.float64,
+    )
+    expected = lut[all_codes.long()].reshape(32, 2, 32) * torch.ldexp(
+        torch.ones((32, 2, 1), dtype=torch.float64), scales.to(torch.int32)[..., None] - 127
+    )
+    deq = mxfp4.dequantize_mxfp4_group_scaled(payload, shape, dtype=torch.float64)
+    assert torch.equal(deq, expected.reshape(32, 64))
+    # Signed zero code words remain distinct in the exact decoded weights.
+    assert bool(torch.signbit(deq[0, 0]) == False)
+    assert bool(torch.signbit(deq[0, 8]) == True)
+    # Every nonzero value at [MIN_SCALE_WORD, MAX_SCALE_WORD] must be normal finite in BF16.
+    bf16_vals = deq.to(torch.bfloat16)
+    assert bool(torch.isfinite(bf16_vals).all())
+    nonzero_mask = deq != 0
+    assert bool((bf16_vals[nonzero_mask].abs() >= 2.0**-126).all())
+
+    for bad_scale in (0, mxfp4.MIN_SCALE_WORD - 1, mxfp4.MAX_SCALE_WORD + 1, 255):
+        bad = scales.clone()
+        bad[0, 0] = bad_scale
+        with pytest.raises(ValueError, match="UE8M0"):
+            mxfp4.encode_mxfp4_group_scaled(packed, bad, shape)

@@ -1,0 +1,223 @@
+// Pixtral / Mistral3 image decoding, resizing, CLIP normalization, and CHW patch extraction.
+
+#include "models/nemochonk/frontend/image.h"
+
+#include "media/decode/decode.h"
+#include "media/decode/resize.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace infernix::models::nemochonk::frontend {
+namespace {
+
+std::uint16_t to_bf16(float value) noexcept {
+    std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+    bits += 0x7FFFU + ((bits >> 16U) & 1U);
+    return static_cast<std::uint16_t>(bits >> 16U);
+}
+
+constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept {
+    state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6U) + (state >> 2U);
+    state *= 0xbf58476d1ce4e5b9ULL;
+    return state ^ (state >> 31U);
+}
+
+// CLIP normalization LUT: ((v / 255.0) - mean[c]) / std[c] in FP32 -> BF16.
+// Matches PixtralImageProcessor defaults:
+//   mean = [0.48145466, 0.4578275, 0.40821073]
+//   std  = [0.26862954, 0.26130258, 0.27577711]
+const std::array<std::array<std::uint16_t, 256>, 3>& clip_lut() {
+    static const std::array<std::array<std::uint16_t, 256>, 3> lut = [] {
+        constexpr double kMean[3] = {0.48145466, 0.4578275, 0.40821073};
+        constexpr double kStd[3]  = {0.26862954, 0.26130258, 0.27577711};
+        std::array<std::array<std::uint16_t, 256>, 3> out{};
+        for (int c = 0; c < 3; ++c) {
+            for (int v = 0; v < 256; ++v) {
+                const double norm = (static_cast<double>(v) / 255.0 - kMean[c]) / kStd[c];
+                out[c][v]         = to_bf16(static_cast<float>(norm));
+            }
+        }
+        return out;
+    }();
+    return lut;
+}
+
+media::decode::Policy decode_policy(const std::function<void()>& checkpoint) {
+    media::decode::Policy policy;
+    policy.keep_alpha = false; // matches PIL Image.convert("RGB")
+    policy.checkpoint = checkpoint;
+    return policy;
+}
+
+[[noreturn]] void refuse_decode(const media::decode::Error& error) {
+    throw RequestError(error.kind() == media::decode::ErrorKind::BudgetExceeded
+                           ? RequestErrorKind::MediaBudgetExceeded
+                           : RequestErrorKind::InvalidMedia,
+                       std::string("nemochonk image: ") + error.what());
+}
+
+struct TargetGrid {
+    std::int32_t out_height   = 0;
+    std::int32_t out_width    = 0;
+    std::int32_t patch_height = 0;
+    std::int32_t patch_width  = 0;
+    bool over_budget          = false;
+};
+
+TargetGrid compute_pixtral_grid(std::int32_t width, std::int32_t height, const VisionConfig& config,
+                                std::uint32_t max_merged_tokens, std::uint32_t max_long_side) {
+    if (width <= 0 || height <= 0) {
+        throw RequestError(RequestErrorKind::InvalidMedia, "nemochonk image: empty image");
+    }
+    const std::int32_t p    = static_cast<std::int32_t>(config.patch_size);
+    const std::int32_t m    = static_cast<std::int32_t>(config.spatial_merge_size);
+    const std::int32_t cell = p * m;
+    std::int32_t max_edge   = static_cast<std::int32_t>(config.max_image_size);
+    if (max_long_side != 0 && static_cast<std::int32_t>(max_long_side) < max_edge) {
+        max_edge = std::max(cell, static_cast<std::int32_t>(max_long_side));
+    }
+    // PixtralImageProcessor.get_resize_output_image_size with merge-aligned cell = p * m:
+    double h          = static_cast<double>(height);
+    double w          = static_cast<double>(width);
+    const double ratio = std::max(h / max_edge, w / max_edge);
+    if (ratio > 1.0) {
+        h = std::max(1.0, std::floor(h / ratio));
+        w = std::max(1.0, std::floor(w / ratio));
+    }
+    const std::int32_t max_cells_edge = std::max<std::int32_t>(1, max_edge / cell);
+    std::int32_t hm = std::min(max_cells_edge, std::max<std::int32_t>(1, (static_cast<std::int32_t>(h) - 1) / cell + 1));
+    std::int32_t wm = std::min(max_cells_edge, std::max<std::int32_t>(1, (static_cast<std::int32_t>(w) - 1) / cell + 1));
+
+    bool over_budget = false;
+    if (max_merged_tokens > 0 &&
+        static_cast<std::uint64_t>(hm) * static_cast<std::uint64_t>(wm) > max_merged_tokens) {
+        over_budget       = true;
+        const double beta = std::sqrt((static_cast<double>(hm) * static_cast<double>(wm)) /
+                                      static_cast<double>(max_merged_tokens));
+        hm = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::floor(hm / beta)));
+        wm = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::floor(wm / beta)));
+        while (static_cast<std::uint64_t>(hm) * static_cast<std::uint64_t>(wm) > max_merged_tokens) {
+            if (hm >= wm && hm > 1) { --hm; } else if (wm > 1) { --wm; } else { break; }
+        }
+    }
+    return TargetGrid{
+        .out_height   = hm * cell,
+        .out_width    = wm * cell,
+        .patch_height = hm * m,
+        .patch_width  = wm * m,
+        .over_budget  = over_budget,
+    };
+}
+
+std::uint64_t hash_patches(std::int32_t hp, std::int32_t wp, const std::vector<std::uint16_t>& words) {
+    std::uint64_t h = 0x6e656d6f63686e6bULL; // "nemochnk"
+    h               = mix64(h, static_cast<std::uint64_t>(hp));
+    h               = mix64(h, static_cast<std::uint64_t>(wp));
+    std::size_t i   = 0;
+    for (; i + 4 <= words.size(); i += 4) {
+        const std::uint64_t w = std::uint64_t{words[i]} | (std::uint64_t{words[i + 1]} << 16U) |
+                                (std::uint64_t{words[i + 2]} << 32U) | (std::uint64_t{words[i + 3]} << 48U);
+        h = mix64(h, w);
+    }
+    for (; i < words.size(); ++i) { h = mix64(h, words[i]); }
+    return mix64(h, words.size());
+}
+
+} // namespace
+
+PixtralImageGrid inspect_pixtral_image_grid(const OwnedMedia& media, const VisionConfig& config,
+                                            std::uint32_t max_merged_tokens,
+                                            const std::function<void()>& checkpoint) {
+    if (media.kind != MediaKind::Image) {
+        throw RequestError(RequestErrorKind::InvalidMedia, "nemochonk: only image inputs are supported");
+    }
+    media::decode::ImageInfo info;
+    try {
+        info = media::decode::inspect_image(media.bytes, decode_policy(checkpoint));
+    } catch (const media::decode::Error& error) {
+        refuse_decode(error);
+    }
+    const TargetGrid g =
+        compute_pixtral_grid(info.width, info.height, config, max_merged_tokens, media.image_max_long_side);
+    return PixtralImageGrid{
+        .patch_height = g.patch_height,
+        .patch_width  = g.patch_width,
+        .merge_size   = static_cast<std::int32_t>(config.spatial_merge_size),
+    };
+}
+
+PreparedVisionImage process_pixtral_image(const OwnedMedia& media, const VisionConfig& config,
+                                          std::uint32_t max_merged_tokens,
+                                          const std::function<void()>& checkpoint) {
+    if (media.kind != MediaKind::Image) {
+        throw RequestError(RequestErrorKind::InvalidMedia, "nemochonk: only image inputs are supported");
+    }
+    media::decode::Image image;
+    try {
+        image = media::decode::decode_image(media.bytes, decode_policy(checkpoint));
+    } catch (const media::decode::Error& error) {
+        refuse_decode(error);
+    }
+    const std::int32_t src_w = image.width;
+    const std::int32_t src_h = image.height;
+    const TargetGrid g =
+        compute_pixtral_grid(src_w, src_h, config, max_merged_tokens, media.image_max_long_side);
+    if (g.over_budget && media.image_resize_policy == ImageResizePolicy::RejectOversized) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "nemochonk image: " + std::to_string(src_w) + " x " + std::to_string(src_h) +
+                               " exceeds --vision-max-merged (" + std::to_string(max_merged_tokens) +
+                               ") and downsizing was refused");
+    }
+    if (image.width != g.out_width || image.height != g.out_height) {
+        image = media::decode::resize_bicubic(image, g.out_width, g.out_height, checkpoint);
+    }
+
+    const std::int32_t p    = static_cast<std::int32_t>(config.patch_size);
+    const std::int32_t pp   = p * p;
+    const std::int32_t feat = 3 * pp;
+    const std::int32_t np   = g.patch_height * g.patch_width;
+    auto patches            = std::make_shared<std::vector<std::uint16_t>>(
+        static_cast<std::size_t>(feat) * static_cast<std::size_t>(np));
+    const auto& lut         = clip_lut();
+    std::uint16_t* dst      = patches->data();
+
+    // Extract patches in CHW order [3, patch_size, patch_size] matching Conv2d weight [H_v, 3, 14, 14].
+    for (std::int32_t pr = 0; pr < g.patch_height; ++pr) {
+        if (checkpoint) { checkpoint(); }
+        const std::int32_t y0 = pr * p;
+        for (std::int32_t pc = 0; pc < g.patch_width; ++pc) {
+            const std::int32_t x0 = pc * p;
+            for (std::int32_t c = 0; c < 3; ++c) {
+                const auto& clut = lut[c];
+                for (std::int32_t ky = 0; ky < p; ++ky) {
+                    const std::uint8_t* row =
+                        image.rgb.data() +
+                        (static_cast<std::size_t>(y0 + ky) * static_cast<std::size_t>(g.out_width) +
+                         static_cast<std::size_t>(x0)) *
+                            3U;
+                    for (std::int32_t kx = 0; kx < p; ++kx) {
+                        *dst++ = clut[row[static_cast<std::size_t>(kx) * 3U + static_cast<std::size_t>(c)]];
+                    }
+                }
+            }
+        }
+    }
+
+    PreparedVisionImage out;
+    out.patch_height  = g.patch_height;
+    out.patch_width   = g.patch_width;
+    out.merge_size    = static_cast<std::int32_t>(config.spatial_merge_size);
+    out.source_width  = src_w;
+    out.source_height = src_h;
+    out.content_hash  = hash_patches(g.patch_height, g.patch_width, *patches);
+    out.patches       = std::move(patches);
+    return out;
+}
+
+} // namespace infernix::models::nemochonk::frontend

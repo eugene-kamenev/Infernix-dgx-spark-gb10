@@ -31,12 +31,19 @@ constexpr std::string_view kQwenSplitPattern =
 constexpr std::string_view kInklingSplitPattern =
     R"ink([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)ink";
 
+// Mistral's n4-v6 Tekken pretokenizer (tekken.json config.pattern): the o200k-style case classes
+// without Inkling's contracted suffix, and a digit run grouped in threes from its right end.
+constexpr std::string_view kTekkenSplitPattern =
+    R"tk([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)tk";
+
 void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pipeline) {
-    const bool qwen = pipeline == TokenizerPipeline::Qwen;
-    const auto require = [qwen](bool valid, const char* field) {
+    const char* name = pipeline == TokenizerPipeline::Qwen     ? "Qwen"
+                       : pipeline == TokenizerPipeline::Inkling ? "Inkling"
+                                                                : "Tekken";
+    const auto require = [name](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field + " is not supported by the " +
-                                        (qwen ? "Qwen" : "Inkling") + " tokenizer");
+                                        name + " tokenizer");
         }
     };
     const auto type = [](const Json& value, const char* name) {
@@ -45,9 +52,13 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
     // Omitted pipeline descriptions use the architecture's fixed tokenizer semantics.
     // An explicit description must agree with the implemented transformations.
     if (root.contains("normalizer")) {
-        require(qwen ? type(root["normalizer"], "NFC") : root["normalizer"].is_null(), "normalizer");
+        require(pipeline == TokenizerPipeline::Qwen ? type(root["normalizer"], "NFC")
+                                                    : root["normalizer"].is_null(),
+                "normalizer");
     }
-    const std::string_view split_pattern = qwen ? kQwenSplitPattern : kInklingSplitPattern;
+    const std::string_view split_pattern = pipeline == TokenizerPipeline::Qwen     ? kQwenSplitPattern
+                                           : pipeline == TokenizerPipeline::Inkling ? kInklingSplitPattern
+                                                                                    : kTekkenSplitPattern;
     if (root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
@@ -75,8 +86,9 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
     require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
-    // Each pipeline's own BPE: Qwen merges every word, Inkling emits a word that is itself a token whole.
-    require(model.value("ignore_merges", Json(!qwen)) == Json(!qwen), "model.ignore_merges");
+    // Each pipeline's own BPE: Qwen and Tekken merge every word, Inkling emits a word that is itself a token whole.
+    const bool ignore_merges = pipeline == TokenizerPipeline::Inkling;
+    require(model.value("ignore_merges", Json(ignore_merges)) == Json(ignore_merges), "model.ignore_merges");
 }
 
 struct VocabMetadata {
@@ -658,8 +670,61 @@ std::size_t inkling_word_end(std::string_view text, std::size_t begin) {
     return after_first; // unreachable: every codepoint starts one of the alternatives
 }
 
+// The end of the piece starting at `begin` under Tekken's Split pattern (kTekkenSplitPattern),
+// alternative by alternative in order (leftmost-first), each with Oniguruma's greedy
+// backtracking. The letter alternatives are Inkling's without the contracted suffix. The digit
+// alternative \p{N}{1,3}(?=(\p{N}{3})*(?!\p{N})) takes the prefix of a digit run that leaves a
+// multiple of three digits: the run's length modulo three, or three when it divides evenly.
+std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = codepoint_at(text, begin);
+    const std::size_t after_first  = begin + first.length;
+    const std::int32_t cp          = first.value;
+    const bool prefix = !is_newline(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
+    for (const bool lower_required : {true, false}) {
+        for (const std::size_t start : {prefix ? after_first : std::string_view::npos, begin}) {
+            if (start == std::string_view::npos) { continue; }
+            const std::size_t end = inkling_letters_end(text, start, lower_required);
+            if (end != std::string_view::npos) { return end; }
+        }
+    }
+    if (uni::is_number(cp)) {
+        std::size_t count = 1;
+        for (std::size_t at = after_first; at < text.size();) {
+            const uni::CodepointSpan value = codepoint_at(text, at);
+            if (!uni::is_number(value.value)) { break; }
+            at += value.length;
+            ++count;
+        }
+        const std::size_t take = (count - 1U) % 3U + 1U;
+        std::size_t end = begin;
+        for (std::size_t i = 0; i < take; ++i) { end += codepoint_at(text, end).length; }
+        return end;
+    }
+    const auto punctuation = [](std::int32_t value) {
+        return !uni::is_whitespace(value) && !uni::is_letter(value) && !uni::is_number(value);
+    };
+    const bool spaced = cp == ' ' && after_first < text.size() && punctuation(codepoint_at(text, after_first).value);
+    if (spaced || punctuation(cp)) {
+        std::size_t end = spaced ? after_first : begin;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = codepoint_at(text, end);
+            if (!punctuation(value.value)) { break; }
+            end += value.length;
+        }
+        while (end < text.size() && (text[end] == '\r' || text[end] == '\n' || text[end] == '/')) { ++end; }
+        return end;
+    }
+    if (uni::is_whitespace(cp)) { return whitespace_end(text, begin); }
+    return after_first; // unreachable: every codepoint starts one of the alternatives
+}
+
 std::size_t word_end(TokenizerPipeline pipeline, std::string_view text, std::size_t begin) {
-    return pipeline == TokenizerPipeline::Qwen ? qwen_word_end(text, begin) : inkling_word_end(text, begin);
+    switch (pipeline) {
+    case TokenizerPipeline::Qwen: return qwen_word_end(text, begin);
+    case TokenizerPipeline::Inkling: return inkling_word_end(text, begin);
+    case TokenizerPipeline::Tekken: return tekken_word_end(text, begin);
+    }
+    throw std::invalid_argument("Tokenizer: unknown pipeline");
 }
 
 bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {

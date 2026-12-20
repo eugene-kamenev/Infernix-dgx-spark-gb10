@@ -100,30 +100,61 @@ void launch_gemv_static(const Tensor& x, const Weight& w, Tensor& out, cudaStrea
 // The schedule is variadic so its template-argument commas survive macro expansion.
 #define INFER_NX_SLICED_STATIC(name, tmin, tmax, ...)                                             \
     {"sk_" name "_k512", launch_sliced_static<__VA_ARGS__, 512>, tmin, tmax, 512},                \
+        {"sk_" name "_k1536", launch_sliced_static<__VA_ARGS__, 1536>, tmin, tmax, 1536},         \
         {"sk_" name "_k2048", launch_sliced_static<__VA_ARGS__, 2048>, tmin, tmax, 2048},         \
         {"sk_" name "_k2560", launch_sliced_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},         \
+        {"sk_" name "_k3072", launch_sliced_static<__VA_ARGS__, 3072>, tmin, tmax, 3072},         \
         {"sk_" name "_k4096", launch_sliced_static<__VA_ARGS__, 4096>, tmin, tmax, 4096},         \
         {"sk_" name "_k5120", launch_sliced_static<__VA_ARGS__, 5120>, tmin, tmax, 5120},         \
         {"sk_" name "_k6144", launch_sliced_static<__VA_ARGS__, 6144>, tmin, tmax, 6144},         \
+        {"sk_" name "_k12288", launch_sliced_static<__VA_ARGS__, 12288>, tmin, tmax, 12288},      \
         {"sk_" name "_k17408", launch_sliced_static<__VA_ARGS__, 17408>, tmin, tmax, 17408},
+
+#define INFER_NX_SLICED_STATIC_K768(name, tmin, tmax, ...)                                        \
+    {"sk_" name "_k768", launch_sliced_static<__VA_ARGS__, 768>, tmin, tmax, 768},
+
+#define INFER_NX_SLICED_STATIC_W16(name, tmin, tmax, ...)                                         \
+    {"sk_" name "_k3072", launch_sliced_static<__VA_ARGS__, 3072>, tmin, tmax, 3072},             \
+        {"sk_" name "_k4096", launch_sliced_static<__VA_ARGS__, 4096>, tmin, tmax, 4096},         \
+        {"sk_" name "_k6144", launch_sliced_static<__VA_ARGS__, 6144>, tmin, tmax, 6144},         \
+        {"sk_" name "_k12288", launch_sliced_static<__VA_ARGS__, 12288>, tmin, tmax, 12288},
 
 #define INFER_NX_MMA_STATIC(name, tmin, tmax, ...)                                                \
     {"mk_" name "_k512", launch_mma_static<__VA_ARGS__, 512>, tmin, tmax, 512},                   \
+        {"mk_" name "_k768", launch_mma_static<__VA_ARGS__, 768>, tmin, tmax, 768},               \
+        {"mk_" name "_k1536", launch_mma_static<__VA_ARGS__, 1536>, tmin, tmax, 1536},            \
         {"mk_" name "_k2048", launch_mma_static<__VA_ARGS__, 2048>, tmin, tmax, 2048},            \
         {"mk_" name "_k2560", launch_mma_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},            \
+        {"mk_" name "_k3072", launch_mma_static<__VA_ARGS__, 3072>, tmin, tmax, 3072},            \
         {"mk_" name "_k4096", launch_mma_static<__VA_ARGS__, 4096>, tmin, tmax, 4096},            \
         {"mk_" name "_k5120", launch_mma_static<__VA_ARGS__, 5120>, tmin, tmax, 5120},            \
         {"mk_" name "_k6144", launch_mma_static<__VA_ARGS__, 6144>, tmin, tmax, 6144},            \
+        {"mk_" name "_k12288", launch_mma_static<__VA_ARGS__, 12288>, tmin, tmax, 12288},         \
         {"mk_" name "_k17408", launch_mma_static<__VA_ARGS__, 17408>, tmin, tmax, 17408},
 
 #define INFER_NX_GEMV_STATIC(name, tmin, tmax, ...)                                               \
     {"gk_" name "_k512", launch_gemv_static<__VA_ARGS__, 512>, tmin, tmax, 512},                  \
+        {"gk_" name "_k1536", launch_gemv_static<__VA_ARGS__, 1536>, tmin, tmax, 1536},           \
         {"gk_" name "_k2048", launch_gemv_static<__VA_ARGS__, 2048>, tmin, tmax, 2048},           \
         {"gk_" name "_k2560", launch_gemv_static<__VA_ARGS__, 2560>, tmin, tmax, 2560},           \
+        {"gk_" name "_k3072", launch_gemv_static<__VA_ARGS__, 3072>, tmin, tmax, 3072},           \
         {"gk_" name "_k4096", launch_gemv_static<__VA_ARGS__, 4096>, tmin, tmax, 4096},           \
         {"gk_" name "_k5120", launch_gemv_static<__VA_ARGS__, 5120>, tmin, tmax, 5120},           \
         {"gk_" name "_k6144", launch_gemv_static<__VA_ARGS__, 6144>, tmin, tmax, 6144},           \
+        {"gk_" name "_k12288", launch_gemv_static<__VA_ARGS__, 12288>, tmin, tmax, 12288},        \
         {"gk_" name "_k17408", launch_gemv_static<__VA_ARGS__, 17408>, tmin, tmax, 17408},
+
+#define INFER_NX_GEMV_STATIC_K768(name, tmin, tmax, ...)                                          \
+    {"gk_" name "_k768", launch_gemv_static<__VA_ARGS__, 768>, tmin, tmax, 768},
+
+template <class Schedule, int K, int TokenTile, bool Full = false>
+void launch_simt_static(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    if (w.k != K) return;
+    using S = Nvfp4ScheduleInstance<Schedule, K, TokenTile, Full>;
+    launch_nvfp4_a16_simt<S>(nvfp4_a16_operands(x, w),
+                             LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), w.n},
+                             LinearIdentityEpilogue{}, stream);
+}
 
 // Specializations for static-K Gemv & Simt
 template <int K>
@@ -156,35 +187,80 @@ const RouteCandidate kCandidates[] = {
 
     // T=1 GEMV (specialized by K)
     {"gemv_w8_k512", launch_gemv_w8<512>, 1, 1, 512},
+    {"gemv_w8_k1536", launch_gemv_w8<1536>, 1, 1, 1536},
     {"gemv_w8_k2048", launch_gemv_w8<2048>, 1, 1, 2048},
     {"gemv_w8_k2560", launch_gemv_w8<2560>, 1, 1, 2560},
+    {"gemv_w8_k3072", launch_gemv_w8<3072>, 1, 1, 3072},
     {"gemv_w8_k4096", launch_gemv_w8<4096>, 1, 1, 4096},
     {"gemv_w8_k5120", launch_gemv_w8<5120>, 1, 1, 5120},
     {"gemv_w8_k6144", launch_gemv_w8<6144>, 1, 1, 6144},
+    {"gemv_w8_k12288", launch_gemv_w8<12288>, 1, 1, 12288},
     {"gemv_w8_k17408", launch_gemv_w8<17408>, 1, 1, 17408},
 
     // SIMT (T=2..4)
     {"simt_c2_t2_k512", launch_simt_c2<512, 2>, 1, 2, 512},
+    {"simt_c2_t2_k1536", launch_simt_c2<1536, 2>, 1, 2, 1536},
     {"simt_c2_t2_k2048", launch_simt_c2<2048, 2>, 1, 2, 2048},
     {"simt_c2_t2_k2560", launch_simt_c2<2560, 2>, 1, 2, 2560},
+    {"simt_c2_t2_k3072", launch_simt_c2<3072, 2>, 1, 2, 3072},
     {"simt_c2_t2_k4096", launch_simt_c2<4096, 2>, 1, 2, 4096},
     {"simt_c2_t2_k5120", launch_simt_c2<5120, 2>, 1, 2, 5120},
     {"simt_c2_t2_k6144", launch_simt_c2<6144, 2>, 1, 2, 6144},
+    {"simt_c2_t2_k12288", launch_simt_c2<12288, 2>, 1, 2, 12288},
     {"simt_c2_t2_k17408", launch_simt_c2<17408, 2>, 1, 2, 17408},
     {"simt_c2_t4_k512", launch_simt_c2<512, 4>, 1, 4, 512},
+    {"simt_c2_t4_k1536", launch_simt_c2<1536, 4>, 1, 4, 1536},
     {"simt_c2_t4_k2048", launch_simt_c2<2048, 4>, 1, 4, 2048},
     {"simt_c2_t4_k2560", launch_simt_c2<2560, 4>, 1, 4, 2560},
+    {"simt_c2_t4_k3072", launch_simt_c2<3072, 4>, 1, 4, 3072},
     {"simt_c2_t4_k4096", launch_simt_c2<4096, 4>, 1, 4, 4096},
     {"simt_c2_t4_k5120", launch_simt_c2<5120, 4>, 1, 4, 5120},
     {"simt_c2_t4_k6144", launch_simt_c2<6144, 4>, 1, 4, 6144},
+    {"simt_c2_t4_k12288", launch_simt_c2<12288, 4>, 1, 4, 12288},
     {"simt_c2_t4_k17408", launch_simt_c2<17408, 4>, 1, 4, 17408},
 
+    // NemoChonk small-N & multi-warp-per-row SIMT (kBlockRows % 4 == 0; K=3072, 1536, 768)
+    {"simt_r4_t2_k3072", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 16, 2, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 2>, 1, 2, 3072},
+    {"simt_r4_t4_k3072", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 16, 4, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 4>, 1, 4, 3072},
+    {"simt_r4_t8_k3072", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 16, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 8>, 1, 8, 3072},
+    {"simt_r4_tp_t2_k3072", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 16, 2, 1, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 2>, 1, 2, 3072},
+    {"simt_r4_tp_t4_k3072", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 16, 4, 1, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 4>, 1, 4, 3072},
+    {"simt_r4_tp_t8_k3072", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 16, 8, 1, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 8>, 1, 8, 3072},
+    {"simt_wpr2_r4_t1_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 2, 1, 16, 1, 2, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 1>, 1, 1, 3072},
+    {"simt_wpr2_r4_t2_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 2, 1, 16, 2, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 2>, 1, 2, 3072},
+    {"simt_wpr2_r4_t4_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 2, 1, 16, 4, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 4>, 1, 4, 3072},
+    {"simt_wpr2_r4_t8_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 2, 1, 16, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 8>, 1, 8, 3072},
+    {"simt_wpr2_r4_tp_t4_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 2, 1, 16, 4, 1, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 4>, 1, 4, 3072},
+    {"simt_wpr4_r4_t1_k3072", launch_simt_static<Nvfp4A16SimtSchedule<16, 4, 1, 8, 1, 2, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 1>, 3072, 1>, 1, 1, 3072},
+    {"simt_wpr4_r4_t2_k3072", launch_simt_static<Nvfp4A16SimtSchedule<16, 4, 1, 8, 2, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 1>, 3072, 2>, 1, 2, 3072},
+    {"simt_wpr4_r4_t4_k3072", launch_simt_static<Nvfp4A16SimtSchedule<16, 4, 1, 8, 4, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 1>, 3072, 4>, 1, 4, 3072},
+    {"simt_wpr4_r4_t8_k3072", launch_simt_static<Nvfp4A16SimtSchedule<16, 4, 1, 8, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 1>, 3072, 8>, 1, 8, 3072},
+    {"simt_wpr4_r4_w8_t1_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 4, 2, 8, 1, 2, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 1>, 1, 1, 3072},
+    {"simt_wpr4_r4_w8_t2_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 4, 2, 8, 2, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 2>, 1, 2, 3072},
+    {"simt_wpr4_r4_w8_t4_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 4, 2, 8, 4, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 4>, 1, 4, 3072},
+    {"simt_wpr4_r4_w8_t8_k3072", launch_simt_static<Nvfp4A16SimtSchedule<8, 4, 2, 8, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 3072, 8>, 1, 8, 3072},
+    {"simt_c2_t8_k3072", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 16, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 1>, 3072, 8>, 1, 8, 3072},
+    {"simt_c2_t8_k1536", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 16, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 1>, 1536, 8>, 1, 8, 1536},
+    {"simt_k768_r8_t2", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 8, 2, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 2>, 1, 2, 768},
+    {"simt_k768_r8_t4", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 8, 4, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 4>, 1, 4, 768},
+    {"simt_k768_r8_t8", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 8, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 8>, 1, 8, 768},
+    {"simt_k768_r4_t2", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 8, 2, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 2>, 1, 2, 768},
+    {"simt_k768_r4_t4", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 8, 4, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 4>, 1, 4, 768},
+    {"simt_k768_r4_t8", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 1, 8, 8, 1, Nvfp4SimtActivationAccess::SharedPhase, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 8>, 1, 8, 768},
+    {"simt_k768_r8_tp_t2", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 8, 2, 1, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 2>, 1, 2, 768},
+    {"simt_k768_r8_tp_t4", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 8, 4, 1, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 4>, 1, 4, 768},
+    {"simt_k768_r8_tp_t8", launch_simt_static<Nvfp4A16SimtSchedule<4, 1, 2, 8, 8, 1, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1, Nvfp4SimtBlockOrder::RowsContiguous, 2>, 768, 8>, 1, 8, 768},
+
     // Sliced-K MMA (Tokens, Warps, Stages) — includes GB10 narrow T=8 tiles & ActiveOnly / MinBlocks=3,4
+    {"sliced_t8_w2_s1", launch_sliced<Nvfp4SlicedInstance<8, 2, 1>>, 1, 8, 0},
     {"sliced_t8_w2_s2", launch_sliced<Nvfp4SlicedInstance<8, 2, 2>>, 1, 8, 0},
     {"sliced_t8_w4_s1", launch_sliced<Nvfp4SlicedInstance<8, 4, 1>>, 1, 8, 0},
     {"sliced_t8_w4_s2", launch_sliced<Nvfp4SlicedInstance<8, 4, 2>>, 1, 8, 0},
     {"sliced_t8_w8_s1", launch_sliced<Nvfp4SlicedInstance<8, 8, 1>>, 1, 8, 0},
     {"sliced_t8_w8_s2", launch_sliced<Nvfp4SlicedInstance<8, 8, 2>>, 1, 8, 0},
+    {"sliced_t8_w16_s1", launch_sliced<Nvfp4SlicedInstance<8, 16, 1>>, 1, 8, 0},
+    {"sliced_t8_w16_s2", launch_sliced<Nvfp4SlicedInstance<8, 16, 2>>, 1, 8, 0},
+    {"sliced_t16_w16_s1", launch_sliced<Nvfp4SlicedInstance<16, 16, 1>>, 1, 16, 0},
     {"sliced_t8_w4_s2_m3_act", launch_sliced<Nvfp4A16SlicedKMmaSchedule<4, 8, 3, Cache::ca, Cache::cg, Nvfp4ActivationStage::ActiveOnly, 2>>, 1, 8, 0},
     {"sliced_t8_w4_s2_m4_act", launch_sliced<Nvfp4A16SlicedKMmaSchedule<4, 8, 4, Cache::ca, Cache::cg, Nvfp4ActivationStage::ActiveOnly, 2>>, 1, 8, 0},
     {"sliced_t8_w8_s2_m2_act", launch_sliced<Nvfp4A16SlicedKMmaSchedule<8, 8, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::ActiveOnly, 2>>, 1, 8, 0},
@@ -222,10 +298,14 @@ const RouteCandidate kCandidates[] = {
     {"sliced_t64_w8_s1", launch_sliced<Nvfp4SlicedInstance<64, 8, 1>>, 1, 64, 0},
 
     // NEW GB10 32-row (RowTiles = 2) Sliced-K MMA schedules (halves activation L2 & ldmatrix traffic)
+    {"sliced_r32_t8_w2_s1", launch_sliced<Nvfp4SlicedInstance<8, 2, 1, 2>>, 1, 8, 0},
+    {"sliced_r32_t8_w2_s2", launch_sliced<Nvfp4SlicedInstance<8, 2, 2, 2>>, 1, 8, 0},
     {"sliced_r32_t8_w4_s1", launch_sliced<Nvfp4SlicedInstance<8, 4, 1, 2>>, 1, 8, 0},
     {"sliced_r32_t8_w4_s2", launch_sliced<Nvfp4SlicedInstance<8, 4, 2, 2>>, 1, 8, 0},
     {"sliced_r32_t8_w8_s1", launch_sliced<Nvfp4SlicedInstance<8, 8, 1, 2>>, 1, 8, 0},
     {"sliced_r32_t8_w8_s2", launch_sliced<Nvfp4SlicedInstance<8, 8, 2, 2>>, 1, 8, 0},
+    {"sliced_r32_t16_w2_s1", launch_sliced<Nvfp4SlicedInstance<16, 2, 1, 2>>, 1, 16, 0},
+    {"sliced_r32_t16_w2_s2", launch_sliced<Nvfp4SlicedInstance<16, 2, 2, 2>>, 1, 16, 0},
     {"sliced_r32_t16_w4_s1", launch_sliced<Nvfp4SlicedInstance<16, 4, 1, 2>>, 1, 16, 0},
     {"sliced_r32_t16_w4_s2", launch_sliced<Nvfp4SlicedInstance<16, 4, 2, 2>>, 1, 16, 0},
     {"sliced_r32_t16_w8_s1", launch_sliced<Nvfp4SlicedInstance<16, 8, 1, 2>>, 1, 16, 0},
@@ -237,9 +317,12 @@ const RouteCandidate kCandidates[] = {
 
     // Static-K mirrors of the shape tables' production instantiations (see the comment on
     // launch_sliced_static). A band may only be retuned onto a route measured here.
+    INFER_NX_SLICED_STATIC("r16_t8_w4_s1_r1", 1, 8, Nvfp4SlicedInstance<8, 4, 1>)
+    INFER_NX_SLICED_STATIC("r16_t8_w4_s2_r1", 1, 8, Nvfp4SlicedInstance<8, 4, 2>)
     INFER_NX_SLICED_STATIC("r16_t8_w8_s2", 1, 8, Nvfp4SlicedInstance<8, 8, 2, 2>)
     INFER_NX_SLICED_STATIC("r16_t8_w8_s1", 1, 8, Nvfp4SlicedInstance<8, 8, 2>)
     INFER_NX_SLICED_STATIC("r16_t8_w4_s2", 1, 8, Nvfp4SlicedInstance<8, 4, 2, 2>)
+    INFER_NX_SLICED_STATIC("r16_t16_w4_s2_r1", 1, 16, Nvfp4SlicedInstance<16, 4, 2>)
     INFER_NX_SLICED_STATIC("r16_t16_w8_s2", 1, 16, Nvfp4SlicedInstance<16, 8, 2, 2>)
     INFER_NX_SLICED_STATIC("r16_t16_w8_s1", 1, 16, Nvfp4SlicedInstance<16, 8, 2>)
     INFER_NX_SLICED_STATIC("r16_t16_w4_s2", 1, 16, Nvfp4SlicedInstance<16, 4, 2, 2>)
@@ -253,6 +336,20 @@ const RouteCandidate kCandidates[] = {
     INFER_NX_SLICED_STATIC("r32_t32_w8_s2", 1, 32, Nvfp4SlicedInstance<32, 8, 2, 2>)
     INFER_NX_SLICED_STATIC("r32_t48_w4_s2", 1, 48, Nvfp4SlicedInstance<48, 4, 2, 2>)
     INFER_NX_SLICED_STATIC("r32_t64_w4_s2", 1, 64, Nvfp4SlicedInstance<64, 4, 2, 2>)
+    INFER_NX_SLICED_STATIC_W16("r16_t8_w16_s1", 1, 8, Nvfp4SlicedInstance<8, 16, 1>)
+    INFER_NX_SLICED_STATIC_W16("r16_t8_w16_s2", 1, 8, Nvfp4SlicedInstance<8, 16, 2>)
+    INFER_NX_SLICED_STATIC_W16("r16_t16_w16_s1", 1, 16, Nvfp4SlicedInstance<16, 16, 1>)
+    INFER_NX_SLICED_STATIC_K768("r16_t8_w2_s2", 1, 8, Nvfp4SlicedInstance<8, 2, 2>)
+    INFER_NX_SLICED_STATIC_K768("r16_t8_w4_s1", 1, 8, Nvfp4SlicedInstance<8, 4, 1>)
+    INFER_NX_SLICED_STATIC_K768("r16_t8_w4_s2", 1, 8, Nvfp4SlicedInstance<8, 4, 2>)
+    INFER_NX_SLICED_STATIC_K768("r32_t8_w4_s1", 1, 8, Nvfp4SlicedInstance<8, 4, 1, 2>)
+    INFER_NX_SLICED_STATIC_K768("r32_t8_w4_s2", 1, 8, Nvfp4SlicedInstance<8, 4, 2, 2>)
+    INFER_NX_SLICED_STATIC_K768("r16_t16_w2_s2", 1, 16, Nvfp4SlicedInstance<16, 2, 2>)
+    INFER_NX_SLICED_STATIC_K768("r16_t16_w4_s2", 1, 16, Nvfp4SlicedInstance<16, 4, 2>)
+    INFER_NX_SLICED_STATIC_K768("r32_t16_w4_s1", 1, 16, Nvfp4SlicedInstance<16, 4, 1, 2>)
+    INFER_NX_SLICED_STATIC_K768("r32_t16_w4_s2", 1, 16, Nvfp4SlicedInstance<16, 4, 2, 2>)
+    INFER_NX_SLICED_STATIC_K768("r32_t24_w4_s1", 1, 24, Nvfp4SlicedInstance<24, 4, 1, 2>)
+    INFER_NX_SLICED_STATIC_K768("r32_t32_w4_s1", 1, 32, Nvfp4SlicedInstance<32, 4, 1, 2>)
 
     // GB10 2026-11-01 (T2): the wide-token RowTiles=1 sliced-K forms the task asks for at
     // T = 33..64. Both measure 2..3x behind the shipped MMA band (activation staging forces
@@ -279,9 +376,39 @@ const RouteCandidate kCandidates[] = {
     INFER_NX_GEMV_STATIC("r8_direct_m4", 1, 1,
                          Nvfp4A16GemvSchedule<4, 2, 16, 4, Nvfp4ScaleAccess::Direct,
                                               Nvfp4CodeCache::Default, 4>)
+    INFER_NX_GEMV_STATIC("r8_staged", 1, 1,
+                         Nvfp4A16GemvSchedule<8, 1, 16, 4, Nvfp4ScaleAccess::StagedRaw,
+                                              Nvfp4CodeCache::Default, 2>)
+    INFER_NX_GEMV_STATIC("r4_staged", 1, 1,
+                         Nvfp4A16GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::StagedRaw,
+                                              Nvfp4CodeCache::Default, 2>)
     INFER_NX_GEMV_STATIC("r4_direct_m4", 1, 1,
                          Nvfp4A16GemvSchedule<2, 2, 16, 4, Nvfp4ScaleAccess::Direct,
                                               Nvfp4CodeCache::Default, 4>)
+    INFER_NX_GEMV_STATIC("r4_w4_direct_m4", 1, 1,
+                         Nvfp4A16GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::Direct,
+                                              Nvfp4CodeCache::Default, 4>)
+    INFER_NX_GEMV_STATIC("r4_w4_staged_m4", 1, 1,
+                         Nvfp4A16GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::StagedRaw,
+                                              Nvfp4CodeCache::Default, 4>)
+    INFER_NX_GEMV_STATIC_K768("r16_v8_staged", 1, 1,
+                              Nvfp4A16GemvSchedule<8, 2, 8, 4, Nvfp4ScaleAccess::StagedRaw,
+                                                   Nvfp4CodeCache::Default, 2>)
+    INFER_NX_GEMV_STATIC_K768("r16_v8_direct", 1, 1,
+                              Nvfp4A16GemvSchedule<8, 2, 8, 4, Nvfp4ScaleAccess::Direct,
+                                                   Nvfp4CodeCache::Default, 2>)
+    INFER_NX_GEMV_STATIC_K768("r8_v8_staged", 1, 1,
+                              Nvfp4A16GemvSchedule<8, 1, 8, 4, Nvfp4ScaleAccess::StagedRaw,
+                                                   Nvfp4CodeCache::Default, 2>)
+    INFER_NX_GEMV_STATIC_K768("r8_v8_direct_m4", 1, 1,
+                              Nvfp4A16GemvSchedule<4, 2, 8, 4, Nvfp4ScaleAccess::Direct,
+                                                   Nvfp4CodeCache::Default, 4>)
+    INFER_NX_GEMV_STATIC_K768("r4_v8_staged", 1, 1,
+                              Nvfp4A16GemvSchedule<4, 1, 8, 4, Nvfp4ScaleAccess::StagedRaw,
+                                                   Nvfp4CodeCache::Default, 2>)
+    INFER_NX_GEMV_STATIC_K768("r4_v8_direct_m4", 1, 1,
+                              Nvfp4A16GemvSchedule<4, 1, 8, 4, Nvfp4ScaleAccess::Direct,
+                                                   Nvfp4CodeCache::Default, 4>)
 
 
     // Full MMA (including new small/high-occupancy GB10 tiles)

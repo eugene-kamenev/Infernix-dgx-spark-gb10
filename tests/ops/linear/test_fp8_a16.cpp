@@ -77,23 +77,27 @@ int run_fp8_a16() {
             {t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant});
     failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
                           {248320, 5120, 823U, Comparison::Sampled, true, vocabulary_invocations});
+    failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
+                          {262144, 3072, 824U, Comparison::Sampled, true, vocabulary_invocations});
     constexpr std::array vocabulary_policies{
         ops::LinearPolicy::A16Only,
         ops::LinearPolicy::AllowA8,
         ops::LinearPolicy::AllowA4,
         ops::LinearPolicy::A16ColumnInvariant,
     };
-    for (const ops::LinearPolicy policy : vocabulary_policies) {
-        try {
-            const std::size_t capacity = ops::linear_workspace_capacity_bytes(
-                QType::FP8_E4M3FN_ROW_BF16, 248320, 5120, policy, 1, 2048);
-            if (capacity != 0) {
-                std::cerr << "FP8 vocabulary A16 route reported nonzero workspace\n";
+    for (const auto& [vn, vk] : {std::pair{248320, 5120}, std::pair{262144, 3072}}) {
+        for (const ops::LinearPolicy policy : vocabulary_policies) {
+            try {
+                const std::size_t capacity = ops::linear_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, vn, vk, policy, 1, 2048);
+                if (capacity != 0) {
+                    std::cerr << "FP8 vocabulary A16 route reported nonzero workspace\n";
+                    ++failures;
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "FP8 vocabulary policy was rejected: " << error.what() << '\n';
                 ++failures;
             }
-        } catch (const std::exception& error) {
-            std::cerr << "FP8 vocabulary policy was rejected: " << error.what() << '\n';
-            ++failures;
         }
     }
     const auto residual6144_invocations = a16_capacity_calls();
@@ -128,9 +132,9 @@ int run_fp8_a16() {
     invalid.payload_bytes = invalid.payload_bytes - 1;
     expect_invalid("payload bound", invalid);
     for (auto [n, k] : {std::pair{14336, 5120}, std::pair{16384, 5120}, std::pair{34816, 5120},
-                        std::pair{248320, 5120}, std::pair{5120, 6144}, std::pair{5120, 17408},
-                        std::pair{16384, 2560}, std::pair{13312, 2560}, std::pair{2560, 6144},
-                        std::pair{1280, 2560}, std::pair{2560, 640}}) {
+                        std::pair{248320, 5120}, std::pair{262144, 3072}, std::pair{5120, 6144},
+                        std::pair{5120, 17408}, std::pair{16384, 2560}, std::pair{13312, 2560},
+                        std::pair{2560, 6144}, std::pair{1280, 2560}, std::pair{2560, 640}}) {
         failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, n, k);
     }
     return failures;

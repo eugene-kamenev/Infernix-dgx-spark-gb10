@@ -122,11 +122,11 @@ struct ContextAttentionExecutionEnvelope {
 /**
  * Dense, non-causal single-segment attention.
  *
- * The registered profile is D=72, Hq=Hkv=16, scale=1/sqrt(72). q/k/v are BF16 [72,16,T]
- * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
- * BF16 [72,16,T]. Every query attends all T keys. q/k/v/out are mutually non-overlapping, inputs
- * are unchanged, out is completely overwritten, and the Op has no persistent state side effect.
- * The single segment needs no transient workspace.
+ * The registered profiles are D=64, D=72, and D=128 with Hq=Hkv=16 and scale=1/sqrt(D). q/k/v are
+ * BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be padded. out
+ * is contiguous BF16 [D,16,T]. Every query attends all T keys. q/k/v/out are mutually
+ * non-overlapping, inputs are unchanged, out is completely overwritten, and the Op has no
+ * persistent state side effect. The single segment needs no transient workspace.
  */
 void softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                        AttentionHeadGeometry geometry, float scale, WorkspaceArena& workspace,

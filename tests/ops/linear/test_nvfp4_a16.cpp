@@ -76,6 +76,25 @@ int run_nvfp4_a16() {
                           {2048, 512, 763U, Comparison::Sampled, true, decode_invocations});
     failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
                           {10240, 2048, 764U, Comparison::Sampled, true, decode_invocations});
+    // NemoChonk (Mistral 5 Nano) per-shape GB10 autotuned NVFP4 shapes: cover decode (T=1..8),
+    // verify/sliced-K (12, 16, 24, 32), and MMA prefill bands (48..512) against the FP64 oracle.
+    std::vector<Invocation> nemochonk_invocations;
+    for (int t = 1; t <= 8; ++t) nemochonk_invocations.push_back({t});
+    for (int t : {12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512}) {
+        nemochonk_invocations.push_back({t});
+    }
+    nemochonk_invocations.push_back({1, CallForm::A16Convenience});
+    nemochonk_invocations.push_back({4, CallForm::Policy, ops::LinearPolicy::A16Only, true});
+    nemochonk_invocations.push_back({16, CallForm::Policy, ops::LinearPolicy::A16Only, true});
+    std::uint32_t nc_seed = 780U;
+    for (auto [n, k] : {std::pair{256, 3072}, std::pair{512, 3072}, std::pair{768, 3072},
+                        std::pair{3072, 768}, std::pair{1536, 3072}, std::pair{3072, 1536},
+                        std::pair{3072, 3072}, std::pair{4096, 3072}, std::pair{4608, 3072},
+                        std::pair{9216, 3072}, std::pair{12288, 3072}, std::pair{3072, 4096},
+                        std::pair{3072, 6144}, std::pair{3072, 12288}}) {
+        failures += run_shape("NVFP4_A16 NemoChonk", ActivationCompute::A16, make_nvfp4_weight,
+                              {n, k, nc_seed++, Comparison::Sampled, true, nemochonk_invocations});
+    }
     const std::vector<Invocation> rht16_a16_invocations{
         {1, CallForm::Policy, ops::LinearPolicy::A16Only},
         {2, CallForm::Policy, ops::LinearPolicy::A16Only},
@@ -99,7 +118,12 @@ int run_nvfp4_a16() {
                         std::pair{128, 2560}, std::pair{10240, 2560}, std::pair{2560, 2560},
                         std::pair{1280, 2560}, std::pair{2560, 640}, std::pair{12288, 2048},
                         std::pair{2048, 4096}, std::pair{9856, 2048}, std::pair{1024, 2048},
-                        std::pair{2048, 512}, std::pair{10240, 2048}}) {
+                        std::pair{2048, 512}, std::pair{10240, 2048}, std::pair{256, 3072},
+                        std::pair{512, 3072}, std::pair{768, 3072}, std::pair{3072, 768},
+                        std::pair{1536, 3072}, std::pair{3072, 1536}, std::pair{3072, 3072},
+                        std::pair{4096, 3072}, std::pair{4608, 3072}, std::pair{9216, 3072},
+                        std::pair{12288, 3072}, std::pair{3072, 4096}, std::pair{3072, 6144},
+                        std::pair{3072, 12288}}) {
         failures += verify_workspace_envelopes(QType::NVFP4, n, k);
     }
     return failures;

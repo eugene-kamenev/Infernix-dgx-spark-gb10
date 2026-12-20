@@ -249,7 +249,8 @@ std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prom
 // Where row `row` of `rows` concurrent requests starts in the corpus: its own equal share when distinct
 // (BenchOptions::distinct_rows), else the corpus's start.
 std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::uint32_t rows, bool distinct);
-std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
+std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative,
+                             std::string_view architecture = {});
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative);
 

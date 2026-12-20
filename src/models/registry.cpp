@@ -18,6 +18,9 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "Inkling2LoopForCausalLM" && model_type == "inkling2_loop_text") {
         return Architecture::Inkling2Loop;
     }
+    if (architecture == "NemoChonkForCausalLM" && model_type == "nemochonk_text") {
+        return Architecture::NemoChonk;
+    }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));
 }
@@ -32,6 +35,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen4ExpForCausalLM";
     case Architecture::Inkling2Loop:
         return "Inkling2LoopForCausalLM";
+    case Architecture::NemoChonk:
+        return "NemoChonkForCausalLM";
     }
     return {};
 }

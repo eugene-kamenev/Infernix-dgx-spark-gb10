@@ -1,0 +1,953 @@
+{
+ "source": "mistral-common InstructTokenizerV15.encode_chat_completion",
+ "cases": [
+  {
+   "name": "simple_user",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "system_user",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be nice."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "ids": [
+    1,
+    17,
+    5123,
+    26666,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "two_system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "S1"
+    },
+    {
+     "role": "system",
+     "content": "S2"
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "ids": [
+    1,
+    17,
+    1083,
+    1049,
+    18,
+    17,
+    1083,
+    1050,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "multi_turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello there"
+    },
+    {
+     "role": "user",
+     "content": "Bye"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4,
+    21424,
+    3223,
+    2,
+    3,
+    1066,
+    3467,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_history_kept",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Q1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1",
+     "reasoning_content": "some thought"
+    },
+    {
+     "role": "user",
+     "content": "Q2"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    1049,
+    4,
+    34,
+    40250,
+    13145,
+    35,
+    1065,
+    1049,
+    2,
+    3,
+    1081,
+    1050,
+    4
+   ]
+  },
+  {
+   "name": "tools",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "w",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather?"
+    }
+   ],
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    1119,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    45333,
+    1063,
+    4
+   ]
+  },
+  {
+   "name": "tools_effort_max",
+   "reasoning_effort": "max",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "description": "d",
+      "parameters": {}
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "assistant",
+     "content": "m"
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "ids": [
+    1,
+    17,
+    1083,
+    18,
+    1109,
+    2,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1102,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    1100,
+    1588,
+    1418,
+    27766,
+    1557,
+    1426,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "name": "tool_calls_and_results",
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "abc123456",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "abc123456",
+     "content": "{\"temp\": 20}"
+    },
+    {
+     "role": "user",
+     "content": "thanks"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    45333,
+    1063,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2,
+    7,
+    3745,
+    10338,
+    1557,
+    1032,
+    1806,
+    1125,
+    8,
+    3,
+    167390,
+    4
+   ]
+  },
+  {
+   "name": "tool_calls_out_of_order",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "g",
+        "arguments": "{\"x\": 1}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "B"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "A"
+    },
+    {
+     "role": "user",
+     "content": "r"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    9,
+    1102,
+    32,
+    25742,
+    9,
+    1103,
+    32,
+    3745,
+    1120,
+    1557,
+    1032,
+    1049,
+    1125,
+    2,
+    7,
+    1065,
+    8,
+    7,
+    1066,
+    8,
+    3,
+    1114,
+    4
+   ]
+  },
+  {
+   "name": "tool_call_arguments_normalized",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": "{ \"x\" :  1 }"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "  raw  "
+    },
+    {
+     "role": "user",
+     "content": "r"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    9,
+    1102,
+    32,
+    3745,
+    1120,
+    1557,
+    1032,
+    1049,
+    1125,
+    2,
+    7,
+    1032,
+    20416,
+    1256,
+    8,
+    3,
+    1114,
+    4
+   ]
+  },
+  {
+   "name": "reasoning_then_tools_kept",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": "T",
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "ok"
+    },
+    {
+     "role": "user",
+     "content": "r"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    34,
+    1084,
+    35,
+    9,
+    1102,
+    32,
+    25742,
+    2,
+    7,
+    1755,
+    8,
+    3,
+    1114,
+    4
+   ]
+  },
+  {
+   "name": "consecutive_users",
+   "messages": [
+    {
+     "role": "user",
+     "content": "A"
+    },
+    {
+     "role": "user",
+     "content": "B"
+    },
+    {
+     "role": "user",
+     "content": "C"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1065,
+    1266,
+    1066,
+    1266,
+    1067,
+    4
+   ]
+  },
+  {
+   "name": "multi_text_chunks",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "A"
+      },
+      {
+       "type": "text",
+       "text": "B"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "C"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    5206,
+    1266,
+    1067,
+    4
+   ]
+  },
+  {
+   "name": "assistant_first",
+   "messages": [
+    {
+     "role": "assistant",
+     "content": "A"
+    },
+    {
+     "role": "user",
+     "content": "Q"
+    }
+   ],
+   "ids": [
+    1,
+    1065,
+    2,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1081,
+    4
+   ]
+  },
+  {
+   "name": "assistant_merge_think_kept",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": "A",
+     "reasoning_content": "T1"
+    },
+    {
+     "role": "assistant",
+     "content": "B",
+     "reasoning_content": "T2"
+    },
+    {
+     "role": "user",
+     "content": "r"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    34,
+    1084,
+    1049,
+    35,
+    1065,
+    34,
+    1084,
+    1050,
+    35,
+    1066,
+    2,
+    3,
+    1114,
+    4
+   ]
+  },
+  {
+   "name": "effort_low",
+   "reasoning_effort": "low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "effort_max",
+   "reasoning_effort": "max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    25415,
+    4
+   ]
+  },
+  {
+   "name": "system_only",
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    }
+   ],
+   "ids": [
+    1,
+    17,
+    1083,
+    18
+   ]
+  },
+  {
+   "name": "unicode_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Caffè ☕ 日本語"
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1067,
+    8252,
+    1796,
+    21274,
+    1149,
+    72127,
+    54456,
+    4
+   ]
+  }
+ ]
+}

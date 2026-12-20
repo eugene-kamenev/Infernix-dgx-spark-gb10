@@ -630,6 +630,66 @@ int run_new_bf16_geometry(const Geometry& shape) {
     return failures;
 }
 
+// NemoChonk non-32-aligned BF16 projections (w_decay N=24, w_beta N=72, weights_proj N=4; K=3072)
+// routed onto bf16_general_tc_gemm_kernel at T > 8, checked against FP64 for both BF16 & FP32 out.
+int run_bf16_general_tc_non32() {
+    int failures = 0;
+    constexpr std::int32_t kK = 3072;
+    for (const std::int32_t n : {4, 24, 72}) {
+        DeviceWeight dw(make_patterned(n, kK, static_cast<std::uint32_t>(700 + n)));
+        const HostWeight& host = dw.host;
+        for (const std::int32_t tokens : {64, 131}) {
+            std::vector<std::uint16_t> act_bits = make_activation_bits(kK, tokens);
+            std::vector<float> act              = materialize(act_bits);
+            DeviceBuffer d_x                    = to_device(act_bits);
+            GuardedDeviceBuffer g_bf16(static_cast<std::size_t>(n) * tokens * sizeof(std::uint16_t));
+            GuardedDeviceBuffer g_f32(static_cast<std::size_t>(n) * tokens * sizeof(float));
+            g_bf16.fill(0xff);
+            g_f32.fill(0xff);
+            Tensor x(d_x.p, DType::BF16, {kK, tokens});
+            Tensor out_bf16(g_bf16.data(), DType::BF16, {n, tokens});
+            Tensor out_f32(g_f32.data(), DType::FP32, {n, tokens});
+            ops::linear(x, dw.view(), out_bf16, nullptr);
+            ops::linear(x, dw.view(), out_f32, nullptr);
+            cuda_synchronize();
+
+            const std::string tag =
+                "BF16_TC_NON32 [" + std::to_string(n) + "," + std::to_string(kK) + "] T=" +
+                std::to_string(tokens);
+            failures += g_bf16.verify_guards(tag + " bf16");
+            failures += g_f32.verify_guards(tag + " fp32");
+
+            const auto got_bf16 =
+                from_device<std::uint16_t>(g_bf16.data(), static_cast<std::size_t>(n) * tokens);
+            const auto got_f32 =
+                from_device<float>(g_f32.data(), static_cast<std::size_t>(n) * tokens);
+            double se_bf = 0.0, se_f32 = 0.0, sr = 0.0;
+            for (std::int32_t t = 0; t < tokens; ++t) {
+                const auto col = std::span<const float>(act).subspan(
+                    static_cast<std::size_t>(t) * kK, static_cast<std::size_t>(kK));
+                for (std::int32_t r = 0; r < n; ++r) {
+                    const double ref = dot_fp64(host, r, col);
+                    const std::size_t idx = static_cast<std::size_t>(t) * n + r;
+                    const double db = static_cast<double>(bf16_to_f32(got_bf16[idx])) - ref;
+                    const double df = static_cast<double>(got_f32[idx]) - ref;
+                    se_bf += db * db;
+                    se_f32 += df * df;
+                    sr += ref * ref;
+                }
+            }
+            const double rms_bf  = std::sqrt(se_bf / std::max(sr, 1e-30));
+            const double rms_f32 = std::sqrt(se_f32 / std::max(sr, 1e-30));
+            if (!std::isfinite(rms_bf) || !std::isfinite(rms_f32) || rms_bf > 5.0e-3 ||
+                rms_f32 > 1.0e-4) {
+                std::cerr << tag << " FAIL: bf16_rel_rms=" << rms_bf << " f32_rel_rms=" << rms_f32
+                          << '\n';
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int run_new_bf16(int selected_n = 0, int selected_k = 0) {
     int failures = 0;
     bool found   = selected_n == 0;
@@ -638,6 +698,7 @@ int run_new_bf16(int selected_n = 0, int selected_k = 0) {
         found = true;
         failures += run_new_bf16_geometry(shape);
     }
+    if (selected_n == 0) { failures += run_bf16_general_tc_non32(); }
     if (!found) throw std::invalid_argument("BF16 test: unknown geometry");
     return failures;
 }

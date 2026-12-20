@@ -70,6 +70,20 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
         });
         return;
     }
+    if ((out.dtype == DType::BF16 || out.dtype == DType::FP32) && N > 0 && K > 0 && (K % 16) == 0 &&
+        reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
+        reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) {
+        const dim3 grid(static_cast<unsigned>((N + 31) / 32), static_cast<unsigned>((T + 63) / 64));
+        const auto* xs = static_cast<const __nv_bfloat16*>(x.data);
+        const auto* ws = static_cast<const __nv_bfloat16*>(weight.qdata);
+        if (out.dtype == DType::FP32) {
+            bf16_general_tc_gemm_kernel<<<grid, 256, 0, stream>>>(xs, ws, static_cast<float*>(out.data), N, K, T);
+        } else {
+            bf16_general_tc_gemm_kernel<<<grid, 256, 0, stream>>>(xs, ws, static_cast<__nv_bfloat16*>(out.data), N, K, T);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const dim3 grid(static_cast<unsigned>((N + kTileN - 1) / kTileN),
                     static_cast<unsigned>((T + kTileT - 1) / kTileT));
     const auto* xs = static_cast<const __nv_bfloat16*>(x.data);

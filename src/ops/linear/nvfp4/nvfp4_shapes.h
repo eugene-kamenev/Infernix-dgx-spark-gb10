@@ -67,6 +67,22 @@ extern const Nvfp4LinearShape kNvfp4N9856K2048;
 extern const Nvfp4LinearShape kNvfp4N1024K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K512;
 extern const Nvfp4LinearShape kNvfp4N10240K2048;
+// Qwen4 companion NVFP4 shapes (A16Only).
+// NemoChonk (Mistral 5 Nano) trunk shapes (A16Only).
+extern const Nvfp4LinearShape kNvfp4N3072K3072;
+extern const Nvfp4LinearShape kNvfp4N9216K3072;
+extern const Nvfp4LinearShape kNvfp4N4608K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K1536;
+extern const Nvfp4LinearShape kNvfp4N1536K3072;
+extern const Nvfp4LinearShape kNvfp4N4096K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K4096;
+extern const Nvfp4LinearShape kNvfp4N256K3072;
+extern const Nvfp4LinearShape kNvfp4N512K3072;
+extern const Nvfp4LinearShape kNvfp4N768K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K768;
+extern const Nvfp4LinearShape kNvfp4N12288K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K12288;
+extern const Nvfp4LinearShape kNvfp4N3072K6144;
 // Qwen4-35B-A3B [12288,2048] GDN projection: split rows [0,8192) -> qkv [8192,T], [8192,12288) -> z [4096,T].
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                      cudaStream_t stream,

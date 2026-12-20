@@ -939,7 +939,13 @@ std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::
     return distinct && rows > 1 ? static_cast<std::size_t>(row) * (corpus_tokens / rows) : 0;
 }
 
-std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative) {
+std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative,
+                             std::string_view architecture) {
+    // NemoChonk's MTP route drafts and verifies eagerly; its target decode graph only serves the
+    // non-speculative one-token route (and graph priming), not MTP rounds.
+    if (architecture == "NemoChonkForCausalLM" && speculative.backend == SpeculativeBackend::Mtp) {
+        return "mtp_eager";
+    }
     const std::string execution = use_cuda_graph ? "cuda_graph" : "eager";
     return speculative.backend == SpeculativeBackend::None
                ? execution
@@ -1110,7 +1116,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " ngram_min_match=" << env.speculative.ngram_min_match
         << " spec_min_p=" << product::draft_min_p_text(env.speculative)
         << " proposal_head=" << proposal_head_name(env.speculative.proposal_head)
-        << " decode_path=" << decode_path_name(env.use_cuda_graph, env.speculative)
+        << " decode_path=" << decode_path_name(env.use_cuda_graph, env.speculative, env.load.architecture)
         << " graph_prime="
         << (env.decode_graph_primed
                 ? std::to_string(env.decode_graph_prime_output_tokens) + " outputs"
@@ -1273,7 +1279,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"proposal_head\": \"" << proposal_head_name(env.speculative.proposal_head)
         << "\",\n"
         << "    \"use_cuda_graph\": " << (env.use_cuda_graph ? "true" : "false") << ",\n"
-        << "    \"decode_path\": \"" << decode_path_name(env.use_cuda_graph, env.speculative)
+        << "    \"decode_path\": \"" << decode_path_name(env.use_cuda_graph, env.speculative, env.load.architecture)
         << "\",\n"
         << "    \"decode_graph_prime\": {\"primed\": "
         << (env.decode_graph_primed ? "true" : "false")
@@ -1418,7 +1424,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
             << env.speculative.ngram_min_match << ','
             << (env.speculative.draft_min_p ? product::draft_min_p_text(env.speculative) : "") << ','
             << proposal_head_name(env.speculative.proposal_head) << ','
-            << decode_path_name(env.use_cuda_graph, env.speculative) << ','
+            << decode_path_name(env.use_cuda_graph, env.speculative, env.load.architecture) << ','
             << kv_cache_name(env.kv_cache) << ',' << product::logits_dtype_name(env.logits_dtype) << ','
             << env.memory.kv_payload_bytes << ','
             << env.load.host_to_device_bytes << ',' << env.memory.weights.capacity_bytes << ','

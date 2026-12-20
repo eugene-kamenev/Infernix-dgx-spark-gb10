@@ -18,7 +18,12 @@ const std::array kShapes{&kNvfp4N14336K5120, &kNvfp4N16384K5120, &kNvfp4N34816K5
                          &kNvfp4N128K2560, &kNvfp4N10240K2560, &kNvfp4N2560K2560,
                          &kNvfp4N1280K2560, &kNvfp4N2560K640, &kNvfp4N13824K2304, &kNvfp4N2304K6912,
                          &kNvfp4N12288K2048, &kNvfp4N2048K4096, &kNvfp4N9856K2048, &kNvfp4N1024K2048,
-                         &kNvfp4N2048K512, &kNvfp4N10240K2048};
+                         &kNvfp4N2048K512, &kNvfp4N10240K2048,
+                         &kNvfp4N3072K3072, &kNvfp4N9216K3072, &kNvfp4N4608K3072,
+                         &kNvfp4N3072K1536, &kNvfp4N1536K3072, &kNvfp4N4096K3072,
+                         &kNvfp4N3072K4096, &kNvfp4N256K3072, &kNvfp4N512K3072,
+                         &kNvfp4N768K3072, &kNvfp4N3072K768, &kNvfp4N12288K3072,
+                         &kNvfp4N3072K12288, &kNvfp4N3072K6144};
 
 const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPolicy policy) {
     if (!valid_linear_policy(policy) || column_invariant(policy))
@@ -71,11 +76,11 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
         if (workspace == nullptr)
             throw std::invalid_argument("nvfp4 A4 pair linear requires caller workspace");
         auto scope = workspace->scope();
-        const bool k_tma_ok = weight.k == 512 || weight.k == 2048 || weight.k == 2560 ||
+        const bool k_tma_ok = weight.k == 512 || weight.k == 768 || weight.k == 1536 ||
+                              weight.k == 2048 || weight.k == 2560 || weight.k == 3072 ||
                               weight.k == 4096 || weight.k == 5120 || weight.k == 6144 ||
-                              weight.k == 17408;
-        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 256 && k_tma_ok &&
-            weight.input_scale_divisor > 0.0F && std::isfinite(weight.input_scale_divisor)) {
+                              weight.k == 12288 || weight.k == 17408;
+        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 256 && k_tma_ok) {
             const bool narrow = nvfp4_a4_prefer_narrow_token_tile(weight.n, weight.k, x.ne[1]);
             const Nvfp4ScaleLayout layout =
                 narrow ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;
