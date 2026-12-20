@@ -113,6 +113,8 @@ struct ServeOptions {
     std::optional<bool> preserve_thinking;
     // Recover complete Qwen calls with malformed wrapper/suffix output (opt-in; strict by default).
     bool tolerant_tool_calls = false;
+    // --ban-cjk: EngineOptions::ban_cjk.
+    bool ban_cjk = false;
     // --restore-tool-reasoning: a Chat Completions assistant turn whose client dropped the reasoning of a
     // tool-calling response this server produced gets it back (serve/reasoning_store.h), so a tool loop's
     // history renders as generated and keeps its prefix-cache match. Off by default: it changes the

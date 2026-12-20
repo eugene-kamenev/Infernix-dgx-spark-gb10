@@ -308,6 +308,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                   "--a8-activations)");
     refuse_option(!options.fast_path_exclusions.empty(), "--no-fast-path",
                   "leaves out a registered fast path; Inkling 2 registers none");
+    refuse_option(options.ban_cjk, "--ban-cjk", "bans token classes in the Qwen4Exp sampler; Inkling 2's sampler has no such mask");
     refuse_option(options.expert_tail_skip != 0, "--expert-tail-skip", kResidentExperts);
     refuse_option(options.expert_ram_bytes.has_value(), "--expert-ram-mib", kResidentExperts);
     refuse_option(options.expert_ram_layout.has_value(), "--expert-ram-layout", kResidentExperts);

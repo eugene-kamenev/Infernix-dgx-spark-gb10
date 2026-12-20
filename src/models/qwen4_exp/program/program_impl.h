@@ -26,6 +26,7 @@
 #include "models/qwen4_exp/execution/dflash2.h"
 #include "models/qwen4_exp/execution/forward.h"
 #include "runtime/speculative/draft_length.h"
+#include "text/script_ban.h"
 #include "runtime/speculative/gamma_downshift.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
@@ -989,7 +990,8 @@ public:
                (static_cast<std::size_t>(c.ple.ngram.ngram_size) + 2ULL * heads) * sizeof(std::uint64_t) +
                (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
                (o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) + constraint_bytes(lanes, W) +
-               grammar_mask_bytes(d.token_domain, lanes, W) + dry_bytes(d.token_domain, lanes) +
+               grammar_mask_bytes(d.token_domain, lanes, W) + (o.ban_cjk ? ban_mask_bytes(d.token_domain) : 0) +
+               dry_bytes(d.token_domain, lanes) +
                d.score_residuals + d.score_logits + d.score_logits16 +
                d.score_io;
         b.residency            = ExpertResidency::table_bytes(expert_layout(c), d.columns);
@@ -1374,6 +1376,7 @@ public:
         constraint_pinned_ = PinnedHostBuffer(constraint_bytes(lanes, max_width_));
         allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
         grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
+        if (options_.ban_cjk) { allocate(ban_masks_, ban_mask_bytes(token_domain_), allocated); }
         dry_stride_   = dry_stride(token_domain_);
         allocate(dry_list_, dry_bytes(token_domain_, lanes), allocated);
         dry_host_ = PinnedHostBuffer(dry_bytes(token_domain_, lanes));
@@ -5992,6 +5995,8 @@ private:
         // draft the exact head would reject, and multi-column speculative verification is faster through
         // the exact single-pass Q8 LM head than the multi-pass tiered screen.
         if (screened_verify_exact_ && columns > 1) { return false; }
+        // The compact screened candidates are scored before any mask applies.
+        if (options_.ban_cjk) { return false; }
         constexpr std::int32_t kMaxRescored = ops::ScreenedHeadPolicy{}.rescored;
         for (std::size_t b = 0; b < lanes.size(); ++b) {
             const Lane& lane              = lanes_[lanes[b]];
@@ -9029,11 +9034,49 @@ private:
         return 4ULL * ((static_cast<std::size_t>(token_domain) + 31) / 32) * static_cast<std::size_t>(width) *
                static_cast<std::size_t>(lanes);
     }
-    // Row `row`'s masks for positions 0..drafts.size(), uploaded; an empty mask when the row is
-    // unconstrained. Records which positions are dead ends (no legal token).
+    // --ban-cjk: one packed vocabulary mask (bit set = the token may be drawn) that every position of every
+    // unconstrained row samples under. Built from the tokenizer on first use and uploaded once; its stride is
+    // 0, so the verification kernels read the same words at every column.
+    static std::size_t ban_mask_bytes(std::int32_t token_domain) noexcept {
+        return 4ULL * ((static_cast<std::size_t>(token_domain) + 31) / 32);
+    }
+    void ensure_ban_mask() {
+        if (ban_ready_) { return; }
+        const auto& tokenizer = parameters_.model.resources().tokenizer;
+        if (!tokenizer) { throw std::logic_error("Qwen4Exp: --ban-cjk needs the artifact's tokenizer"); }
+        const std::size_t words = (static_cast<std::size_t>(token_domain_) + 31) / 32;
+        ban_host_               = PinnedHostBuffer(4ULL * words);
+        auto* host              = static_cast<std::uint32_t*>(ban_host_.data());
+        std::fill(host, host + words, ~std::uint32_t{0});
+        std::size_t banned = 0;
+        for (std::int32_t id = 0; id < token_domain_; ++id) {
+            std::string_view bytes;
+            try {
+                bytes = tokenizer->decode_token_bytes(id);
+            } catch (const std::exception&) {
+                continue; // an id beyond the tokenizer's vocabulary: padding, nothing to ban
+            }
+            if (text::is_cjk_token_bytes(bytes)) {
+                host[static_cast<std::size_t>(id) >> 5] &= ~(std::uint32_t{1} << (static_cast<std::uint32_t>(id) & 31U));
+                ++banned;
+            }
+        }
+        upload_pinned(ban_masks_.p, host, 4ULL * words, device_.stream);
+        diagnostic("--ban-cjk: " + std::to_string(banned) + " of " + std::to_string(token_domain_) +
+                       " tokens start a CJK, kana, hangul or fullwidth character and are never drawn",
+                   DiagnosticLevel::Info);
+        ban_ready_ = true;
+    }
+    ops::SamplingMask ban_mask() {
+        if (!options_.ban_cjk) { return {}; }
+        ensure_ban_mask();
+        return {static_cast<const std::uint32_t*>(ban_masks_.p), 0};
+    }
+    // Row `row`'s masks for positions 0..drafts.size(), uploaded; the --ban-cjk mask (or none) when the row
+    // is unconstrained. Records which positions are dead ends (no legal token).
     ops::SamplingMask grammar_mask(std::size_t row, std::span<const TokenId> drafts) {
         grammar_dead_[row] = 0;
-        if (grammar_ == nullptr || !grammar_->constrained(row)) { return {}; }
+        if (grammar_ == nullptr || !grammar_->constrained(row)) { return ban_mask(); }
         if (drafts.size() + 1 > static_cast<std::size_t>(max_width_)) {
             throw std::logic_error("Qwen4Exp: a constrained row verifies more positions than its mask holds");
         }
@@ -9042,6 +9085,19 @@ private:
         std::span<std::uint32_t> host(static_cast<std::uint32_t*>(grammar_host_.data()) + offset,
                                       (drafts.size() + 1) * words);
         grammar_dead_[row] = grammar_->fill(row, drafts, host);
+        if (options_.ban_cjk) {
+            // A constrained row keeps the ban: AND it into each position; a position left with no legal token is a dead end.
+            ensure_ban_mask();
+            const auto* ban = static_cast<const std::uint32_t*>(ban_host_.data());
+            for (std::size_t position = 0; position <= drafts.size(); ++position) {
+                std::uint32_t any = 0;
+                for (std::size_t word = 0; word < words; ++word) {
+                    host[position * words + word] &= ban[word];
+                    any |= host[position * words + word];
+                }
+                if (any == 0 && position < 64) { grammar_dead_[row] |= std::uint64_t{1} << position; }
+            }
+        }
         auto* device_words = static_cast<std::uint32_t*>(grammar_masks_.p) + offset;
         // Read through the host mapping: a copy-engine copy would wait behind expert promotions.
         upload_pinned(device_words, host.data(), host.size_bytes(), device_.stream);
@@ -9080,6 +9136,9 @@ private:
     };
     DeviceBuffer grammar_masks_;
     PinnedHostBuffer grammar_host_{1};
+    DeviceBuffer ban_masks_;
+    PinnedHostBuffer ban_host_{1};
+    bool ban_ready_ = false;
     runtime::TokenMaskProvider* grammar_ = nullptr;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_{};
 

@@ -357,6 +357,12 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     if (options.expert_a4_activations && !qwen4_exp) {
         throw std::invalid_argument("--expert-a4-activations applies to nvidia/Qwen3.8-Flash-Next-FP4-Local only");
     }
+    if (options.ban_cjk && !qwen4_exp) {
+        throw std::invalid_argument("--ban-cjk applies to Qwen4Exp artifacts (Qwen3.8-Flash-Next, Qwen4) only");
+    }
+    if (options.ban_cjk && options.lossless) {
+        throw std::invalid_argument("--ban-cjk changes the sampled distribution; the lossless route (--lossless) refuses it");
+    }
     // An approximation whose output depends on the cache state: never on the exact route.
     if (options.expert_tail_skip != 0 && !options.fast_paths) {
         throw std::invalid_argument("--expert-tail-skip is approximate; the reproducible route (--reproducible) refuses it");

@@ -763,6 +763,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         fast.selected(FastPath::UniverTrees) && !temporary_switches::flag("INFERNIX_TMP_NO_UNIVER_TREES");
     program_options.gumbel_sampling    = !options.fast_paths;
     program_options.bf16_logits        = options.logits_dtype == LogitsDtype::BF16;
+    program_options.ban_cjk            = options.ban_cjk;
     // --a8-activations (LOSSY, opt-in; design §19.3.31): the 8-bit activation routes of this artifact
     // (models::qwen4_exp::A8Routes), in decode and verification calls and in prefill calls, or a refusal where it
     // has none. Every other call keeps its route.

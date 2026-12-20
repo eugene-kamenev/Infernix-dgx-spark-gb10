@@ -129,6 +129,10 @@ infernix_add_test(infernix_jinja_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_jinja.cpp"
   LIBRARIES infernix_jinja infernix::json)
 
+infernix_add_test(infernix_script_ban_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_script_ban.cpp"
+  LIBRARIES infernix_text)
+
 add_test(NAME infernix_cuda_stack_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_stack.py)
 # Register spills and local arrays: no kernel of the server may use more per-thread stack or local

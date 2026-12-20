@@ -128,6 +128,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--reasoning-effort"},
     ServeOptionArity{"--preserve-thinking", false},
     ServeOptionArity{"--tolerant-tool-calls", false},
+    ServeOptionArity{"--ban-cjk", false},
     ServeOptionArity{"--restore-tool-reasoning", false},
     ServeOptionArity{"--any-model-name", false},
     ServeOptionArity{"--cors", false},
@@ -641,6 +642,11 @@ std::string serve_usage_text(const char* argv0) {
            "                             budget and an undeclared name, and return complete\n"
            "                             calls stranded in unclosed thinking (strict\n"
            "                             all-or-nothing by default)\n"
+           "  --ban-cjk                  Qwen4Exp artifacts only (Qwen3.8-Flash-Next, Qwen4):\n"
+           "                             never sample a token that starts a CJK, kana,\n"
+           "                             hangul or fullwidth character, so a Vietnamese or\n"
+           "                             German answer cannot drift into Chinese (default:\n"
+           "                             off; Chinese output is then impossible)\n"
            "  --restore-tool-reasoning   give a Chat Completions tool-call turn sent back\n"
            "                             without its reasoning the reasoning this server\n"
            "                             generated for it, so a tool loop keeps its\n"
@@ -1165,6 +1171,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.preserve_thinking = true;
         } else if (arg == "--tolerant-tool-calls") {
             options.tolerant_tool_calls = true;
+        } else if (arg == "--ban-cjk") {
+            options.ban_cjk = true;
         } else if (arg == "--restore-tool-reasoning") {
             options.restore_tool_reasoning = true;
         } else if (arg == "--any-model-name") {
@@ -1358,6 +1366,7 @@ infernix::EngineOptions to_engine_options(const ServeOptions& options) {
     engine_options.kv_capacity                  = options.kv_capacity;
     engine_options.vram_headroom_bytes          = options.vram_headroom_bytes;
     engine_options.expert_tail_skip             = options.expert_tail_skip;
+    engine_options.ban_cjk                      = options.ban_cjk;
     engine_options.expert_a4_activations        = options.expert_a4_activations;
     engine_options.expert_a16_activations       = options.expert_a16_activations;
     engine_options.a8_activations               = options.a8_activations;

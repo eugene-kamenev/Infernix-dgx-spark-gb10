@@ -482,6 +482,9 @@ struct ProgramOptions {
     // univer-trees (FastPath::UniverTrees): sampled MTP and DFlash2 rounds fork a depth-1 alternative
     // root branch when step 0 is uncertain and verify the 2-branch tree jointly.
     bool univer_trees = false;
+    // --ban-cjk (EngineOptions::ban_cjk): a static packed vocabulary mask, built once from the tokenizer
+    // (text/script_ban.h), is every row's sampling mask; a constrained row's grammar mask is ANDed with it.
+    bool ban_cjk = false;
     // CPU-served misses (design section 10): host expert-engine workers (0 disables), the most
     // experts one layer call hands to them, and the share kept on the PCIe stage (misses / divisor;
     // 0 derives it from the measured link and CPU rates, design §19.3.12).
