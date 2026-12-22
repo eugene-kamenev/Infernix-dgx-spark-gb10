@@ -2472,6 +2472,17 @@ public:
                                        stream),
                        "the MTP anchors upload");
             Tensor target_dummy(d_target_dummy, DType::I32, {T_per, B});
+            // Greedy rows without penalties or a mask take their tokens from target_tokens, not
+            // from the logits (speculative_accept_sparse_drafts' contract), so a mixed batch needs
+            // the argmax.
+            const bool any_greedy_row =
+                std::any_of(lane_ids.begin(), lane_ids.begin() + B, [&](std::uint32_t lane_id) {
+                    return !(lanes[lane_id].options->sampling.temperature > 0.0F);
+                });
+            if (any_greedy_row) {
+                Tensor targets(d_target_dummy, DType::I32, {T_tot});
+                ops::argmax(lg_t, targets, vocab, stream);
+            }
             Tensor extents_t(d_spec_extents, DType::I32, {B});
             Tensor lengths_t(d_spec_lengths, DType::I32, {B});
             Tensor anchors_t(d_spec_anchors, DType::I32, {B});
@@ -2753,6 +2764,11 @@ public:
                        "the ngram anchor upload");
 
             Tensor target_dummy(d_target_dummy, DType::I32, {T_grid, 1});
+            // As in run_mtp_batch: a greedy row may read target_tokens instead of the logits.
+            if (!(ro.sampling.temperature > 0.0F)) {
+                Tensor targets(d_target_dummy, DType::I32, {T_grid});
+                ops::argmax(lg_t, targets, vocab, stream);
+            }
             Tensor drafts_kb(d_drafts_kb, DType::I32, {K_grid, 1});
             Tensor cand_kb(d_cand_step, DType::I32, {C, K_grid, 1});
             Tensor q_kb(d_q_step, DType::FP32, {C, K_grid, 1});
