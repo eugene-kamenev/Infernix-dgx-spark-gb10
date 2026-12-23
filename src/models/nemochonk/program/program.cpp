@@ -3074,10 +3074,17 @@ public:
                         dflash2_drafter->propose(prop_call);
                     }
 
-                    // Assemble verify ids [W_tree, B] directly on GPU (ZERO host sync!).
+                    // Assemble verify ids [W_tree, B] directly on GPU using per-row live node counts
+                    // (`tree_rows[b].nodes`) so columns >= nodes fall back to `anchors[b]`.
                     Tensor verify_ids_mat(d_batch_ids, DType::I32, {W_tree, B});
-                    ops::speculative_prepare_verify_ids(prop_call.anchors, drafts_t, tree_extents_t,
-                                                        verify_ids_mat, stream);
+                    {
+                        auto pscope    = arena->scope();
+                        Tensor tmp_pos = arena->alloc(DType::I32, {W_tree, B});
+                        Tensor tmp_rp  = arena->alloc(DType::I32, {W_tree, B});
+                        ops::speculative_prepare_tree_verify_inputs(
+                            prop_call.anchors, drafts_t, prop_call.frontiers, tree_rows_t,
+                            verify_ids_mat, tmp_pos, tmp_rp, stream);
+                    }
 
                     std::uint64_t base_mask = 0ULL;
                     std::uint64_t lead_mask = 0ULL;
@@ -5195,13 +5202,28 @@ public:
             feed[0] = lane.last;
             for (std::uint32_t j = 1U; j < row_stride; ++j) { feed[j] = forced[j - 1U]; }
             auto& st               = state_for(idx);
-            const std::int32_t p0  = st.position;
-            const std::int32_t cnt = static_cast<std::int32_t>(row_stride);
-            {
+            if (st.position < 0 ||
+                static_cast<std::int64_t>(st.position) + static_cast<std::int64_t>(row_stride) >
+                    static_cast<std::int64_t>(st.capacity)) {
+                throw std::invalid_argument(
+                    "nemochonk append_forced: forced span exceeds state capacity");
+            }
+            std::int32_t max_chunk = static_cast<std::int32_t>(options.prefill_chunk);
+            if (dflash2_draft_tokens > 0U) {
+                max_chunk = std::min<std::int32_t>(
+                    {max_chunk, static_cast<std::int32_t>(dflash_feat_cols),
+                     static_cast<std::int32_t>(dflash_ctx_pos_cap),
+                     execution::DFlash2::kMaxContextChunk});
+            }
+            if (max_chunk <= 0) { max_chunk = 1; }
+            for (std::uint32_t off = 0U; off < row_stride; off += static_cast<std::uint32_t>(max_chunk)) {
+                const std::int32_t p0  = st.position;
+                const std::int32_t cnt = static_cast<std::int32_t>(
+                    std::min<std::uint32_t>(static_cast<std::uint32_t>(max_chunk), row_stride - off));
                 auto scope   = arena->scope();
                 Tensor ids_t = arena->alloc(DType::I32, {cnt});
                 Tensor hid_t = arena->alloc(DType::BF16, {H, cnt});
-                check_cuda(cudaMemcpyAsync(ids_t.data, feed.data(),
+                check_cuda(cudaMemcpyAsync(ids_t.data, feed.data() + off,
                                            static_cast<std::size_t>(cnt) * sizeof(TokenId),
                                            cudaMemcpyHostToDevice, stream),
                            "the forced feed ids copy");

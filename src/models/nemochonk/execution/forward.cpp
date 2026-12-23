@@ -622,7 +622,7 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
         ops::mxfp4_moe_prefill(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
                                clamp, arena, acc, stream, fast.expert_a4_prefill && (tokens > 64),
                                allow_draft_prune, base_token_mask, t.moe.routed_scale,
-                               causal_decay);
+                               causal_decay, lead_token_mask);
         Tensor routed = alloc_bf16(arena, latent, tokens);
         ops::cast_fp32_to_bf16(acc, routed, stream);
         ops::rmsnorm(routed, m.routed_norm, t.rms_norm_eps, false, normed, stream);
@@ -1105,7 +1105,7 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                 ls.cached_idx.data != nullptr && top_k > reuse_win &&
                 tokens_per_lane <= reuse_win && pos >= (top_k - reuse_win);
             const bool can_blk8_pool =
-                amortize_indexer &&
+                lane_tree_masks == nullptr && amortize_indexer &&
                 tokens_per_lane >= 2 && tokens_per_lane <= 8 &&
                 top_k > 16 && pos >= (top_k - 8);
             if (can_reuse) {
@@ -1380,6 +1380,14 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     }
 
     const bool recording = (replays != nullptr);
+    if (recording) {
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            if (replays[b] == nullptr || tokens_per_lane > replays[b]->window_stride) {
+                throw std::invalid_argument(
+                    "nemochonk batch_trunk_forward: tokens_per_lane exceeds replay window_stride");
+            }
+        }
+    }
     const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
     const bool use_tiered_target =
@@ -1390,6 +1398,14 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         (screened_out != nullptr && (p.output_head_screen.has_value() || use_tiered_target));
     const bool do_compact =
         (compact_out != nullptr && (p.output_head_screen.has_value() || use_tiered_target));
+    if (do_compact &&
+        (compact_out->ids.data == nullptr || compact_out->logits.data == nullptr ||
+         compact_out->counts.data == nullptr || compact_out->ids.dtype != DType::I32 ||
+         compact_out->logits.dtype != DType::FP32 || compact_out->counts.dtype != DType::I32 ||
+         compact_out->ids.ne[1] != tokens || compact_out->logits.ne[0] != compact_out->ids.ne[0] ||
+         compact_out->logits.ne[1] != tokens || compact_out->counts.ne[0] != tokens)) {
+        throw std::invalid_argument("nemochonk batch_trunk_forward: invalid compact_out tensors");
+    }
 
     const auto replay_graph = [&](BatchDecodeGraph& g) {
         ensure_batch_graph_scratch(g, c, max_cap, lanes, tokens_per_lane, gdp_layers);
@@ -1426,7 +1442,14 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         void* compact_ids_ptr    = do_compact ? compact_out->ids.data : nullptr;
         void* compact_logits_ptr = do_compact ? compact_out->logits.data : nullptr;
         void* compact_counts_ptr = do_compact ? compact_out->counts.data : nullptr;
+        const std::int32_t compact_cap = do_compact ? compact_out->ids.ne[0] : 0;
         void* feature_sink_ptr    = (features != nullptr) ? static_cast<void*>(features->destination) : nullptr;
+        const auto feature_layers_match = [&]() {
+            if (features == nullptr) { return graph->feature_layers.empty(); }
+            return graph->feature_layers.size() == features->layers.size() &&
+                   std::equal(graph->feature_layers.begin(), graph->feature_layers.end(),
+                              features->layers.begin());
+        };
         const void* tr_ptr        = (tree_rows != nullptr) ? tree_rows->data : nullptr;
         const void* tm_ptr        = (tree_masks != nullptr) ? tree_masks->data : nullptr;
         bool match = !graph->segments.empty() && graph->params == &p && graph->lanes == lanes &&
@@ -1440,7 +1463,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                      graph->compact_ids_ptr == compact_ids_ptr &&
                      graph->compact_logits_ptr == compact_logits_ptr &&
                      graph->compact_counts_ptr == compact_counts_ptr &&
-                     graph->feature_sink_ptr == feature_sink_ptr &&
+                     graph->compact_cap == compact_cap &&
+                     graph->feature_sink_ptr == feature_sink_ptr && feature_layers_match() &&
                      graph->tree_rows_ptr == tr_ptr && graph->tree_masks_ptr == tm_ptr;
         if (match) {
             for (std::int32_t b = 0; b < lanes; ++b) {
@@ -1475,7 +1499,13 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         graph->compact_ids_ptr    = compact_ids_ptr;
         graph->compact_logits_ptr = compact_logits_ptr;
         graph->compact_counts_ptr = compact_counts_ptr;
+        graph->compact_cap        = compact_cap;
         graph->feature_sink_ptr   = feature_sink_ptr;
+        if (features != nullptr) {
+            graph->feature_layers.assign(features->layers.begin(), features->layers.end());
+        } else {
+            graph->feature_layers.clear();
+        }
         graph->tree_rows_ptr      = tr_ptr;
         graph->tree_masks_ptr     = tm_ptr;
         for (std::int32_t b = 0; b < lanes; ++b) {
@@ -1683,7 +1713,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             if (lp.has_ffn && use_side) {
                 moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
                               allow_draft_prune, base_token_mask, fast, tree_rows == nullptr,
-                              lanes);
+                              lanes, lead_token_mask);
                 side_forked = true;
             }
         }
@@ -1734,7 +1764,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                 } else {
                     moe_routed_into(c, lp.moe, shortcut, routed_out, arena, stream,
                                     allow_draft_prune, base_token_mask, fast, tree_rows == nullptr,
-                                    lanes);
+                                    lanes, lead_token_mask);
                     moe_shared_into(c, lp.moe, ffn_in, update, arena, stream, fast);
                     ops::residual_add(routed_out, update, stream);
                 }

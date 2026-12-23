@@ -73,8 +73,8 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
     const std::int32_t slot_stride    = max_dedup_toks;
     const bool total_ok = (experts <= 1024) ? (total <= 320) : (total <= 160);
     const bool use_dedup =
-        (workspace != nullptr) && (tokens > 1) && (tokens <= max_dedup_toks) && total_ok &&
-        (up_dedup_smem <= 49152) && (down_dedup_smem <= 49152);
+        (workspace != nullptr) && (tokens > 1) && (tokens <= max_dedup_toks) && (topk <= 64) &&
+        total_ok && (up_dedup_smem <= 49152) && (down_dedup_smem <= 49152);
 
     if (use_dedup) {
         static const float s_draft_prune         = parse_draft_prune_env();
@@ -239,7 +239,7 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
                               WorkspaceArena& arena, Tensor& acc, cudaStream_t stream,
                               bool allow_a4, bool allow_draft_prune,
                               std::uint64_t base_token_mask, float route_scale,
-                              bool causal_decay) {
+                              bool causal_decay, std::uint64_t lead_token_mask) {
     const std::int32_t tokens        = x.ne[1];
     const auto* x_base               = static_cast<const __nv_bfloat16*>(x.data);
     const auto* idx_base             = static_cast<const std::int32_t*>(idx.data);
@@ -248,12 +248,14 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
     auto* acc_base                   = static_cast<float*>(acc.data);
     static const float s_draft_prune         = parse_draft_prune_env();
     static const std::int32_t s_draft_budget = parse_draft_budget_env();
+    static const std::int32_t s_lead_experts = parse_draft_lead_experts_env();
     const float draft_prune_cutoff =
         (allow_draft_prune && s_draft_prune > 0.0F && tokens <= 64)
             ? (s_draft_prune * route_scale)
             : 0.0F;
     const std::int32_t draft_expert_budget =
         (allow_draft_prune && tokens <= 64) ? s_draft_budget : -1;
+    const std::uint64_t eff_lead_mask = (allow_draft_prune && tokens <= 64) ? lead_token_mask : 0ULL;
     const int env_a4 = prefill_moe_a4_env_override();
     const bool want_a4 = (env_a4 >= 0) ? (env_a4 == 1) : allow_a4;
     const bool use_a4 = want_a4 && (latent % 64 == 0) && (inter % 64 == 0);
@@ -298,7 +300,8 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
             static_cast<std::int32_t*>(tile_count.data),
             static_cast<std::int32_t*>(total_tiles.data), experts, topk, chunk, max_tiles,
             tile_m, chunk_prune ? draft_prune_cutoff : 0.0F,
-            chunk_prune ? draft_expert_budget : -1, base_token_mask, route_scale, causal_decay));
+            chunk_prune ? draft_expert_budget : -1, base_token_mask, route_scale, causal_decay,
+            chunk_prune ? eff_lead_mask : 0ULL, s_lead_experts));
 
         if (use_a4) {
             Tensor x_codes    = arena.alloc(DType::U8, {latent >> 1, chunk});

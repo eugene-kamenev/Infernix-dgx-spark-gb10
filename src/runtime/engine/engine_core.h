@@ -1171,7 +1171,7 @@ private:
     }
 
     [[nodiscard]] bool has_tail_prefill_ready() const noexcept {
-        const bool share_active = scheduler_.decode_share().share > 0.0;
+        if (scheduler_.decode_share().share > 0.0) { return false; }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& slot = slots_[lane];
             if (!slot ||
@@ -1185,11 +1185,6 @@ private:
             const std::uint32_t total_to_compute =
                 begin.prompt_tokens - begin.reused_prompt_tokens;
             if (total_to_compute > slot->computed_prompt_tokens) {
-                if (share_active &&
-                    (slot->computed_prompt_tokens > 0U ||
-                     (prefill_chunk_ > 0U && total_to_compute > prefill_chunk_))) {
-                    continue;
-                }
                 return true;
             }
         }

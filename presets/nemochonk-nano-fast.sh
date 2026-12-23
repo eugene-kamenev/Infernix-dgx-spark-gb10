@@ -60,13 +60,19 @@ if [[ -n "${HOST:-}" ]]; then args+=(--host "${HOST}"); fi
 if [[ -n "${PORT:-}" ]]; then args+=(--port "${PORT}"); fi
 
 if [[ -z "${_recipe_explicit}" ]]; then
-    if [[ "${_spec_arg}" == "mtp" || "${_spec_arg}" == "off" ]]; then
+    if [[ "${_spec_arg}" == "off" ]]; then
+        RECIPE="${MTP_RECIPE}"
+        args+=(--draft-tokens 0 --ngram-draft-tokens 0)
+    elif [[ "${_spec_arg}" == "mtp" ]]; then
         RECIPE="${MTP_RECIPE}"
     elif [[ "${_has_draft_arg}" -eq 1 || -f "${DRAFT_MODEL}" ]]; then
         RECIPE="${DFLASH2_RECIPE}"
         if [[ "${_has_draft_arg}" -eq 0 ]]; then
             args+=(--spec dflash2 --draft-model "${DRAFT_MODEL}")
         fi
+    elif [[ "${_spec_arg}" == "dflash2" ]]; then
+        RECIPE="${DFLASH2_RECIPE}"
+        args+=(--draft-model "")
     else
         RECIPE="${MTP_RECIPE}"
         echo "presets: DFlash2 drafter not found at ${DRAFT_MODEL}; falling back to MTP (${RECIPE})" >&2

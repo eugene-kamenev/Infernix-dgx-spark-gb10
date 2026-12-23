@@ -792,6 +792,12 @@ def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -
     params = load_params(base.root)
     target = text_config(params)
     config = draft_config(draft.config, target, "dflash2")
+    dflash_cfg = config["dflash_config"]
+    if "block_size" in dflash_cfg and dflash_cfg["block_size"] < 2:
+        raise ValueError("NemoChonk DFlash2 block_size must be in [2, 16]")
+    taps = dflash_cfg["target_layer_ids"]
+    if any(taps[i] >= taps[i + 1] for i in range(len(taps) - 1)):
+        raise ValueError("NemoChonk DFlash2 target_layer_ids must be strictly ascending")
     config["target_config"] = {key: target[key] for key in DFLASH2_TARGET_FIELDS}
     tokenizer_files = tokenizer_resources(base.root)
     token_count, special_token_ids = token_domain(

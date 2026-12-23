@@ -140,7 +140,9 @@ struct BatchDecodeGraph {
     void* compact_ids_ptr         = nullptr;
     void* compact_logits_ptr      = nullptr;
     void* compact_counts_ptr      = nullptr;
+    std::int32_t compact_cap      = 0;
     void* feature_sink_ptr        = nullptr;
+    std::vector<std::uint32_t> feature_layers;
     const void* tree_rows_ptr     = nullptr;
     const void* tree_masks_ptr    = nullptr;
     std::array<void*, kMaxLanes> replay_keys{};

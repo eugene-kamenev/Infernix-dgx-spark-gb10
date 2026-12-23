@@ -36,8 +36,9 @@ namespace infernix::ops {
  * writes its exact one-hot distribution. A positive-temperature row computes softmax(edge/temperature)
  * over the 16 candidates, applies top_k (when in [1,15]), min_p (when > 0, keeping weights >=
  * min_p * max_weight), and top_p (when < 1, keeping the shortest descending-edge prefix reaching
- * top_p of the top_k mass, always keeping rank 0), renormalizes to proposal_q (skipped for
- * full_vocabulary coupled rows), then draws a candidate with counter key
+ * top_p of the top_k mass, always keeping rank 0), and renormalizes to proposal_q (full_vocabulary
+ * coupled rows skip top_k/min_p/top_p filtering while still writing the unfiltered softmax to
+ * proposal_q and using their coupled draw rule), then draws a candidate with counter key
  * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal,i): the step i keeps a later
  * round's draft at the same position (a smaller step) off this uniform, which block verification's
  * outcome depends on. The selected global id is written to drafts[i,b] and becomes the next

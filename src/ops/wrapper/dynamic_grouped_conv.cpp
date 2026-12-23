@@ -50,6 +50,8 @@ void require_kernel_projection_weight(const Weight& weight, std::int32_t hidden,
     if (weight.qtype == QType::NVFP4) {
         if (hidden != 3072 || taps != 4 || weight.layout != QuantLayout::BlockScaleK16M128x4 ||
             weight.ndim != 2 || weight.n != rows || weight.k != hidden ||
+            weight.qdata == nullptr || weight.scales == nullptr || weight.payload_bytes == 0 ||
+            !std::isfinite(weight.weight_scale_divisor) || weight.weight_scale_divisor <= 0.0F ||
             !detail::nvfp4_parent_registered(rows, hidden)) {
             throw std::invalid_argument(
                 "dynamic grouped conv prepare: invalid NVFP4 kernel_projection_weight");

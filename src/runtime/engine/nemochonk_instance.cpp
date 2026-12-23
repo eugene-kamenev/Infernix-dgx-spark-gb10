@@ -24,25 +24,31 @@ void refuse(bool condition, const char* what) {
 std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesystem::path& artifact_path,
                                                              const artifact::Directory& target_dir) {
     std::vector<std::filesystem::path> out;
-    const auto parent = artifact_path.parent_path();
-    if (parent.empty() || !std::filesystem::is_directory(parent)) { return out; }
+    const auto parent =
+        artifact_path.parent_path().empty() ? std::filesystem::path(".") : artifact_path.parent_path();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(parent, ec) || ec) { return out; }
     models::nemochonk::Config target_cfg;
     try {
         target_cfg = models::nemochonk::parse_config(target_dir, {});
     } catch (...) {
         return out;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(parent)) {
-        if (!entry.is_regular_file()) { continue; }
-        const auto ext = entry.path().extension();
+    std::filesystem::directory_iterator it(parent, ec);
+    if (ec) { return out; }
+    for (const std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+        if (ec) { return {}; }
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || file_ec) { continue; }
+        const auto ext = it->path().extension();
         if (ext != ".infernix" && ext != ".ninfer") { continue; }
-        if (entry.path() == artifact_path) { continue; }
+        if (it->path() == artifact_path) { continue; }
+        bool is_companion = false;
         try {
-            const artifact::Reader candidate(entry.path());
-            if (models::nemochonk::dflash2_companion_of(candidate.directory(), target_cfg.text)) {
-                out.push_back(entry.path());
-            }
+            const artifact::Reader candidate(it->path());
+            is_companion = models::nemochonk::dflash2_companion_of(candidate.directory(), target_cfg.text);
         } catch (...) {}
+        if (is_companion) { out.push_back(it->path()); }
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -66,6 +72,11 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
     refuse(!options.speculative.draft_model.empty() &&
                options.speculative.backend != SpeculativeBackend::DFlash2,
            "--draft-model requires --spec dflash2 or --spec auto");
+    if (options.speculative.draft_min_p.has_value()) {
+        const float mp = *options.speculative.draft_min_p;
+        refuse(!std::isfinite(mp) || mp < 0.0F || mp > 1.0F,
+               "--spec-min-p must be finite and in [0, 1]");
+    }
     refuse(options.lossless || options.reference, "the lossless route is not supported yet");
     if (options.prefill_chunk == 0) { options.prefill_chunk = 4096; }
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }

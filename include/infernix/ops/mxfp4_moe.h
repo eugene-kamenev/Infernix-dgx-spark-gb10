@@ -58,6 +58,7 @@ void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, con
                        std::int32_t inter, float clamp_scale, WorkspaceArena& arena, Tensor& acc,
                        cudaStream_t stream = nullptr, bool allow_a4 = false,
                        bool allow_draft_prune = false, std::uint64_t base_token_mask = 1ULL,
-                       float route_scale = 3.16F, bool causal_decay = true);
+                       float route_scale = 3.16F, bool causal_decay = true,
+                       std::uint64_t lead_token_mask = 0ULL);
 
 } // namespace infernix::ops

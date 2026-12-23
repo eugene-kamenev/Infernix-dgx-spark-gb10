@@ -381,7 +381,15 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         }
         require_members(value.at("rope_parameters"), {"rope_theta"}, {}, "DFlash2 RoPE");
         out.rope_theta = positive_float(value.at("rope_parameters"), "rope_theta");
-        if (out.attention.heads % out.attention.kv_heads || out.attention.head_dim % 2) {
+        const std::uint64_t q_w =
+            static_cast<std::uint64_t>(out.attention.heads) * out.attention.head_dim;
+        const std::uint64_t kv_w =
+            static_cast<std::uint64_t>(out.attention.kv_heads) * out.attention.head_dim;
+        const std::uint64_t max_i32 =
+            static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+        if (out.attention.heads % out.attention.kv_heads || out.attention.head_dim % 2 ||
+            q_w > max_i32 || kv_w > max_i32 || q_w + 2U * kv_w > max_i32 ||
+            static_cast<std::uint64_t>(out.intermediate) * 2U > max_i32) {
             throw ArtifactError("invalid DFlash2 attention geometry");
         }
         const auto& layers = value.at("layer_types");
@@ -452,6 +460,9 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         out.conv_group     = dimension(d, "conv_group_size");
         out.selector_rank  = dimension(d, "selector_rank");
         out.selector_top_k = dimension(d, "selector_top_k");
+        if (out.selector_top_k < 16U) {
+            throw ArtifactError("DFlash2 selector_top_k must be >= 16");
+        }
         if (out.mask_token_id >= target.vocab_size) {
             throw ArtifactError("the mask token exceeds the embedding rows");
         }

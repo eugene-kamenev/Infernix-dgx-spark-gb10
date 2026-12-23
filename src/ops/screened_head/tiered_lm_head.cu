@@ -1393,7 +1393,8 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
             "max_scan_rows must be 0 or >= kTieredLmHeadTopK");
     const int scan_rows =
         (max_scan_rows >= kTieredLmHeadTopK)
-            ? std::min<int>(tiered.padded_rows, (max_scan_rows + 31) & ~31)
+            ? static_cast<int>(std::min<std::int64_t>(
+                  tiered.padded_rows, (static_cast<std::int64_t>(max_scan_rows) + 31) & ~31LL))
             : tiered.padded_rows;
 
     with_tiered_hidden(hidden, [&]<int H>(std::integral_constant<int, H>) {

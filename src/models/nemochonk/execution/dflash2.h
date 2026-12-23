@@ -81,8 +81,8 @@ public:
             std::uint32_t max_context);
 
     // Project and materialize target features into all DFlash2 layers' KV caches.
-    // Supports single-lane chunks of any width (splitting internally at 2048 columns) and
-    // batched calls up to W <= 64, B <= 8.
+    // Supports single-lane chunks up to W <= 2048 columns (callers chunk wider prefills at
+    // kMaxContextChunk) and batched calls up to W <= 64, B <= 8.
     void materialize(const DFlash2ContextCall& call);
 
     // Propose a W-wide block (K = W - 1 drafts) across B lanes. Safe for CUDA Graph capture.

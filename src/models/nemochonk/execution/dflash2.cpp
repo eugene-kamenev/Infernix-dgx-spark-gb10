@@ -30,7 +30,6 @@ namespace infernix::models::nemochonk::execution {
 namespace {
 
 constexpr std::int32_t kCandidates = ops::kSparseSpeculativeCandidates; // 16
-constexpr ops::ScreenedHeadPolicy kScreenedHeadPolicy{.margin = 5.0F, .rescored = 64};
 
 std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 std::size_t align256(std::size_t v) { return (v + 255U) & ~std::size_t{255U}; }
@@ -154,7 +153,9 @@ DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, Devi
     if (!ops::context_kv_materialize_layer_count(config_.layers) ||
         config_.attention.head_dim != 128 || config_.conv_group != 16 ||
         (config_.conv_kernel != 2 && config_.conv_kernel != 4) ||
+        (config_.conv_kernel == 4 && text_.hidden_size != 3072) ||
         config_.selector_rank != 256 ||
+        config_.selector_top_k < static_cast<std::uint32_t>(kCandidates) ||
         std::abs(config_.rms_norm_eps - 1e-6F) > 1e-9F) {
         throw std::invalid_argument(
             "NemoChonk DFlash2: drafter geometry is outside the registered fused Ops");
@@ -450,6 +451,14 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     const std::size_t F          = config.feature_width(text.hidden_size);
     const std::int32_t ctx_cap   = std::min(context_columns, kMaxContextChunk);
 
+    const auto optional_nvfp4_ws = [](auto&& fn) -> std::size_t {
+        try {
+            return fn();
+        } catch (const std::invalid_argument&) {
+            return 0U;
+        }
+    };
+
     std::size_t context = 0;
     for (const std::int32_t columns : {std::min(ctx_cap, kBatchedContextColumns), ctx_cap}) {
         if (columns <= 0) { continue; }
@@ -457,7 +466,10 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
         const std::size_t cells = static_cast<std::size_t>(columns) * static_cast<std::size_t>(rows);
         const std::size_t fc_ws = std::max(
             ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells)),
-            ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(H), dim(F), kA16, 1, dim(cells)));
+            optional_nvfp4_ws([&] {
+                return ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(H), dim(F), kA16, 1,
+                                                            dim(cells));
+            }));
         context = std::max(
             context,
             2U * (H * cells * 2U + kSlack) + fc_ws +
@@ -473,18 +485,24 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     const std::size_t prepare = std::max(
         ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
             dim(H), 2, max_width, 1, max_batch, QType::BF16),
-        ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-            dim(H), 2, max_width, 1, max_batch, QType::NVFP4));
+        optional_nvfp4_ws([&] {
+            return ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+                dim(H), 2, max_width, 1, max_batch, QType::NVFP4);
+        }));
     const std::size_t add_attention = std::max(
         ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(q), 2, max_width,
                                                                       1, max_batch, kQ8),
-        ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(q), 2, max_width,
-                                                                      1, max_batch, QType::NVFP4));
+        optional_nvfp4_ws([&] {
+            return ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                dim(H), dim(q), 2, max_width, 1, max_batch, QType::NVFP4);
+        }));
     const std::size_t add_mlp = std::max(
         ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), 2, max_width,
                                                                       1, max_batch, kQ8),
-        ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), 2, max_width,
-                                                                      1, max_batch, QType::NVFP4));
+        optional_nvfp4_ws([&] {
+            return ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                dim(H), dim(I), 2, max_width, 1, max_batch, QType::NVFP4);
+        }));
     std::size_t attn_ws = 0;
     for (std::size_t l = 0; l < config.layers; ++l) {
         const std::uint32_t w = config.layer_is_sliding[l] ? config.window : 0U;
@@ -496,13 +514,16 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     const std::size_t nope_norm = (q + kv) * cells * 2U + 2U * kSlack;
     const std::size_t swiglu = std::max(
         ops::linear_swiglu_workspace_capacity_bytes(kQ8, dim(2 * I), dim(H), kA16, 1, dim(cells)),
-        (2U * I * cells * 2U + kSlack) +
-            ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(2 * I), dim(H), kA16, 1,
-                                                 dim(cells)));
-    const std::size_t qkv_nvfp4 =
-        (q + 2U * kv) * cells * 2U + kSlack +
-        ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(q + 2U * kv), dim(H), kA16, 1,
-                                             dim(cells));
+        optional_nvfp4_ws([&] {
+            return (2U * I * cells * 2U + kSlack) +
+                   ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(2 * I), dim(H), kA16, 1,
+                                                        dim(cells));
+        }));
+    const std::size_t qkv_nvfp4 = optional_nvfp4_ws([&] {
+        return (q + 2U * kv) * cells * 2U + kSlack +
+               ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(q + 2U * kv), dim(H), kA16,
+                                                    1, dim(cells));
+    });
     const std::size_t attention = branch + (q + 2U * kv) * cells * 2U + 3U * kSlack +
                                   (q * cells * 2U + kSlack) + nope_norm +
                                   std::max({prepare, attn_ws, qkv_nvfp4}) + add_attention +

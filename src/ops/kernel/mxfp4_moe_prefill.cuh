@@ -98,7 +98,8 @@ __global__ void __launch_bounds__(512)
                                 std::int32_t max_tiles, std::int32_t tile_m,
                                 float draft_prune_cutoff, std::int32_t draft_expert_budget,
                                 std::uint64_t base_token_mask, float route_scale,
-                                bool causal_decay) {
+                                bool causal_decay, std::uint64_t lead_token_mask = 0ULL,
+                                std::int32_t lead_experts = 1) {
     constexpr int kMaxExp = 1024;
     __shared__ std::int32_t counts[kMaxExp];
     __shared__ std::int32_t cursors[kMaxExp];
@@ -163,6 +164,39 @@ __global__ void __launch_bounds__(512)
     }
     __syncthreads();
 
+    if (do_prune) {
+        // Protect each draft token's top-`k_floor` strongest experts (`k_floor = lead_experts` for
+        // priority draft columns in `lead_token_mask` when `topk <= 64`, else `1`) in both prune
+        // and budget modes so neither lead drafts nor tail columns suffer zero-expert collapse.
+        if (tid < tokens && (((base_token_mask >> tid) & 1ULL) == 0ULL)) {
+            const std::int32_t k_floor =
+                (topk <= 64 && (((lead_token_mask >> tid) & 1ULL) != 0ULL))
+                    ? min(lead_experts, topk)
+                    : 1;
+            const std::int32_t base = tid * topk;
+            std::uint64_t picked    = 0ULL;
+            for (std::int32_t p = 0; p < k_floor; ++p) {
+                std::int32_t best_j = -1;
+                std::int32_t best_e = -1;
+                float best_w        = 0.0F;
+                for (std::int32_t j = 0; j < topk; ++j) {
+                    if (j < 64 && ((picked >> j) & 1ULL) != 0ULL) continue;
+                    const std::int32_t ej = idx[base + j];
+                    const float wj        = wt[base + j];
+                    if (ej >= 0 && ej < experts && wj > best_w) {
+                        best_w = wj;
+                        best_e = ej;
+                        best_j = j;
+                    }
+                }
+                if (best_j < 0) break;
+                if (best_j < 64) picked |= (1ULL << best_j);
+                has_base[best_e] = 1U;
+            }
+        }
+        __syncthreads();
+    }
+
     if (do_budget) {
         for (std::int32_t b = 0; b < draft_expert_budget; ++b) {
             std::uint64_t best_key = 0ULL;
@@ -200,24 +234,6 @@ __global__ void __launch_bounds__(512)
             __syncthreads();
             if (picked_flag == 0) { break; }
         }
-    } else if (do_prune) {
-        // Protect each draft token's #1 strongest expert so flat-routed draft tokens never suffer
-        // zero-expert collapse or extreme weight-renorm distortion.
-        if (tid < tokens && (((base_token_mask >> tid) & 1ULL) == 0ULL)) {
-            const std::int32_t base = tid * topk;
-            std::int32_t best_e     = -1;
-            float best_w            = 0.0F;
-            for (std::int32_t j = 0; j < topk; ++j) {
-                const std::int32_t ej = idx[base + j];
-                const float wj        = wt[base + j];
-                if (ej >= 0 && ej < experts && wj > best_w) {
-                    best_w = wj;
-                    best_e = ej;
-                }
-            }
-            if (best_e >= 0) { has_base[best_e] = 1U; }
-        }
-        __syncthreads();
     }
 
     // Exclusive prefix sums for offsets and tile counts (thread 0, experts <= 1024 is ~2 us).

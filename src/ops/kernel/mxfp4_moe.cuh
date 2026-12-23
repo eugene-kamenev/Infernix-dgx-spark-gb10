@@ -438,13 +438,13 @@ __global__ void __launch_bounds__(32)
                 const std::int32_t k_floor =
                     (((lead_token_mask >> tok) & 1ULL) != 0ULL) ? min(lead_experts, topk) : 1;
                 const std::int32_t base = tok * topk;
-                std::uint32_t picked    = 0U;
+                std::uint64_t picked    = 0ULL;
                 for (std::int32_t p = 0; p < k_floor; ++p) {
                     std::int32_t best_j = -1;
                     std::int32_t best_e = -1;
                     float best_w        = 0.0F;
                     for (std::int32_t j = 0; j < topk; ++j) {
-                        if ((picked & (1U << j)) != 0U) continue;
+                        if (j < 64 && ((picked >> j) & 1ULL) != 0ULL) continue;
                         const std::int32_t ej = s_idx[base + j];
                         const float wj        = s_wt[base + j];
                         if (ej >= 0 && ej < experts && wj > best_w) {
@@ -454,7 +454,7 @@ __global__ void __launch_bounds__(32)
                         }
                     }
                     if (best_j < 0) break;
-                    picked |= (1U << best_j);
+                    if (best_j < 64) picked |= (1ULL << best_j);
                     for (std::int32_t u = 0; u < nu; ++u) {
                         if (s_expert[u] == best_e) {
                             s_has_base[u] = 1U;
@@ -630,13 +630,13 @@ __global__ void __launch_bounds__(256)
             const std::int32_t k_floor =
                 (((lead_token_mask >> tid) & 1ULL) != 0ULL) ? min(lead_experts, topk) : 1;
             const std::int32_t base = tid * topk;
-            std::uint32_t picked    = 0U;
+            std::uint64_t picked    = 0ULL;
             for (std::int32_t p = 0; p < k_floor; ++p) {
                 std::int32_t best_j = -1;
                 std::int32_t best_e = -1;
                 float best_w        = 0.0F;
                 for (std::int32_t j = 0; j < topk; ++j) {
-                    if ((picked & (1U << j)) != 0U) continue;
+                    if (j < 64 && ((picked >> j) & 1ULL) != 0ULL) continue;
                     const std::int32_t ej = idx[base + j];
                     const float wj        = s_wt[base + j];
                     if (ej >= 0 && ej < experts && wj > best_w) {
@@ -646,7 +646,7 @@ __global__ void __launch_bounds__(256)
                     }
                 }
                 if (best_j < 0) break;
-                picked |= (1U << best_j);
+                if (best_j < 64) picked |= (1ULL << best_j);
                 s_has_base[best_e] = 1U;
             }
         }
@@ -718,6 +718,7 @@ __global__ void __launch_bounds__(256)
                 if (lane >= off) ex += n;
             }
             const int base_u = s_total_u;
+            __syncwarp();
             if (lane < 8) { s_warp_cnt[lane] = base_u + ex - wc; }
             if (lane == 7) { s_total_u = base_u + ex; }
         }
@@ -746,6 +747,8 @@ __global__ void __launch_bounds__(256)
             if (c < kMaxPerExp) {
                 u_slots[u * kMaxPerExp + c] = s;
                 u_toks[u * kMaxPerExp + c]  = s / topk;
+            } else {
+                s_wt[s] = 0.0F;
             }
         } else {
             s_wt[s] = 0.0F;

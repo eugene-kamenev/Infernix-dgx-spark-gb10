@@ -73,7 +73,8 @@ void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, con
                        std::int32_t experts, std::int32_t topk, std::int32_t latent,
                        std::int32_t inter, float clamp_scale, WorkspaceArena& arena, Tensor& acc,
                        cudaStream_t stream, bool allow_a4, bool allow_draft_prune,
-                       std::uint64_t base_token_mask, float route_scale, bool causal_decay) {
+                       std::uint64_t base_token_mask, float route_scale, bool causal_decay,
+                       std::uint64_t lead_token_mask) {
     const std::int32_t tokens = x.ne[1];
     if (x.data == nullptr || x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[0] != latent ||
         tokens <= 0) {
@@ -101,7 +102,7 @@ void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, con
     }
     detail::mxfp4_moe_prefill_launch(x, idx, wt, table, experts, topk, latent, inter, clamp_scale,
                                      arena, acc, stream, allow_a4, allow_draft_prune,
-                                     base_token_mask, route_scale, causal_decay);
+                                     base_token_mask, route_scale, causal_decay, lead_token_mask);
 }
 
 void mxfp4_moe_token(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,

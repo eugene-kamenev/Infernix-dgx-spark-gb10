@@ -738,9 +738,7 @@ def test_convert_dflash2_companion(tmp_path: Path) -> None:
         assert cfg["dflash_config"]["tap_mode"] == "block_readout"
         assert cfg["dflash_config"]["block_size"] == 16
         assert cfg["target_config"]["architectures"] == ["NemoChonkForCausalLM"]
-        if recipe_name == "nemochonk_dflash2_nvfp4_mlp":
-            assert report["formats"]["nvfp4"] == 4
-            assert report["formats"]["q8_g32_fp16"] == 5
-        else:
-            assert "nvfp4" not in report["formats"]
-            assert report["formats"]["q8_g32_fp16"] == 9
+        # Synthetic hidden=128/intermediate=256 is outside the registered runtime NVFP4 shapes, so
+        # nemochonk_dflash2_nvfp4_mlp safely retains Q8 instead of emitting an unloadable artifact.
+        assert "nvfp4" not in report["formats"]
+        assert report["formats"]["q8_g32_fp16"] == 9
