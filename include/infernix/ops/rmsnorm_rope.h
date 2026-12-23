@@ -80,4 +80,9 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
                   const Tensor& q_in, const Tensor& k_in, Tensor& q_out, Tensor& k_out,
                   cudaStream_t stream);
 
+// Fused in-place per-head RMSNorm (epsilon = 1e-6) on q BF16 [128, Q, W, B] and k BF16
+// [128, 8, W, B] (Q in {24, 32}) without rotary rotation (NoPE layers such as NemoChonk DFlash2 L4).
+void rmsnorm_qk_nope(const Tensor& q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
+                     Tensor& k, cudaStream_t stream);
+
 } // namespace infernix::ops

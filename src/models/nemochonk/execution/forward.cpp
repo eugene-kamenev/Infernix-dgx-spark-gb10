@@ -24,6 +24,7 @@
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/scatter.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "infernix/ops/sigmoid_router.h"
 #include "infernix/ops/wide_residual.h"
 
@@ -249,7 +250,8 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
                            WorkspaceArena& arena, cudaStream_t stream, std::int32_t lanes,
                            std::int32_t tokens_per_lane, const std::uint64_t* d_gdp_ptrs,
                            std::int32_t gdp_layers, std::int32_t gdp_idx,
-                           GdpReplayRecord* const* replays, const ForwardFastPaths& fast = {}) {
+                           GdpReplayRecord* const* replays, const ForwardFastPaths& fast = {},
+                           const Tensor* tree_rows = nullptr) {
     const auto& gc            = c.text.gdp;
     const std::int32_t tokens = lanes * tokens_per_lane;
     const std::int32_t heads  = static_cast<std::int32_t>(gc.key_heads);
@@ -316,12 +318,13 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
     scfg.has_decay_lower_bound = gc.decay_lower_bound_set;
     scfg.q_scale               = 1.0F / std::sqrt(static_cast<float>(kd));
 
-    if (fast.gdn_conv_fused && kd == 128 && (v_w & 3) == 0) {
+    const bool is_tree = (tree_rows != nullptr && tree_rows->data != nullptr);
+    if ((is_tree || fast.gdn_conv_fused) && kd == 128 && (v_w & 3) == 0) {
         ops::gdp_conv_prepare_batched_lanes(scfg, lanes, tokens_per_lane, q, k, v, g.q_conv1d,
                                             g.k_conv1d, g.v_conv1d, qc_ptrs, kc_ptrs, vc_ptrs,
                                             qrec_ptrs, krec_ptrs, vrec_ptrs, a, beta_logits,
                                             g.a_log, g.dt_bias, q_norm, k_norm, vc, decay, beta,
-                                            stream);
+                                            stream, is_tree ? tree_rows : nullptr);
     } else {
         Tensor qc = alloc_bf16(arena, q_w, tokens);
         Tensor kc = alloc_bf16(arena, k_w, tokens);
@@ -368,7 +371,8 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
                                 : (fast.bf16_gdn_state ? DType::BF16 : DType::FP32);
     ops::gdp_scan_batched_lanes(scfg, lanes, tokens_per_lane, q_norm, k_norm,
                                 vc.view({vd, vh * h, tokens}), decay, beta, ssm_ptrs,
-                                recording ? nullptr : ssm_ptrs, compact, stream, ssm_dtype);
+                                recording ? nullptr : ssm_ptrs, compact, stream, ssm_dtype,
+                                is_tree ? tree_rows : nullptr);
 
     Tensor flat = compact.view({vd * vh, tokens});
     Tensor y = alloc_bf16(arena, vd * vh, tokens);
@@ -531,7 +535,7 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
                     Tensor scores = arena.alloc(DType::FP32, {n, n_blk});
                     ops::indexer_scores(iq_blk, ik_c, iw_blk, scores, ih, id, wts_scale, stream,
                                         iks_p);
-                    ops::indexer_topk(scores, len_blk, nullptr, idx_blk, k_pool, 0, stream);
+                    ops::indexer_topk(scores, len_blk, nullptr, idx_blk, k_pool, 0, stream, &arena);
                     ops::indexer_broadcast_blk8_idx(idx_blk, idx, position + begin, stream);
                 }
                 ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
@@ -542,7 +546,7 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
                 Tensor lens = arena.alloc(DType::I32, {len});
                 ops::fill_causal_lens(lens, position + begin + 1, stream);
                 Tensor idx = arena.alloc(DType::I32, {k_eff, len});
-                ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
+                ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream, &arena);
                 ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
                                                 attn_scale, stream, &arena, ks_p, vs_p);
             }
@@ -571,8 +575,9 @@ void dense_ffn(const Config& c, const LayerParameters& lp, const Tensor& x, Tens
 // Routed MoE branch only (runs either on main stream or forked onto MoeSideStream).
 void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shortcut,
                      Tensor& routed_out, WorkspaceArena& arena, cudaStream_t stream,
-                     bool allow_draft_prune = false, std::uint32_t base_token_mask = 0xFFU,
-                     const ForwardFastPaths& fast = {}) {
+                     bool allow_draft_prune = false, std::uint64_t base_token_mask = ~0ULL,
+                     const ForwardFastPaths& fast = {}, bool causal_decay = true,
+                     std::int32_t batch_lanes = 1, std::uint64_t lead_token_mask = 0ULL) {
     const auto& t             = c.text;
     const std::int32_t tokens = shortcut.ne[1];
     const std::int32_t inter  = static_cast<std::int32_t>(t.moe.intermediate);
@@ -591,21 +596,37 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
         throw std::invalid_argument("nemochonk forward: routed_down_proj width differs from the latent size");
     }
 
-    Tensor acc = arena.alloc(DType::FP32, {latent, tokens});
-    if (tokens <= 16) {
+    Tensor normed = alloc_bf16(arena, latent, tokens);
+    if (tokens <= 16 || (tokens <= 32 && experts <= 1024)) {
         Tensor act  = alloc_bf16(arena, inter, top_k * tokens);
         Tensor part = alloc_bf16(arena, latent, top_k * tokens);
-        ops::mxfp4_moe_batch(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
-                             clamp, act, part, acc, stream, &arena, allow_draft_prune,
-                             base_token_mask, t.moe.routed_scale);
+        Tensor dummy_acc;
+        if (latent <= 1024) {
+            ops::mxfp4_moe_batch(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
+                                 clamp, act, part, dummy_acc, stream, &arena, allow_draft_prune,
+                                 base_token_mask, t.moe.routed_scale, &m.routed_norm,
+                                 t.rms_norm_eps, &normed, causal_decay, batch_lanes,
+                                 lead_token_mask);
+        } else {
+            Tensor acc = arena.alloc(DType::FP32, {latent, tokens});
+            ops::mxfp4_moe_batch(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
+                                 clamp, act, part, acc, stream, &arena, allow_draft_prune,
+                                 base_token_mask, t.moe.routed_scale, nullptr, 0.0F, nullptr,
+                                 causal_decay, batch_lanes, lead_token_mask);
+            Tensor routed = alloc_bf16(arena, latent, tokens);
+            ops::cast_fp32_to_bf16(acc, routed, stream);
+            ops::rmsnorm(routed, m.routed_norm, t.rms_norm_eps, false, normed, stream);
+        }
     } else {
+        Tensor acc = arena.alloc(DType::FP32, {latent, tokens});
         ops::mxfp4_moe_prefill(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
-                               clamp, arena, acc, stream, fast.expert_a4_prefill);
+                               clamp, arena, acc, stream, fast.expert_a4_prefill && (tokens > 64),
+                               allow_draft_prune, base_token_mask, t.moe.routed_scale,
+                               causal_decay);
+        Tensor routed = alloc_bf16(arena, latent, tokens);
+        ops::cast_fp32_to_bf16(acc, routed, stream);
+        ops::rmsnorm(routed, m.routed_norm, t.rms_norm_eps, false, normed, stream);
     }
-    Tensor routed = alloc_bf16(arena, latent, tokens);
-    ops::cast_fp32_to_bf16(acc, routed, stream);
-    Tensor normed = alloc_bf16(arena, latent, tokens);
-    ops::rmsnorm(routed, m.routed_norm, t.rms_norm_eps, false, normed, stream);
     project_into(m.routed_up_proj, normed, routed_out, arena, stream, fast);
 }
 
@@ -622,14 +643,15 @@ void moe_shared_into(const Config& c, const MoeParameters& m, const Tensor& ffn_
 
 void moe_fork_side(const Config& c, const MoeParameters& m, const Tensor& shortcut,
                    Tensor& routed_out, cudaStream_t main_stream, MoeSideStream& side,
-                   bool allow_draft_prune, std::uint32_t base_token_mask,
-                   const ForwardFastPaths& fast = {}) {
+                   bool allow_draft_prune, std::uint64_t base_token_mask,
+                   const ForwardFastPaths& fast = {}, bool causal_decay = true,
+                   std::int32_t batch_lanes = 1, std::uint64_t lead_token_mask = 0ULL) {
     if (cudaEventRecord(side.ev_shortcut_ready, main_stream) != cudaSuccess ||
         cudaStreamWaitEvent(side.stream, side.ev_shortcut_ready, 0) != cudaSuccess) {
         throw std::runtime_error("nemochonk: MoE side-stream fork failed");
     }
     moe_routed_into(c, m, shortcut, routed_out, *side.arena, side.stream, allow_draft_prune,
-                    base_token_mask, fast);
+                    base_token_mask, fast, causal_decay, batch_lanes, lead_token_mask);
     if (cudaEventRecord(side.ev_moe_done, side.stream) != cudaSuccess) {
         throw std::runtime_error("nemochonk: MoE side-stream done record failed");
     }
@@ -644,7 +666,7 @@ void moe_join_side(cudaStream_t main_stream, MoeSideStream& side) {
 void moe_ffn_params(const Config& c, const MoeParameters& m, const Tensor& shortcut,
                     const Tensor& ffn_in, Tensor& update, WorkspaceArena& arena,
                     DeviceExecutionView execution, bool allow_draft_prune = false,
-                    std::uint32_t base_token_mask = 0xFFU, const ForwardFastPaths& fast = {}) {
+                    std::uint64_t base_token_mask = ~0ULL, const ForwardFastPaths& fast = {}) {
     const cudaStream_t stream = execution.stream;
     const std::int32_t tokens = ffn_in.ne[1];
     const std::int32_t hidden = static_cast<std::int32_t>(c.text.hidden_size);
@@ -662,11 +684,30 @@ void moe_ffn(const Config& c, const LayerParameters& lp, const Tensor& shortcut,
     moe_ffn_params(c, lp.moe, shortcut, ffn_in, update, arena, execution, false, 0xFFU, fast);
 }
 
+void capture_dflash_tap(const DFlashFeatureSink* sink, std::int32_t layer, const Tensor& src,
+                        std::int32_t hidden_size, std::int32_t tokens, cudaStream_t stream) {
+    if (sink == nullptr || sink->destination == nullptr || sink->layers.empty()) { return; }
+    for (std::size_t k = 0; k < sink->layers.size(); ++k) {
+        if (sink->layers[k] == static_cast<std::uint32_t>(layer)) {
+            const std::size_t row_bytes = static_cast<std::size_t>(hidden_size) * sizeof(std::uint16_t);
+            const std::size_t dst_pitch = sink->layers.size() * row_bytes;
+            if (cudaMemcpy2DAsync(sink->destination + k * static_cast<std::size_t>(hidden_size),
+                                  dst_pitch, src.data, row_bytes, row_bytes,
+                                  static_cast<std::size_t>(tokens), cudaMemcpyDeviceToDevice,
+                                  stream) != cudaSuccess) {
+                throw std::runtime_error("nemochonk forward: DFlash2 feature tap copy failed");
+            }
+            return;
+        }
+    }
+}
+
 void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                        Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                        SequenceState* state, std::int32_t start_position,
                        GdpReplayRecord* replay = nullptr, MoeSideStream* moe_side = nullptr,
-                       const ForwardFastPaths& fast = {}, const VisionOverlay* vision = nullptr) {
+                       const ForwardFastPaths& fast = {}, const VisionOverlay* vision = nullptr,
+                       const DFlashFeatureSink* features = nullptr) {
     const auto& t = c.text;
     const cudaStream_t stream = execution.stream;
     const std::int32_t tokens = ids.ne[0];
@@ -785,6 +826,7 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
                     next_lp.attention_norm, rd2, w2, t.rms_norm_eps, streams_count, &streams_a,
                     attn_in, out2, stream);
             }
+            capture_dflash_tap(features, layer, attn_in, hidden_size, tokens, stream);
         } else {
             if (use_i8_res) {
                 ops::wide_residual_write_read2_i8(
@@ -797,6 +839,7 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
                     t.residual.max_forget, p.wide_residual_readout, p.final_norm, nullptr, nullptr,
                     t.rms_norm_eps, streams_count, nullptr, hidden, nullptr, stream);
             }
+            capture_dflash_tap(features, layer, hidden, hidden_size, tokens, stream);
         }
     }
 
@@ -868,7 +911,8 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                                 bool qsa_prepare_fused = false,
                                 bool batch_split_attention = false,
                                 bool amortize_indexer = false,
-                                bool is_mtp = false) {
+                                bool is_mtp = false,
+                                const Tensor* tree_masks = nullptr) {
     const auto& ac = c.text.attention;
     const auto& ix = c.text.indexer;
     const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
@@ -901,6 +945,117 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                                   fp8_ik, stream);
     }
 
+    std::int32_t max_n = 0;
+    for (std::int32_t b = 0; b < lanes; ++b) {
+        max_n = std::max(max_n, positions[b] + tokens_per_lane);
+    }
+    const std::int32_t top_k_cfg = static_cast<std::int32_t>(ix.top_k);
+    const std::size_t score_lane_stride =
+        static_cast<std::size_t>(max_n) * static_cast<std::size_t>(tokens_per_lane);
+    const std::size_t idx_lane_stride =
+        static_cast<std::size_t>(top_k_cfg) * static_cast<std::size_t>(tokens_per_lane);
+
+    // Fast batched-topk path for multi-lane decode/verify (lanes > 1): when all active lanes need
+    // indexing with the same mode (blk8-pooled or T=1 unpooled) and no index reuse, launch one
+    // parallel B-CTA `indexer_topk` across all lanes instead of B serial 1-CTA launches.
+    const std::int32_t reuse_win_all =
+        amortize_indexer ? dsa_decode_index_reuse_window(is_mtp) : 0;
+    bool all_need_index = (lanes > 1) && (reuse_win_all == 0) && (tree_masks == nullptr || tree_masks->data == nullptr);
+    bool all_blk8_pool  = all_need_index && amortize_indexer && tokens_per_lane >= 2 &&
+                          tokens_per_lane <= 8 && top_k_cfg > 16;
+    bool all_unpooled_1 = all_need_index && (tokens_per_lane == 1);
+    if (all_blk8_pool || all_unpooled_1) {
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            const std::int32_t pos = positions[b];
+            const std::int32_t cap = layer_states[b]->k_cache.ne[1];
+            if (pos < 0 || pos + tokens_per_lane > cap) {
+                throw std::invalid_argument("nemochonk decode: DSA cache overflow");
+            }
+            if (pos + tokens_per_lane <= top_k_cfg || (all_blk8_pool && pos < (top_k_cfg - 8))) {
+                all_blk8_pool  = false;
+                all_unpooled_1 = false;
+                break;
+            }
+        }
+    }
+    if (all_blk8_pool || all_unpooled_1) {
+        if (!qsa_prepare_fused) {
+            for (std::int32_t b = 0; b < lanes; ++b) {
+                LayerDecodeState& ls   = *layer_states[b];
+                const std::int32_t pos = positions[b];
+                const std::int32_t off = b * tokens_per_lane;
+                Tensor k_b  = rec.k.slice(1, off, tokens_per_lane);
+                Tensor v_b  = rec.v.slice(1, off, tokens_per_lane);
+                Tensor ik_b = rec.ik.slice(1, off, tokens_per_lane);
+                append_dsa_cache(k_b, ls.k_cache, ls.k_scales, pos, tokens_per_lane, stream, "decode k");
+                append_dsa_cache(v_b, ls.v_cache, ls.v_scales, pos, tokens_per_lane, stream, "decode v");
+                append_dsa_cache(ik_b, ls.ik_cache, ls.ik_scales, pos, tokens_per_lane, stream, "decode ik");
+            }
+        }
+        auto pscope = dsa_arena.scope();
+        const std::int32_t k_sel = all_blk8_pool ? (top_k_cfg - 8) : top_k_cfg;
+        Tensor idx_blk_all = all_blk8_pool ? dsa_arena.alloc(DType::I32, {k_sel, lanes})
+                                           : Tensor(d_idx, DType::I32, {k_sel, lanes});
+        Tensor iq_blk_all  = all_blk8_pool ? dsa_arena.alloc(DType::BF16, {id, ih, lanes}) : Tensor{};
+        Tensor iw_blk_all  = all_blk8_pool ? dsa_arena.alloc(DType::BF16, {ih, lanes}) : Tensor{};
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            LayerDecodeState& ls   = *layer_states[b];
+            const std::int32_t pos = positions[b];
+            const std::int32_t n   = pos + tokens_per_lane;
+            const std::int32_t off = b * tokens_per_lane;
+            Tensor ik_c            = ls.ik_cache.slice(1, 0, n);
+            const bool fp8_ik      = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
+            Tensor iks_c           = fp8_ik ? ls.ik_scales.slice(0, 0, n) : Tensor{};
+            Tensor scores_b(d_scores + static_cast<std::size_t>(b) * max_n, DType::FP32, {n, 1});
+            Tensor len_b(d_lens + b, DType::I32, {1});
+            if (all_blk8_pool) {
+                Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
+                Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
+                Tensor iqb  = iq_blk_all.slice(2, b, 1);
+                Tensor iwb  = iw_blk_all.slice(1, b, 1);
+                ops::indexer_pool_q_blk8(iq3, iw_b, iqb, iwb, len_b, pos, stream);
+                ops::indexer_scores(iqb, ik_c, iwb, scores_b, ih, id, wts_scale, stream,
+                                    fp8_ik ? &iks_c : nullptr);
+            } else {
+                ops::fill_causal_lens(len_b, pos + 1, stream);
+                Tensor iq3  = rec.iq.slice(1, off, 1).view({id, ih, 1});
+                Tensor iw_b = rec.iw.slice(1, off, 1);
+                ops::indexer_scores(iq3, ik_c, iw_b, scores_b, ih, id, wts_scale, stream,
+                                    fp8_ik ? &iks_c : nullptr);
+            }
+        }
+        Tensor scores_all(d_scores, DType::FP32, {max_n, lanes});
+        Tensor lens_all(d_lens, DType::I32, {lanes});
+        ops::indexer_topk(scores_all, lens_all, nullptr, idx_blk_all, k_sel, 0, stream, &dsa_arena);
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            LayerDecodeState& ls   = *layer_states[b];
+            const std::int32_t pos = positions[b];
+            const std::int32_t n   = pos + tokens_per_lane;
+            const std::int32_t off = b * tokens_per_lane;
+            Tensor q3   = rec.q.slice(1, off, tokens_per_lane).view({kd, qh, tokens_per_lane});
+            Tensor out3 = rec.attn.slice(1, off, tokens_per_lane).view({kd, qh, tokens_per_lane});
+            Tensor k_c  = ls.k_cache.slice(1, 0, n);
+            Tensor v_c  = ls.v_cache.slice(1, 0, n);
+            const bool fp8_kv  = (ls.k_cache.dtype == DType::FP8_E4M3FN);
+            Tensor ks_c        = fp8_kv ? ls.k_scales.slice(0, 0, n) : Tensor{};
+            Tensor vs_c        = fp8_kv ? ls.v_scales.slice(0, 0, n) : Tensor{};
+            const Tensor* ks_p = fp8_kv ? &ks_c : nullptr;
+            const Tensor* vs_p = fp8_kv ? &vs_c : nullptr;
+            if (all_blk8_pool) {
+                Tensor idx(d_idx + static_cast<std::size_t>(b) * idx_lane_stride, DType::I32,
+                           {top_k_cfg, tokens_per_lane});
+                ops::indexer_broadcast_blk8_idx(idx_blk_all.slice(1, b, 1), idx, pos, stream);
+                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
+                                                &dsa_arena, ks_p, vs_p, batch_split_attention);
+            } else {
+                Tensor idx = idx_blk_all.slice(1, b, 1);
+                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
+                                                &dsa_arena, ks_p, vs_p, batch_split_attention);
+            }
+        }
+        return;
+    }
+
     for (std::int32_t b = 0; b < lanes; ++b) {
         LayerDecodeState& ls     = *layer_states[b];
         const std::int32_t pos   = positions[b];
@@ -908,6 +1063,9 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         if (pos < 0 || pos + tokens_per_lane > cap) {
             throw std::invalid_argument("nemochonk decode: DSA cache overflow");
         }
+        float* lane_scores        = d_scores + static_cast<std::size_t>(b) * score_lane_stride;
+        std::int32_t* lane_lens   = d_lens + static_cast<std::size_t>(b) * static_cast<std::size_t>(tokens_per_lane);
+        std::int32_t* lane_idx    = d_idx + static_cast<std::size_t>(b) * idx_lane_stride;
         const std::int32_t off = b * tokens_per_lane;
         if (!qsa_prepare_fused) {
             Tensor k_b  = rec.k.slice(1, off, tokens_per_lane);
@@ -928,59 +1086,96 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         Tensor vs_c        = fp8_kv ? ls.v_scales.slice(0, 0, n) : Tensor{};
         const Tensor* ks_p = fp8_kv ? &ks_c : nullptr;
         const Tensor* vs_p = fp8_kv ? &vs_c : nullptr;
-        const std::int32_t top_k = static_cast<std::int32_t>(ix.top_k);
+        const std::int32_t top_k = top_k_cfg;
+        const std::int32_t* lane_tree_masks =
+            (tree_masks != nullptr && tree_masks->data != nullptr)
+                ? (static_cast<const std::int32_t*>(tree_masks->data) +
+                   static_cast<std::int64_t>(b) * tokens_per_lane)
+                : nullptr;
         if (n <= top_k) {
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, pos, out3, attn_scale, stream,
-                                            &dsa_arena, ks_p, vs_p, batch_split_attention);
+                                            &dsa_arena, ks_p, vs_p, batch_split_attention,
+                                            lane_tree_masks);
         } else {
             const std::int32_t reuse_win =
                 amortize_indexer ? dsa_decode_index_reuse_window(is_mtp) : 0;
             constexpr std::int32_t kAmortizeMinDepth = 8192;
             const bool can_reuse =
-                reuse_win > 0 && n >= kAmortizeMinDepth && ls.cached_idx.data != nullptr &&
-                top_k > reuse_win && tokens_per_lane <= reuse_win && pos >= (top_k - reuse_win);
+                lane_tree_masks == nullptr && reuse_win > 0 && n >= kAmortizeMinDepth &&
+                ls.cached_idx.data != nullptr && top_k > reuse_win &&
+                tokens_per_lane <= reuse_win && pos >= (top_k - reuse_win);
+            const bool can_blk8_pool =
+                amortize_indexer &&
+                tokens_per_lane >= 2 && tokens_per_lane <= 8 &&
+                top_k > 16 && pos >= (top_k - 8);
             if (can_reuse) {
                 const bool hit =
                     ls.cached_idx_pos >= 0 && pos >= ls.cached_idx_pos && ls.cached_idx_k > 0 &&
                     (pos + tokens_per_lane - ls.cached_idx_pos) <= (top_k - ls.cached_idx_k);
                 if (!hit) {
                     const std::int32_t k_hist = top_k - reuse_win;
-                    Tensor lens1(d_lens, DType::I32, {1});
+                    Tensor lens1(lane_lens, DType::I32, {1});
                     ops::fill_causal_lens(lens1, pos, stream);
                     Tensor iq0  = rec.iq.slice(1, off, 1).view({id, ih, 1});
                     Tensor iw0  = rec.iw.slice(1, off, 1);
                     Tensor ik_h = ls.ik_cache.slice(1, 0, pos);
                     const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
                     Tensor iks_h      = fp8_ik ? ls.ik_scales.slice(0, 0, pos) : Tensor{};
-                    Tensor scores1(d_scores, DType::FP32, {pos, 1});
+                    Tensor scores1(lane_scores, DType::FP32, {pos, 1});
                     ops::indexer_scores(iq0, ik_h, iw0, scores1, ih, id, wts_scale, stream,
                                         fp8_ik ? &iks_h : nullptr);
                     Tensor dst_cached = ls.cached_idx.slice(0, 0, k_hist).view({k_hist, 1});
-                    ops::indexer_topk(scores1, lens1, nullptr, dst_cached, k_hist, 0, stream);
+                    ops::indexer_topk(scores1, lens1, nullptr, dst_cached, k_hist, 0, stream, &dsa_arena);
                     ls.cached_idx_pos = pos;
                     ls.cached_idx_k   = k_hist;
                 }
-                Tensor idx(d_idx, DType::I32, {top_k, tokens_per_lane});
+                Tensor idx(lane_idx, DType::I32, {top_k, tokens_per_lane});
                 ops::indexer_expand_cached_idx(ls.cached_idx, idx, ls.cached_idx_k,
                                                ls.cached_idx_pos, pos, stream);
                 ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
                                                 &dsa_arena, ks_p, vs_p, batch_split_attention);
+            } else if (can_blk8_pool) {
+                auto pscope = dsa_arena.scope();
+                const std::int32_t k_pool = top_k - 8;
+                Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
+                Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
+                Tensor ik_c = ls.ik_cache.slice(1, 0, n);
+                const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
+                Tensor iks_c      = fp8_ik ? ls.ik_scales.slice(0, 0, n) : Tensor{};
+                Tensor iq_blk  = dsa_arena.alloc(DType::BF16, {id, ih, 1});
+                Tensor iw_blk  = dsa_arena.alloc(DType::BF16, {ih, 1});
+                Tensor len_blk(lane_lens, DType::I32, {1});
+                Tensor idx_blk = dsa_arena.alloc(DType::I32, {k_pool, 1});
+                ops::indexer_pool_q_blk8(iq3, iw_b, iq_blk, iw_blk, len_blk, pos, stream);
+                Tensor scores(lane_scores, DType::FP32, {n, 1});
+                ops::indexer_scores(iq_blk, ik_c, iw_blk, scores, ih, id, wts_scale, stream,
+                                    fp8_ik ? &iks_c : nullptr);
+                ops::indexer_topk(scores, len_blk, nullptr, idx_blk, k_pool, 0, stream, &dsa_arena);
+                Tensor idx(lane_idx, DType::I32, {top_k, tokens_per_lane});
+                ops::indexer_broadcast_blk8_idx(idx_blk, idx, pos, stream);
+                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
+                                                &dsa_arena, ks_p, vs_p, batch_split_attention,
+                                                lane_tree_masks);
             } else {
-                Tensor lens(d_lens, DType::I32, {tokens_per_lane});
+                Tensor lens(lane_lens, DType::I32, {tokens_per_lane});
                 ops::fill_causal_lens(lens, pos + 1, stream);
                 Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
                 Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
                 Tensor ik_c = ls.ik_cache.slice(1, 0, n);
                 const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
                 Tensor iks_c      = fp8_ik ? ls.ik_scales.slice(0, 0, n) : Tensor{};
-                Tensor scores(d_scores, DType::FP32, {n, tokens_per_lane});
+                Tensor scores(lane_scores, DType::FP32, {n, tokens_per_lane});
                 ops::indexer_scores(iq3, ik_c, iw_b, scores, ih, id, wts_scale, stream,
                                     fp8_ik ? &iks_c : nullptr);
+                if (lane_tree_masks != nullptr) {
+                    ops::dsa_mask_indexer_scores_tree(scores, lane_tree_masks, pos, stream);
+                }
                 const std::int32_t k_eff = std::min<std::int32_t>(top_k, n);
-                Tensor idx(d_idx, DType::I32, {k_eff, tokens_per_lane});
-                ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
+                Tensor idx(lane_idx, DType::I32, {k_eff, tokens_per_lane});
+                ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream, &dsa_arena);
                 ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
-                                                &dsa_arena, ks_p, vs_p, batch_split_attention);
+                                                &dsa_arena, ks_p, vs_p, batch_split_attention,
+                                                lane_tree_masks);
             }
         }
     }
@@ -992,7 +1187,17 @@ void build_gdp_ptr_table(const Config& c, std::int32_t lanes, SequenceState* con
     if (gdp_layers <= 0) return;
     const std::size_t stride_slot =
         static_cast<std::size_t>(gdp_layers) * BatchDecodeGraph::kMaxLanes;
-    std::vector<std::uint64_t> h_ptrs(7 * stride_slot, 0ULL);
+    const std::size_t total_entries = 7 * stride_slot;
+    constexpr std::size_t kStackEntries = 7ULL * 64ULL * BatchDecodeGraph::kMaxLanes;
+    std::array<std::uint64_t, kStackEntries> stack_ptrs{};
+    std::vector<std::uint64_t> heap_ptrs;
+    std::uint64_t* h_ptrs = nullptr;
+    if (total_entries <= kStackEntries) {
+        h_ptrs = stack_ptrs.data();
+    } else {
+        heap_ptrs.assign(total_entries, 0ULL);
+        h_ptrs = heap_ptrs.data();
+    }
     const auto& gc        = c.text.gdp;
     const std::int64_t qw = static_cast<std::int64_t>(gc.key_width());
     const std::int64_t kw = static_cast<std::int64_t>(gc.k_width());
@@ -1021,67 +1226,86 @@ void build_gdp_ptr_table(const Config& c, std::int32_t lanes, SequenceState* con
         }
         ++g;
     }
-    if (cudaMemcpyAsync(d_gdp_ptrs, h_ptrs.data(), h_ptrs.size() * sizeof(std::uint64_t),
+    if (cudaMemcpyAsync(d_gdp_ptrs, h_ptrs, total_entries * sizeof(std::uint64_t),
                         cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         throw std::runtime_error("nemochonk batch: GDP pointer table upload failed");
     }
 }
 
 void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32_t capacity,
-                                std::int32_t tokens_per_lane, std::int32_t gdp_layers) {
-    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(48ULL << 20); }
-    if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(8ULL << 20); }
-    if (g.d_gdp_ptrs == nullptr || g.gdp_layers < gdp_layers) {
-        if (g.d_gdp_ptrs != nullptr) { cudaFree(g.d_gdp_ptrs); g.d_gdp_ptrs = nullptr; }
+                                std::int32_t lanes, std::int32_t tokens_per_lane,
+                                std::int32_t gdp_layers) {
+    auto& graph_arena = g.shared != nullptr ? g.shared->graph_arena : g.graph_arena;
+    auto& dsa_arena   = g.shared != nullptr ? g.shared->dsa_arena   : g.dsa_arena;
+    auto& d_gdp_ptrs  = g.shared != nullptr ? g.shared->d_gdp_ptrs  : g.d_gdp_ptrs;
+    auto& g_gdp_l     = g.shared != nullptr ? g.shared->gdp_layers  : g.gdp_layers;
+    auto& d_scores    = g.shared != nullptr ? g.shared->d_scores    : g.d_scores;
+    auto& scores_cap  = g.shared != nullptr ? g.shared->scores_cap  : g.scores_cap;
+    auto& d_lens      = g.shared != nullptr ? g.shared->d_lens      : g.d_lens;
+    auto& lens_cap    = g.shared != nullptr ? g.shared->lens_cap    : g.lens_cap;
+    auto& d_idx       = g.shared != nullptr ? g.shared->d_idx       : g.d_idx;
+    auto& idx_cap     = g.shared != nullptr ? g.shared->idx_cap     : g.idx_cap;
+
+    if (!graph_arena) { graph_arena = std::make_unique<DeviceArena>(48ULL << 20); }
+    if (!dsa_arena) { dsa_arena = std::make_unique<DeviceArena>(8ULL << 20); }
+    if (d_gdp_ptrs == nullptr || g_gdp_l < gdp_layers) {
+        if (d_gdp_ptrs != nullptr) { cudaFree(d_gdp_ptrs); d_gdp_ptrs = nullptr; }
         if (gdp_layers > 0) {
             const std::size_t bytes =
                 7ULL * static_cast<std::size_t>(gdp_layers) * BatchDecodeGraph::kMaxLanes * 8ULL;
-            if (cudaMalloc(&g.d_gdp_ptrs, bytes) != cudaSuccess) {
+            if (cudaMalloc(&d_gdp_ptrs, bytes) != cudaSuccess) {
                 throw std::runtime_error("nemochonk batch graph: d_gdp_ptrs alloc failed");
             }
         }
-        g.gdp_layers = gdp_layers;
+        g_gdp_l = gdp_layers;
     }
-    const std::int32_t need_scores = capacity * std::max<std::int32_t>(tokens_per_lane, 1);
-    if (g.d_scores == nullptr || g.scores_cap < need_scores) {
-        if (g.d_scores != nullptr) { cudaFree(g.d_scores); g.d_scores = nullptr; }
-        if (cudaMalloc(&g.d_scores, static_cast<std::size_t>(need_scores) * sizeof(float)) != cudaSuccess) {
+    const std::int32_t total_toks = std::max<std::int32_t>(lanes * tokens_per_lane, 1);
+    const std::int32_t need_scores = capacity * total_toks;
+    if (d_scores == nullptr || scores_cap < need_scores) {
+        if (d_scores != nullptr) { cudaFree(d_scores); d_scores = nullptr; }
+        if (cudaMalloc(&d_scores, static_cast<std::size_t>(need_scores) * sizeof(float)) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: d_scores alloc failed");
         }
-        g.scores_cap = need_scores;
+        scores_cap = need_scores;
     }
-    if (g.d_lens == nullptr) {
-        if (cudaMalloc(&g.d_lens, 16 * sizeof(std::int32_t)) != cudaSuccess) {
+    const std::int32_t need_lens = std::max<std::int32_t>(16, total_toks);
+    if (d_lens == nullptr || lens_cap < need_lens) {
+        if (d_lens != nullptr) { cudaFree(d_lens); d_lens = nullptr; }
+        if (cudaMalloc(&d_lens, static_cast<std::size_t>(need_lens) * sizeof(std::int32_t)) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: d_lens alloc failed");
         }
+        lens_cap = need_lens;
     }
     const std::int32_t need_idx =
-        static_cast<std::int32_t>(c.text.indexer.top_k) * std::max<std::int32_t>(tokens_per_lane, 1);
-    if (g.d_idx == nullptr || g.idx_cap < need_idx) {
-        if (g.d_idx != nullptr) { cudaFree(g.d_idx); g.d_idx = nullptr; }
-        if (cudaMalloc(&g.d_idx, static_cast<std::size_t>(need_idx) * sizeof(std::int32_t)) != cudaSuccess) {
+        static_cast<std::int32_t>(c.text.indexer.top_k) * total_toks;
+    if (d_idx == nullptr || idx_cap < need_idx) {
+        if (d_idx != nullptr) { cudaFree(d_idx); d_idx = nullptr; }
+        if (cudaMalloc(&d_idx, static_cast<std::size_t>(need_idx) * sizeof(std::int32_t)) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: d_idx alloc failed");
         }
-        g.idx_cap = need_idx;
+        idx_cap = need_idx;
     }
 }
 
-void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t capacity) {
+void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t capacity,
+                              std::int32_t lanes) {
     if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(16ULL << 20); }
     if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(4ULL << 20); }
-    if (g.d_scores == nullptr || g.scores_cap < capacity) {
+    const std::int32_t need_scores = capacity * std::max<std::int32_t>(lanes, 1);
+    if (g.d_scores == nullptr || g.scores_cap < need_scores) {
         if (g.d_scores != nullptr) { cudaFree(g.d_scores); g.d_scores = nullptr; }
-        if (cudaMalloc(&g.d_scores, static_cast<std::size_t>(capacity) * sizeof(float)) != cudaSuccess) {
+        if (cudaMalloc(&g.d_scores, static_cast<std::size_t>(need_scores) * sizeof(float)) != cudaSuccess) {
             throw std::runtime_error("nemochonk mtp graph: d_scores alloc failed");
         }
-        g.scores_cap = capacity;
+        g.scores_cap = need_scores;
     }
     if (g.d_lens == nullptr) {
         if (cudaMalloc(&g.d_lens, 8 * sizeof(std::int32_t)) != cudaSuccess) {
             throw std::runtime_error("nemochonk mtp graph: d_lens alloc failed");
         }
     }
-    const std::int32_t need_idx = static_cast<std::int32_t>(c.text.indexer.top_k);
+    const std::int32_t need_idx =
+        static_cast<std::int32_t>(c.text.indexer.top_k) * std::max<std::int32_t>(lanes, 1);
     if (g.d_idx == nullptr || g.idx_cap < need_idx) {
         if (g.d_idx != nullptr) { cudaFree(g.d_idx); g.d_idx = nullptr; }
         if (cudaMalloc(&g.d_idx, static_cast<std::size_t>(need_idx) * sizeof(std::int32_t)) != cudaSuccess) {
@@ -1096,23 +1320,24 @@ void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t cap
 void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                      SequenceState* state, MoeSideStream* moe_side, const ForwardFastPaths& fast,
-                     const VisionOverlay* vision) {
+                     const VisionOverlay* vision, const DFlashFeatureSink* features) {
     const std::int32_t start_position = state != nullptr ? state->position : 0;
     if (state != nullptr && (start_position < 0 || start_position + ids.ne[0] > state->capacity)) {
         throw std::invalid_argument("nemochonk prefill: sequence exceeds state capacity");
     }
     run_trunk_forward(p, c, ids, hidden, logits, arena, execution, state, start_position, nullptr,
-                      moe_side, fast, vision);
+                      moe_side, fast, vision, features);
 }
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                    SequenceState& state, GdpReplayRecord* replay, const ForwardFastPaths& fast) {
+                    SequenceState& state, GdpReplayRecord* replay, const ForwardFastPaths& fast,
+                    const DFlashFeatureSink* features) {
     if (state.position < 0 || state.position + ids.ne[0] > state.capacity) {
         throw std::invalid_argument("nemochonk verify: sequence exceeds state capacity");
     }
     run_trunk_forward(p, c, ids, hidden, logits, arena, execution, &state, state.position, replay,
-                      nullptr, fast);
+                      nullptr, fast, nullptr, features);
 }
 
 void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lanes,
@@ -1120,8 +1345,11 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                          Tensor* logits, Tensor* screened_out, WorkspaceArena& arena,
                          DeviceExecutionView execution, SequenceState* const* states,
                          GdpReplayRecord* const* replays, bool allow_draft_prune,
-                         std::uint32_t base_token_mask, MoeSideStream* moe_side,
-                         BatchDecodeGraph* graph, const ForwardFastPaths& fast) {
+                         std::uint64_t base_token_mask, MoeSideStream* moe_side,
+                         BatchDecodeGraph* graph, const ForwardFastPaths& fast,
+                         const DFlashFeatureSink* features, CompactHeadOutput* compact_out,
+                         const Tensor* tree_rows, const Tensor* tree_masks,
+                         std::uint64_t lead_token_mask) {
     const auto& t                    = c.text;
     const cudaStream_t stream        = execution.stream;
     const std::int32_t tokens        = lanes * tokens_per_lane;
@@ -1129,7 +1357,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     const std::int32_t streams_count = static_cast<std::int32_t>(t.residual.streams);
     const std::int32_t layers        = static_cast<std::int32_t>(t.num_hidden_layers);
     const std::int32_t vocab         = static_cast<std::int32_t>(t.vocab_size);
-    if (lanes <= 0 || lanes > BatchDecodeGraph::kMaxLanes || tokens_per_lane <= 0 || tokens > 16) {
+    if (lanes <= 0 || lanes > BatchDecodeGraph::kMaxLanes || tokens_per_lane <= 0 || tokens > 64) {
         throw std::invalid_argument("nemochonk batch_trunk_forward: invalid batch geometry");
     }
     if (ids.ne[0] != tokens || hidden.ne[0] != hidden_size || hidden.ne[1] != tokens) {
@@ -1154,9 +1382,23 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     const bool recording = (replays != nullptr);
     const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
-    const bool do_screen = (screened_out != nullptr && p.output_head_screen.has_value());
+    const bool use_tiered_target =
+        p.output_head_tiered.has_value() && p.output_head_tiered->valid() &&
+        p.output_head_tiered->hot_rows > 0 &&
+        p.output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
+    const bool do_screen =
+        (screened_out != nullptr && (p.output_head_screen.has_value() || use_tiered_target));
+    const bool do_compact =
+        (compact_out != nullptr && (p.output_head_screen.has_value() || use_tiered_target));
 
     const auto replay_graph = [&](BatchDecodeGraph& g) {
+        ensure_batch_graph_scratch(g, c, max_cap, lanes, tokens_per_lane, gdp_layers);
+        auto* g_gdp    = g.shared != nullptr ? g.shared->d_gdp_ptrs : g.d_gdp_ptrs;
+        auto* g_scores = g.shared != nullptr ? g.shared->d_scores   : g.d_scores;
+        auto* g_lens   = g.shared != nullptr ? g.shared->d_lens     : g.d_lens;
+        auto* g_idx    = g.shared != nullptr ? g.shared->d_idx      : g.d_idx;
+        auto& g_dsa    = g.shared != nullptr ? *g.shared->dsa_arena : *g.dsa_arena;
+        build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, g_gdp, stream);
         const std::size_t dsa_count = g.dsa_records.size();
         for (std::size_t s = 0; s < dsa_count; ++s) {
             if (cudaGraphLaunch(g.segments[s], stream) != cudaSuccess) {
@@ -1168,9 +1410,9 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                 lstates[b] = &states[b]->layers[static_cast<std::size_t>(rec.layer)];
             }
             dsa_batch_cache_and_attend(c, lanes, tokens_per_lane, lstates.data(), positions.data(),
-                                       rec, g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream,
+                                       rec, g_scores, g_lens, g_idx, g_dsa, stream,
                                        fast.qsa_prepare_fused, fast.batch_split_attention,
-                                       fast.qsa_blk8_pool);
+                                       fast.qsa_blk8_pool, false, tree_masks);
         }
         if (cudaGraphLaunch(g.segments[dsa_count], stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: final segment launch failed");
@@ -1179,19 +1421,30 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     };
 
     if (graph != nullptr) {
-        void* logits_ptr   = logits != nullptr ? logits->data : nullptr;
-        void* screened_ptr = do_screen ? screened_out->data : nullptr;
+        void* logits_ptr         = logits != nullptr ? logits->data : nullptr;
+        void* screened_ptr       = do_screen ? screened_out->data : nullptr;
+        void* compact_ids_ptr    = do_compact ? compact_out->ids.data : nullptr;
+        void* compact_logits_ptr = do_compact ? compact_out->logits.data : nullptr;
+        void* compact_counts_ptr = do_compact ? compact_out->counts.data : nullptr;
+        void* feature_sink_ptr    = (features != nullptr) ? static_cast<void*>(features->destination) : nullptr;
+        const void* tr_ptr        = (tree_rows != nullptr) ? tree_rows->data : nullptr;
+        const void* tm_ptr        = (tree_masks != nullptr) ? tree_masks->data : nullptr;
         bool match = !graph->segments.empty() && graph->params == &p && graph->lanes == lanes &&
                      graph->tokens_per_lane == tokens_per_lane && graph->recording == recording &&
                      graph->allow_draft_prune == allow_draft_prune &&
                      graph->base_token_mask == base_token_mask &&
+                     graph->lead_token_mask == lead_token_mask &&
                      graph->use_moe_side == use_side && graph->ids_ptr == ids.data &&
                      graph->hidden_ptr == hidden.data && graph->logits_ptr == logits_ptr &&
-                     graph->screened_ptr == screened_ptr;
+                     graph->screened_ptr == screened_ptr &&
+                     graph->compact_ids_ptr == compact_ids_ptr &&
+                     graph->compact_logits_ptr == compact_logits_ptr &&
+                     graph->compact_counts_ptr == compact_counts_ptr &&
+                     graph->feature_sink_ptr == feature_sink_ptr &&
+                     graph->tree_rows_ptr == tr_ptr && graph->tree_masks_ptr == tm_ptr;
         if (match) {
             for (std::int32_t b = 0; b < lanes; ++b) {
-                if (graph->state_keys[b] != state_key_of(*states[b]) ||
-                    graph->replay_keys[b] != (recording ? static_cast<void*>(replays[b]) : nullptr)) {
+                if (graph->replay_keys[b] != (recording ? static_cast<void*>(replays[b]) : nullptr)) {
                     match = false;
                     break;
                 }
@@ -1203,26 +1456,33 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         }
 
         graph->reset_segments();
-        ensure_batch_graph_scratch(*graph, c, max_cap, tokens_per_lane, gdp_layers);
-        build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, graph->d_gdp_ptrs, stream);
+        ensure_batch_graph_scratch(*graph, c, max_cap, lanes, tokens_per_lane, gdp_layers);
+        auto* g_gdp = graph->shared != nullptr ? graph->shared->d_gdp_ptrs : graph->d_gdp_ptrs;
+        build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, g_gdp, stream);
 
-        graph->params            = &p;
-        graph->lanes             = lanes;
-        graph->tokens_per_lane   = tokens_per_lane;
-        graph->recording         = recording;
-        graph->allow_draft_prune = allow_draft_prune;
-        graph->base_token_mask   = base_token_mask;
-        graph->use_moe_side      = use_side;
-        graph->ids_ptr           = ids.data;
-        graph->hidden_ptr        = hidden.data;
-        graph->logits_ptr        = logits_ptr;
-        graph->screened_ptr      = screened_ptr;
+        graph->params             = &p;
+        graph->lanes              = lanes;
+        graph->tokens_per_lane    = tokens_per_lane;
+        graph->recording          = recording;
+        graph->allow_draft_prune  = allow_draft_prune;
+        graph->base_token_mask    = base_token_mask;
+        graph->lead_token_mask    = lead_token_mask;
+        graph->use_moe_side       = use_side;
+        graph->ids_ptr            = ids.data;
+        graph->hidden_ptr         = hidden.data;
+        graph->logits_ptr         = logits_ptr;
+        graph->screened_ptr       = screened_ptr;
+        graph->compact_ids_ptr    = compact_ids_ptr;
+        graph->compact_logits_ptr = compact_logits_ptr;
+        graph->compact_counts_ptr = compact_counts_ptr;
+        graph->feature_sink_ptr   = feature_sink_ptr;
+        graph->tree_rows_ptr      = tr_ptr;
+        graph->tree_masks_ptr     = tm_ptr;
         for (std::int32_t b = 0; b < lanes; ++b) {
-            graph->state_keys[b]  = state_key_of(*states[b]);
             graph->replay_keys[b] = recording ? static_cast<void*>(replays[b]) : nullptr;
         }
 
-        WorkspaceArena& ga = *graph->graph_arena;
+        WorkspaceArena& ga = graph->shared != nullptr ? *graph->shared->graph_arena : *graph->graph_arena;
         auto gscope        = ga.scope();
         begin_segment(stream);
         bool capturing = true;
@@ -1257,12 +1517,13 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                 if (lp.is_gdp) {
                     if (lp.is_moe && lp.has_ffn && use_side) {
                         moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
-                                      allow_draft_prune, base_token_mask, fast);
+                                      allow_draft_prune, base_token_mask, fast,
+                                      tree_rows == nullptr, lanes, lead_token_mask);
                         side_forked = true;
                     }
                     gdp_attention_batched(c, lp.gdp, attn_in, mixer, ga, stream, lanes,
-                                          tokens_per_lane, graph->d_gdp_ptrs, gdp_layers, gdp_idx++,
-                                          replays, fast);
+                                          tokens_per_lane, g_gdp, gdp_layers, gdp_idx++,
+                                          replays, fast, tree_rows);
                 } else {
                     const auto& ac       = t.attention;
                     const auto& ix       = t.indexer;
@@ -1290,7 +1551,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                     capturing = true;
                     if (lp.is_moe && lp.has_ffn && use_side) {
                         moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
-                                      allow_draft_prune, base_token_mask, fast);
+                                      allow_draft_prune, base_token_mask, fast,
+                                      tree_rows == nullptr, lanes, lead_token_mask);
                         side_forked = true;
                     }
                     project_into(lp.dsa.wo, attn, mixer, ga, stream, fast);
@@ -1309,7 +1571,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                             ops::residual_add(routed_out, update, stream);
                         } else {
                             moe_routed_into(c, lp.moe, shortcut, routed_out, ga, stream,
-                                            allow_draft_prune, base_token_mask, fast);
+                                            allow_draft_prune, base_token_mask, fast,
+                                            tree_rows == nullptr, lanes, lead_token_mask);
                             moe_shared_into(c, lp.moe, ffn_in, update, ga, stream, fast);
                             ops::residual_add(routed_out, update, stream);
                         }
@@ -1329,19 +1592,40 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                         t.residual.max_forget, next_lp.attention_connection.read,
                         next_lp.attention_norm, rd2, w2, t.rms_norm_eps, streams_count, &streams_a,
                         attn_in, out2, stream);
+                    capture_dflash_tap(features, layer, attn_in, hidden_size, tokens, stream);
                 } else {
                     ops::wide_residual_write_read2(
                         streams_a, final_upd, final_conn.write, final_conn.retention,
                         t.residual.max_forget, p.wide_residual_readout, p.final_norm, nullptr,
                         nullptr, t.rms_norm_eps, streams_count, nullptr, hidden, nullptr, stream);
+                    capture_dflash_tap(features, layer, hidden, hidden_size, tokens, stream);
                 }
             }
 
             if (logits != nullptr) { project_into(p.output_head, hidden, *logits, ga, stream); }
             if (do_screen) {
-                ops::screened_head_argmax_fp8(hidden, p.output_head.weight, *p.output_head_screen,
-                                              vocab, ops::ScreenedHeadPolicy{}, *screened_out, ga,
-                                              stream);
+                if (use_tiered_target) {
+                    ops::tiered_lm_head_argmax(hidden, Tensor{}, p.output_head.weight,
+                                               *p.output_head_tiered, *screened_out, ga, stream);
+                } else {
+                    ops::screened_head_argmax_fp8(hidden, p.output_head.weight,
+                                                  *p.output_head_screen, vocab,
+                                                  ops::ScreenedHeadPolicy{}, *screened_out, ga,
+                                                  stream);
+                }
+            }
+            if (do_compact) {
+                if (use_tiered_target) {
+                    ops::tiered_lm_head_compact(
+                        hidden, Tensor{}, p.output_head.weight, *p.output_head_tiered,
+                        ops::ScreenedHeadPolicy{.margin = 8.0F, .rescored = 64}, compact_out->ids,
+                        compact_out->logits, compact_out->counts, ga, stream);
+                } else {
+                    ops::screened_head_compact_fp8(
+                        hidden, p.output_head.weight, *p.output_head_screen, vocab,
+                        ops::ScreenedHeadPolicy{.margin = 8.0F, .rescored = 64},
+                        compact_out->ids, compact_out->logits, compact_out->counts, ga, stream);
+                }
             }
             graph->segments.push_back(end_segment(stream));
             capturing = false;
@@ -1365,9 +1649,9 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         arena.alloc(DType::I64, {std::max<std::int32_t>(1, 7 * gdp_layers * BatchDecodeGraph::kMaxLanes)});
     auto* d_gdp_ptrs = static_cast<std::uint64_t*>(gdp_ptrs_t.data);
     build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, d_gdp_ptrs, stream);
-    Tensor d_scores_t = arena.alloc(DType::FP32, {max_cap, tokens_per_lane});
-    Tensor d_lens_t   = arena.alloc(DType::I32, {tokens_per_lane});
-    Tensor d_idx_t    = arena.alloc(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k), tokens_per_lane});
+    Tensor d_scores_t = arena.alloc(DType::FP32, {max_cap, tokens});
+    Tensor d_lens_t   = arena.alloc(DType::I32, {tokens});
+    Tensor d_idx_t    = arena.alloc(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k), tokens});
 
     Tensor streams_a = alloc_bf16(arena, hidden_size, streams_count, tokens);
     Tensor attn_in   = alloc_bf16(arena, hidden_size, tokens);
@@ -1398,13 +1682,14 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             routed_out = alloc_bf16(arena, hidden_size, tokens);
             if (lp.has_ffn && use_side) {
                 moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
-                              allow_draft_prune, base_token_mask, fast);
+                              allow_draft_prune, base_token_mask, fast, tree_rows == nullptr,
+                              lanes);
                 side_forked = true;
             }
         }
         if (lp.is_gdp) {
             gdp_attention_batched(c, lp.gdp, attn_in, mixer, arena, stream, lanes, tokens_per_lane,
-                                  d_gdp_ptrs, gdp_layers, gdp_idx++, replays, fast);
+                                  d_gdp_ptrs, gdp_layers, gdp_idx++, replays, fast, tree_rows);
         } else {
             const auto& ac        = t.attention;
             const auto& ix        = t.indexer;
@@ -1433,7 +1718,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                                        static_cast<std::int32_t*>(d_lens_t.data),
                                        static_cast<std::int32_t*>(d_idx_t.data), arena, stream,
                                        fast.qsa_prepare_fused, fast.batch_split_attention,
-                                       fast.qsa_blk8_pool);
+                                       fast.qsa_blk8_pool, false, tree_masks);
             project_into(lp.dsa.wo, attn, mixer, arena, stream, fast);
         }
         if (lp.has_ffn) {
@@ -1448,7 +1733,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                     ops::residual_add(routed_out, update, stream);
                 } else {
                     moe_routed_into(c, lp.moe, shortcut, routed_out, arena, stream,
-                                    allow_draft_prune, base_token_mask, fast);
+                                    allow_draft_prune, base_token_mask, fast, tree_rows == nullptr,
+                                    lanes);
                     moe_shared_into(c, lp.moe, ffn_in, update, arena, stream, fast);
                     ops::residual_add(routed_out, update, stream);
                 }
@@ -1467,18 +1753,41 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                 streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
                 next_lp.attention_connection.read, next_lp.attention_norm, rd2, w2, t.rms_norm_eps,
                 streams_count, &streams_a, attn_in, out2, stream);
+            capture_dflash_tap(features, layer, attn_in, hidden_size, tokens, stream);
         } else {
             ops::wide_residual_write_read2(
                 streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
                 p.wide_residual_readout, p.final_norm, nullptr, nullptr, t.rms_norm_eps,
                 streams_count, nullptr, hidden, nullptr, stream);
+            capture_dflash_tap(features, layer, hidden, hidden_size, tokens, stream);
         }
     }
 
     if (logits != nullptr) { project_into(p.output_head, hidden, *logits, arena, stream); }
     if (do_screen) {
-        ops::screened_head_argmax_fp8(hidden, p.output_head.weight, *p.output_head_screen, vocab,
-                                      ops::ScreenedHeadPolicy{}, *screened_out, arena, stream);
+        if (use_tiered_target) {
+            ops::tiered_lm_head_argmax(hidden, Tensor{}, p.output_head.weight,
+                                       *p.output_head_tiered, *screened_out, arena, stream);
+        } else {
+            ops::screened_head_argmax_fp8(hidden, p.output_head.weight, *p.output_head_screen,
+                                          vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena,
+                                          stream);
+        }
+    }
+    if (do_compact) {
+        if (use_tiered_target) {
+            ops::tiered_lm_head_compact(hidden, Tensor{}, p.output_head.weight,
+                                        *p.output_head_tiered,
+                                        ops::ScreenedHeadPolicy{.margin = 8.0F, .rescored = 64},
+                                        compact_out->ids, compact_out->logits, compact_out->counts,
+                                        arena, stream);
+        } else {
+            ops::screened_head_compact_fp8(hidden, p.output_head.weight, *p.output_head_screen,
+                                           vocab,
+                                           ops::ScreenedHeadPolicy{.margin = 8.0F, .rescored = 64},
+                                           compact_out->ids, compact_out->logits,
+                                           compact_out->counts, arena, stream);
+        }
     }
     for (std::int32_t b = 0; b < lanes; ++b) { states[b]->position += tokens_per_lane; }
 }
@@ -1503,6 +1812,110 @@ void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStr
     ops::gdp_commit_multilayer(scfg, replay.gdp_layers, kept, replay.window_stride,
                                replay.k_norm_rec, replay.v_out_rec, replay.decay_rec,
                                replay.beta_rec, replay.d_ssm_ptrs, stream, replay.ssm_dtype);
+}
+
+void commit_gdp_replay_batch(std::int32_t lanes, const GdpReplayRecord* const* replays,
+                             const std::int32_t* kepts, cudaStream_t stream) {
+    if (lanes <= 0 || replays == nullptr || kepts == nullptr) { return; }
+    if (lanes == 1) {
+        commit_gdp_replay(*replays[0], kepts[0], stream);
+        return;
+    }
+    const GdpReplayRecord& r0 = *replays[0];
+    if (r0.gdp_layers <= 0) { return; }
+    bool any_kept = false;
+    ops::GdpConvCommitBatchDesc q_desc{}, k_desc{}, v_desc{};
+    ops::GdpSsmCommitBatchDesc ssm_desc{};
+    for (std::int32_t b = 0; b < lanes; ++b) {
+        const GdpReplayRecord& r = *replays[b];
+        const std::int32_t k     = kepts[b];
+        if (k > 0) { any_kept = true; }
+        q_desc.in_rec[b]      = r.q_in_rec;
+        q_desc.state_ptrs[b]  = r.d_qc_ptrs;
+        q_desc.kept[b]        = k;
+        k_desc.in_rec[b]      = r.k_in_rec;
+        k_desc.state_ptrs[b]  = r.d_kc_ptrs;
+        k_desc.kept[b]        = k;
+        v_desc.in_rec[b]      = r.v_in_rec;
+        v_desc.state_ptrs[b]  = r.d_vc_ptrs;
+        v_desc.kept[b]        = k;
+        ssm_desc.k_norm_rec[b] = r.k_norm_rec;
+        ssm_desc.v_rec[b]      = r.v_out_rec;
+        ssm_desc.decay_rec[b]  = r.decay_rec;
+        ssm_desc.beta_rec[b]   = r.beta_rec;
+        ssm_desc.ssm_ptrs[b]   = r.d_ssm_ptrs;
+        ssm_desc.kept[b]       = k;
+    }
+    if (!any_kept) { return; }
+    ops::gdp_conv_commit_multilayer_batch(r0.gdp_layers, lanes, r0.q_width, 4, r0.window_stride,
+                                          q_desc, stream);
+    ops::gdp_conv_commit_multilayer_batch(r0.gdp_layers, lanes, r0.k_width, 4, r0.window_stride,
+                                          k_desc, stream);
+    ops::gdp_conv_commit_multilayer_batch(r0.gdp_layers, lanes, r0.v_width, 4, r0.window_stride,
+                                          v_desc, stream);
+    ops::GdpScanConfig scfg;
+    scfg.heads       = r0.heads;
+    scfg.key_dim     = r0.key_dim;
+    scfg.value_dim   = r0.value_dim;
+    scfg.householder = r0.householder;
+    scfg.q_scale     = 1.0F / std::sqrt(static_cast<float>(r0.key_dim));
+    ops::gdp_commit_multilayer_batch(scfg, r0.gdp_layers, lanes, r0.window_stride, ssm_desc, stream,
+                                     r0.ssm_dtype);
+}
+
+void commit_gdp_replay_path(const GdpReplayRecord& replay, const std::int32_t* d_accepted_path,
+                            std::int32_t kept, cudaStream_t stream) {
+    if (replay.gdp_layers <= 0 || kept <= 0) { return; }
+    ops::gdp_conv_commit_multilayer_path(replay.gdp_layers, replay.q_width, 4, kept,
+                                         replay.window_stride, d_accepted_path, replay.q_in_rec,
+                                         replay.d_qc_ptrs, stream);
+    ops::gdp_conv_commit_multilayer_path(replay.gdp_layers, replay.k_width, 4, kept,
+                                         replay.window_stride, d_accepted_path, replay.k_in_rec,
+                                         replay.d_kc_ptrs, stream);
+    ops::gdp_conv_commit_multilayer_path(replay.gdp_layers, replay.v_width, 4, kept,
+                                         replay.window_stride, d_accepted_path, replay.v_in_rec,
+                                         replay.d_vc_ptrs, stream);
+    ops::GdpScanConfig scfg;
+    scfg.heads       = replay.heads;
+    scfg.key_dim     = replay.key_dim;
+    scfg.value_dim   = replay.value_dim;
+    scfg.householder = replay.householder;
+    scfg.q_scale     = 1.0F / std::sqrt(static_cast<float>(replay.key_dim));
+    ops::gdp_commit_multilayer_path(scfg, replay.gdp_layers, kept, replay.window_stride,
+                                    d_accepted_path, replay.k_norm_rec, replay.v_out_rec,
+                                    replay.decay_rec, replay.beta_rec, replay.d_ssm_ptrs, stream,
+                                    replay.ssm_dtype);
+}
+
+void compact_dsa_tree_kv(const Config& c, SequenceState& state, std::int32_t start_pos,
+                         const std::int32_t* d_accepted_path, std::int32_t kept,
+                         cudaStream_t stream) {
+    if (kept <= 1) { return; }
+    ops::DsaCompactTreeTargets targets{};
+    std::int32_t dsa_count = 0;
+    bool fp8_kv            = false;
+    bool fp8_ik            = false;
+    for (std::uint32_t layer = 0; layer < c.text.num_hidden_layers; ++layer) {
+        if (c.text.layer_types[layer] != MixerKind::Dsa) continue;
+        if (dsa_count >= ops::DsaCompactTreeTargets::kMaxLayers) {
+            throw std::invalid_argument("nemochonk compact_dsa_tree_kv: too many DSA layers");
+        }
+        auto& ls               = state.layers[layer];
+        fp8_kv                 = (ls.k_cache.dtype == DType::FP8_E4M3FN);
+        fp8_ik                 = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
+        targets.k_base[dsa_count]   = ls.k_cache.data;
+        targets.v_base[dsa_count]   = ls.v_cache.data;
+        targets.ik_base[dsa_count]  = ls.ik_cache.data;
+        targets.ks_base[dsa_count]  = fp8_kv ? static_cast<float*>(ls.k_scales.data) : nullptr;
+        targets.vs_base[dsa_count]  = fp8_kv ? static_cast<float*>(ls.v_scales.data) : nullptr;
+        targets.iks_base[dsa_count] = fp8_ik ? static_cast<float*>(ls.ik_scales.data) : nullptr;
+        ++dsa_count;
+    }
+    if (dsa_count == 0) { return; }
+    ops::dsa_compact_tree_kv(dsa_count, targets, start_pos,
+                             static_cast<std::int32_t>(c.text.attention.head_dim),
+                             static_cast<std::int32_t>(c.text.indexer.head_dim), fp8_kv, fp8_ik,
+                             d_accepted_path, kept, stream);
 }
 
 void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, const Tensor& tokens,
@@ -1541,7 +1954,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     }
     const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
-    const bool do_screen = (screened_out != nullptr && p.output_head_screen.has_value());
+    const bool do_screen     = (screened_out != nullptr && p.output_head_screen.has_value());
     const bool do_screen_top = (screened_top_rows != nullptr && screened_top_logprobs != nullptr &&
                                 p.output_head_screen.has_value());
 
@@ -1573,20 +1986,12 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                      graph->screened_top_rows == top_rows_ptr &&
                      graph->screened_top_lps == top_lps_ptr;
         if (match) {
-            for (std::int32_t b = 0; b < lanes; ++b) {
-                if (graph->state_keys[b] != states[b]->mtp.k_cache.data) {
-                    match = false;
-                    break;
-                }
-            }
-        }
-        if (match) {
             replay_mtp(*graph);
             return;
         }
 
         graph->reset_segments();
-        ensure_mtp_graph_scratch(*graph, c, max_cap);
+        ensure_mtp_graph_scratch(*graph, c, max_cap, lanes);
         graph->params            = &p;
         graph->lanes             = lanes;
         graph->use_moe_side      = use_side;
@@ -1597,7 +2002,6 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         graph->screened_ptr      = screened_ptr;
         graph->screened_top_rows = top_rows_ptr;
         graph->screened_top_lps  = top_lps_ptr;
-        for (std::int32_t b = 0; b < lanes; ++b) { graph->state_keys[b] = states[b]->mtp.k_cache.data; }
 
         WorkspaceArena& ga = *graph->graph_arena;
         auto gscope        = ga.scope();
@@ -1752,9 +2156,9 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     Tensor ik     = alloc_bf16(arena, id, lanes);
     ops::layer_norm(ik_raw, ml.indexer.k_norm, ml.indexer.k_norm_bias, ix.norm_eps, ik, stream);
     Tensor attn   = alloc_bf16(arena, qh * kd, lanes);
-    Tensor d_sc   = arena.alloc(DType::FP32, {max_cap, 1});
-    Tensor d_ln   = arena.alloc(DType::I32, {1});
-    Tensor d_ix   = arena.alloc(DType::I32, {static_cast<std::int32_t>(ix.top_k), 1});
+    Tensor d_sc   = arena.alloc(DType::FP32, {max_cap, lanes});
+    Tensor d_ln   = arena.alloc(DType::I32, {lanes});
+    Tensor d_ix   = arena.alloc(DType::I32, {static_cast<std::int32_t>(ix.top_k), lanes});
     DecodeGraph::DsaRecord rec{0, q, k, v, iq, ik, iw, attn};
     dsa_batch_cache_and_attend(c, lanes, 1, mtp_states.data(), positions.data(), rec,
                                static_cast<float*>(d_sc.data),
@@ -1782,7 +2186,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     if (logits != nullptr) { project_into(p.output_head, out_hiddens, *logits, arena, stream); }
     if (do_screen) {
         ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
-                                      vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena, stream);
+                                      vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena,
+                                      stream);
     }
     if (do_screen_top) {
         ops::screened_head_top_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen, vocab,

@@ -309,6 +309,82 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
     return failures;
 }
 
+int run_nope_case(int width, int batch, std::uint32_t seed, bool graph = false, int q_heads = 24,
+                  int k_heads = 8) {
+    const int tokens          = width * batch;
+    const std::size_t q_count = static_cast<std::size_t>(kHeadDim) * q_heads * tokens;
+    const std::size_t k_count = static_cast<std::size_t>(kHeadDim) * k_heads * tokens;
+    const auto q              = make_bf16_values(q_count, seed, -4.0F, 4.0F);
+    const auto k              = make_bf16_values(k_count, seed + 1U, -4.0F, 4.0F);
+    const auto q_weight       = make_bf16_values(kHeadDim, seed + 2U, 0.25F, 1.75F);
+    const auto k_weight       = make_bf16_values(kHeadDim, seed + 3U, 0.25F, 1.75F);
+    const auto q_bits         = bf16_bits(q);
+    const auto k_bits         = bf16_bits(k);
+    const auto q_weight_bits  = bf16_bits(q_weight);
+    const auto k_weight_bits  = bf16_bits(k_weight);
+
+    auto nope_oracle = [&](const std::vector<float>& input, const std::vector<float>& weight,
+                           int heads) {
+        OracleResult res{std::vector<double>(input.size()), std::vector<double>(input.size())};
+        for (int t = 0; t < tokens; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                double ss = 0.0;
+                for (int d = 0; d < kHeadDim; ++d) {
+                    const double v = input[dense_index(heads, t, h, d)];
+                    ss += v * v;
+                }
+                const double inv = 1.0 / std::sqrt(ss / static_cast<double>(kHeadDim) + kEpsilon);
+                for (int d = 0; d < kHeadDim; ++d) {
+                    const std::size_t idx = dense_index(heads, t, h, d);
+                    const double val = static_cast<double>(input[idx]) * inv *
+                                       static_cast<double>(weight[static_cast<std::size_t>(d)]);
+                    res.output[idx]     = val;
+                    res.pair_scale[idx] = std::max(std::abs(val), 1.0e-3);
+                }
+            }
+        }
+        return res;
+    };
+    const OracleResult q_expected = nope_oracle(q, q_weight, q_heads);
+    const OracleResult k_expected = nope_oracle(k, k_weight, k_heads);
+
+    GuardedDeviceBuffer q_device(q_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer k_device(k_count * sizeof(std::uint16_t));
+    q_device.copy_from_host(q_bits.data(), q_device.bytes());
+    k_device.copy_from_host(k_bits.data(), k_device.bytes());
+    DeviceBuffer q_weight_device = to_device(q_weight_bits);
+    DeviceBuffer k_weight_device = to_device(k_weight_bits);
+    Tensor q_tensor(q_device.data(), DType::BF16, {kHeadDim, q_heads, width, batch});
+    Tensor k_tensor(k_device.data(), DType::BF16, {kHeadDim, k_heads, width, batch});
+    Tensor q_weight_tensor(q_weight_device.p, DType::BF16, {kHeadDim});
+    Tensor k_weight_tensor(k_weight_device.p, DType::BF16, {kHeadDim});
+
+    execute(
+        [&](cudaStream_t stream) {
+            ops::rmsnorm_qk_nope(q_weight_tensor, k_weight_tensor, q_tensor, k_tensor, stream);
+        },
+        [&](cudaStream_t stream) {
+            cuda_check(cudaMemcpyAsync(q_device.data(), q_bits.data(), q_device.bytes(),
+                                       cudaMemcpyHostToDevice, stream),
+                       "reset q nope");
+            cuda_check(cudaMemcpyAsync(k_device.data(), k_bits.data(), k_device.bytes(),
+                                       cudaMemcpyHostToDevice, stream),
+                       "reset k nope");
+        },
+        graph);
+
+    const std::string label = "rmsnorm_qk_nope W=" + std::to_string(width) +
+                              " B=" + std::to_string(batch) + " graph=" + std::to_string(graph) +
+                              " HQ=" + std::to_string(q_heads) + " HK=" + std::to_string(k_heads);
+    int failures =
+        verify_profile(label + " q", from_device_bf16(q_device.data(), q_count), q_expected);
+    failures +=
+        verify_profile(label + " k", from_device_bf16(k_device.data(), k_count), k_expected);
+    failures += q_device.verify_guards(label + " q guards");
+    failures += k_device.verify_guards(label + " k guards");
+    return failures;
+}
+
 int run_single_case(int tokens, int first_position, std::uint32_t seed, bool graph = false,
                     const ops::RopeScaling& scaling = {}, bool scaled_api = false) {
     const std::size_t count     = static_cast<std::size_t>(kHeadDim) * kKeyHeads * tokens;
@@ -597,12 +673,15 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
     }
     failures += run_single_case(8, 131071, 0x5001U, false, {4.0F, 32768}, true);
 
-    // Qwen3.8-Flash-Next's DFlash2 rotates by theta 1e4 (prepared coefficients, unscaled).
+    // Qwen3.8-Flash-Next's and NemoChonk Nano's DFlash2 rotate by theta 1e4 (prepared coefficients).
     g_theta = 1.0e4;
     for (int position : {0, 2047, 262143}) {
         failures += run_pair_case(2, 1, position, 0x6001U, false, {}, true);
         failures += run_pair_case(8, 1, position, 0x6002U, true, {}, true);
         failures += run_pair_case(16, 8, position, 0x6003U, true, {}, true);
+        failures += run_pair_case(2, 1, position, 0x6101U, false, {}, true, 24, 8);
+        failures += run_pair_case(8, 4, position, 0x6102U, true, {}, true, 24, 8);
+        failures += run_pair_case(16, 8, position, 0x6103U, true, {}, true, 24, 8);
         failures += run_single_case(1, position, 0x6004U, false, {}, true);
         failures += run_single_case(2048, position, 0x6005U, true, {}, true);
     }
@@ -622,6 +701,14 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
     failures += run_text_wide_case(16, 2, 8320, 0x5001U);
     failures += run_text_wide_case(24, 4, 16384, 0x5002U);
     failures += run_text_wide_case(32, 2, 8320, 0x5003U);
+
+    // NemoChonk DFlash2 Layer 4 fused in-place NoPE Q/K RMSNorm (24 Q heads, 8 K heads, D=128).
+    for (int width : {1, 8, 16}) {
+        for (int batch : {1, 4, 8}) {
+            failures += run_nope_case(width, batch, 0x7000U + width * 16 + batch,
+                                      width == 16 && batch == 4);
+        }
+    }
 
     if (failures != 0) {
         std::cerr << "rmsnorm_rope failures=" << failures << '\n';

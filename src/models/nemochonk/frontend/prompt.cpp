@@ -329,9 +329,10 @@ public:
             return m.role == ChatRole::User;
         });
         control(resources_.controls.bos);
+        const bool has_user = (first_user != messages.end());
         for (auto it = messages.begin(); it != messages.end(); ++it) {
             switch (it->role) {
-            case ChatRole::System: encode_system(*it); break;
+            case ChatRole::System: encode_system(*it, !has_user); break;
             case ChatRole::User: encode_user(*it, it == first_user, input); break;
             case ChatRole::Assistant:
                 encode_assistant(*it,
@@ -341,6 +342,9 @@ public:
             case ChatRole::Developer: break; // canonicalized in build_messages
             }
         }
+        std::sort(out_.tap_frontiers.begin(), out_.tap_frontiers.end());
+        out_.tap_frontiers.erase(std::unique(out_.tap_frontiers.begin(), out_.tap_frontiers.end()),
+                                 out_.tap_frontiers.end());
     }
 
 private:
@@ -349,6 +353,12 @@ private:
     EncodedPrompt& out_;
     std::vector<const OwnedMedia*> media_parts_;
     bool writing_ = false;
+
+    void record_tap() {
+        if (!out_.ids.empty()) {
+            out_.tap_frontiers.push_back(static_cast<std::uint32_t>(out_.ids.size()));
+        }
+    }
 
     void control(int id) {
         out_.ids.push_back(id);
@@ -409,10 +419,11 @@ private:
         }
     }
 
-    void encode_system(const Message& message) {
+    void encode_system(const Message& message, bool tap_after) {
         control(resources_.controls.begin_system);
         encode_chunks(message.chunks, false);
         control(resources_.controls.end_system);
+        if (tap_after) { record_tap(); }
     }
 
     void encode_user(const Message& message, bool first_user, const PromptInput& input) {
@@ -430,6 +441,7 @@ private:
             control(resources_.controls.begin_model_settings);
             text(python_json_dump(settings));
             control(resources_.controls.end_model_settings);
+            record_tap();
         }
         control(resources_.controls.begin_inst);
         // mistral_common V15 img_first: when a user turn has text followed by a single trailing

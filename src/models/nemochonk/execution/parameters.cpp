@@ -3,9 +3,15 @@
 #include "models/nemochonk/execution/parameters.h"
 
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/weight_input.h"
+#include "infernix/ops/tiered_lm_head.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -197,7 +203,7 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
     final_norm = tensor(model, w.final_norm, {static_cast<std::int32_t>(t.hidden_size)});
     if (output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         output_head.weight.k == 3072 && output_head.weight.n > 0 &&
-        (output_head.weight.n % 16) == 0 && w.mtp.has_value()) {
+        (output_head.weight.n % 16) == 0) {
         const std::int32_t r = output_head.weight.n;
         const std::int32_t k = output_head.weight.k;
         const std::size_t q_bytes = static_cast<std::size_t>(r) * static_cast<std::size_t>(k / 4);
@@ -281,6 +287,145 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
         vision.adapter_in            = linear(model, w.vision->adapter_in, false);
         vision.adapter_out           = linear(model, w.vision->adapter_out, false);
         this->vision                 = std::move(vision);
+    }
+    if (w.dflash2 && c.dflash2) {
+        const auto& dc = *c.dflash2;
+        const auto& dw = *w.dflash2;
+        const auto h   = static_cast<std::int32_t>(t.hidden_size);
+        const auto d   = static_cast<std::int32_t>(dc.attention.head_dim);
+        const auto taps = static_cast<std::int32_t>(dc.conv_kernel);
+        const auto rank = static_cast<std::int32_t>(dc.selector_rank);
+        const auto v    = static_cast<std::int32_t>(t.vocab_size);
+        const auto joined_a16 = [&](std::initializer_list<WeightId> ids) -> LinearParameters {
+            std::vector<ops::WeightInput> rows;
+            rows.reserve(ids.size());
+            for (const WeightId id : ids) {
+                rows.push_back(ops::WeightInput{model.weight(id).view, ops::LinearPolicy::A16Only,
+                                                std::nullopt});
+            }
+            const auto single = ops::prepare_linear_weight(std::span<const ops::WeightInput>(rows));
+            LinearParameters out;
+            out.weight = single.weight;
+            if (out.weight.qtype == QType::NVFP4 && out.weight.input_scale_divisor == 0.0F) {
+                out.weight.input_scale_divisor = 1.0F;
+            }
+            out.policy = ops::LinearPolicy::A16Only;
+            return out;
+        };
+        DFlash2Parameters dp;
+        dp.feature_projection = joined_a16({dw.feature_projection});
+        dp.context_norm       = tensor(model, dw.context_norm, {h});
+        dp.final_norm         = tensor(model, dw.final_norm, {h});
+        dp.rope               = ops::prepare_rope(d, dc.rope_theta);
+        dp.layers.resize(dw.layers.size());
+        for (std::size_t i = 0; i < dw.layers.size(); ++i) {
+            const auto& lw       = dw.layers[i];
+            auto& out            = dp.layers[i];
+            out.input_norm          = tensor(model, lw.input_norm, {h});
+            out.post_attention_norm = tensor(model, lw.post_attention_norm, {h});
+            out.query_key_value     = joined_a16({lw.query, lw.key, lw.value}).weight;
+            out.context_key         = joined_a16({lw.context_key});
+            out.context_value       = joined_a16({lw.context_value});
+            out.query_norm          = tensor(model, lw.query_norm, {d});
+            out.key_norm            = tensor(model, lw.key_norm, {d});
+            out.output              = joined_a16({lw.output});
+            out.gate_up             = joined_a16({lw.gate, lw.up});
+            out.down                = joined_a16({lw.down});
+            out.attention_base      = tensor(model, lw.attention_base, {h, taps, 2});
+            out.attention_projection = joined_a16({lw.attention_projection});
+            out.mlp_base            = tensor(model, lw.mlp_base, {h, taps, 2});
+            out.mlp_projection      = joined_a16({lw.mlp_projection});
+        }
+        dp.selector_hidden      = joined_a16({dw.selector_hidden});
+        dp.predecessor_codebook = tensor(model, dw.predecessor_codebook, {rank, v});
+        dp.successor_codebook   = tensor(model, dw.successor_codebook, {rank, v});
+        this->dflash2           = std::move(dp);
+    }
+    const bool env_tiered_target = []() {
+        const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    if ((this->dflash2.has_value() || env_tiered_target) &&
+        output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        output_head.weight.k == 3072 && output_head.weight.n >= ops::kTieredLmHeadTopK) {
+        // Build the Had-32 tiered head index: default 1-bit for DFlash2 draft proposals, or
+        // 32K 3-bit hot + 1-bit cold when INFERNIX_TIERED_LM_HEAD=1 (matching Qwen4Exp).
+        std::int32_t hot_rows = env_tiered_target ? ops::kTieredLmHeadHotRows : 0;
+        if (const char* env = std::getenv("INFERNIX_TIERED_HOT_ROWS");
+            env != nullptr && env[0] != '\0') {
+            char* end         = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            if (end != env && parsed >= 0 && parsed <= static_cast<long>(t.vocab_size)) {
+                hot_rows = static_cast<std::int32_t>(parsed);
+            }
+        }
+        // When a DFlash2 drafter is attached, order the tiered head's rows so Tekken special/byte
+        // tokens [0..1255] + the highest-codebook-norm trained tokens occupy the leading 65,536
+        // rows (24 MiB 1-bit footprint -> fits in GB10 L2). Draft head_candidates scans this
+        // 64K shortlist with 0 extra VRAM while target verification still scans all 262K rows.
+        std::vector<std::int32_t> custom_order;
+        if (this->dflash2.has_value() && this->dflash2->predecessor_codebook.dtype == DType::BF16 &&
+            this->dflash2->successor_codebook.dtype == DType::BF16) {
+            const auto vocab = static_cast<std::int32_t>(t.vocab_size);
+            const auto rank  = this->dflash2->predecessor_codebook.ne[0];
+            if (rank > 0 && this->dflash2->predecessor_codebook.ne[1] == vocab &&
+                this->dflash2->successor_codebook.ne[1] == vocab) {
+                std::vector<float> scores(static_cast<std::size_t>(vocab), 0.0F);
+                constexpr std::int32_t kChunk = 4096;
+                std::vector<std::uint16_t> h_pred(static_cast<std::size_t>(kChunk) * rank);
+                std::vector<std::uint16_t> h_succ(static_cast<std::size_t>(kChunk) * rank);
+                const auto* d_pred = static_cast<const std::uint16_t*>(
+                    this->dflash2->predecessor_codebook.data);
+                const auto* d_succ = static_cast<const std::uint16_t*>(
+                    this->dflash2->successor_codebook.data);
+                const auto bf16_to_f32 = [](std::uint16_t h) noexcept -> float {
+                    const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
+                    float f                  = 0.0F;
+                    std::memcpy(&f, &bits, sizeof(float));
+                    return f;
+                };
+                for (std::int32_t v0 = 0; v0 < vocab; v0 += kChunk) {
+                    const std::int32_t count = std::min(kChunk, vocab - v0);
+                    const std::size_t bytes =
+                        static_cast<std::size_t>(count) * static_cast<std::size_t>(rank) * 2U;
+                    if (cudaMemcpy(h_pred.data(),
+                                   d_pred + static_cast<std::size_t>(v0) * rank, bytes,
+                                   cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(h_succ.data(),
+                                   d_succ + static_cast<std::size_t>(v0) * rank, bytes,
+                                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        scores.clear();
+                        break;
+                    }
+                    for (std::int32_t i = 0; i < count; ++i) {
+                        float pn2 = 0.0F, sn2 = 0.0F;
+                        const std::size_t base = static_cast<std::size_t>(i) * rank;
+                        for (std::int32_t r = 0; r < rank; ++r) {
+                            const float pv = bf16_to_f32(h_pred[base + r]);
+                            const float sv = bf16_to_f32(h_succ[base + r]);
+                            pn2 += pv * pv;
+                            sn2 += sv * sv;
+                        }
+                        scores[static_cast<std::size_t>(v0 + i)] =
+                            std::sqrt(pn2) + std::sqrt(sn2);
+                    }
+                }
+                if (scores.size() == static_cast<std::size_t>(vocab)) {
+                    custom_order.resize(static_cast<std::size_t>(vocab));
+                    std::iota(custom_order.begin(), custom_order.end(), 0);
+                    const std::int32_t pinned_prefix = std::min<std::int32_t>(1256, vocab);
+                    std::stable_sort(
+                        custom_order.begin() + pinned_prefix, custom_order.end(),
+                        [&](std::int32_t a, std::int32_t b) {
+                            return scores[static_cast<std::size_t>(a)] >
+                                   scores[static_cast<std::size_t>(b)];
+                        });
+                }
+            }
+        }
+        output_head_tiered = ops::build_tiered_lm_head(
+            Tensor{}, output_head.weight, static_cast<std::int32_t>(t.vocab_size), nullptr,
+            hot_rows, custom_order.empty() ? nullptr : custom_order.data());
     }
 }
 

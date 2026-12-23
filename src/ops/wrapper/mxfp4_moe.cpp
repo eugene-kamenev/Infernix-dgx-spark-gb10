@@ -12,7 +12,10 @@ void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const
                      std::int32_t experts, std::int32_t topk, std::int32_t latent,
                      std::int32_t inter, float clamp_scale, Tensor& act, Tensor& part, Tensor& acc,
                      cudaStream_t stream, WorkspaceArena* workspace, bool allow_draft_prune,
-                     std::uint32_t base_token_mask, float route_scale) {
+                     std::uint64_t base_token_mask, float route_scale,
+                     const Tensor* rmsnorm_weight, float rmsnorm_eps, Tensor* normed_out,
+                     bool causal_decay, std::int32_t batch_lanes,
+                     std::uint64_t lead_token_mask) {
     const std::int32_t tokens = x.ne[1];
     if (x.data == nullptr || x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[0] != latent ||
         tokens <= 0) {
@@ -42,19 +45,35 @@ void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const
         part.ne[0] != latent || part.ne[1] != topk * tokens) {
         throw std::invalid_argument("mxfp4_moe_batch: part must be contiguous BF16 [latent, topk * tokens]");
     }
-    if (acc.data == nullptr || acc.dtype != DType::FP32 || !acc.is_contiguous() ||
-        acc.ne[0] != latent || acc.ne[1] != tokens) {
+    if ((normed_out != nullptr) != (rmsnorm_weight != nullptr)) {
+        throw std::invalid_argument(
+            "mxfp4_moe_batch: rmsnorm_weight and normed_out must both be null or both non-null");
+    }
+    const bool fused_norm = (normed_out != nullptr && rmsnorm_weight != nullptr);
+    if (fused_norm && latent > 1024) {
+        throw std::invalid_argument("mxfp4_moe_batch: fused rmsnorm requires latent <= 1024");
+    }
+    if (!fused_norm && (acc.data == nullptr || acc.dtype != DType::FP32 || !acc.is_contiguous() ||
+                        acc.ne[0] != latent || acc.ne[1] != tokens)) {
         throw std::invalid_argument("mxfp4_moe_batch: acc must be contiguous FP32 [latent, tokens]");
+    }
+    if (fused_norm && (normed_out->data == nullptr || normed_out->dtype != DType::BF16 ||
+                       !normed_out->is_contiguous() || normed_out->ne[0] != latent ||
+                       normed_out->ne[1] != tokens || rmsnorm_weight->data == nullptr ||
+                       rmsnorm_weight->dtype != DType::BF16 || rmsnorm_weight->ne[0] != latent)) {
+        throw std::invalid_argument("mxfp4_moe_batch: invalid fused rmsnorm tensors");
     }
     detail::mxfp4_moe_batch_launch(x, idx, wt, table, experts, topk, latent, inter, clamp_scale, act,
                                    part, acc, stream, workspace, allow_draft_prune, base_token_mask,
-                                   route_scale);
+                                   route_scale, rmsnorm_weight, rmsnorm_eps, normed_out,
+                                   causal_decay, batch_lanes, lead_token_mask);
 }
 
 void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,
                        std::int32_t experts, std::int32_t topk, std::int32_t latent,
                        std::int32_t inter, float clamp_scale, WorkspaceArena& arena, Tensor& acc,
-                       cudaStream_t stream, bool allow_a4) {
+                       cudaStream_t stream, bool allow_a4, bool allow_draft_prune,
+                       std::uint64_t base_token_mask, float route_scale, bool causal_decay) {
     const std::int32_t tokens = x.ne[1];
     if (x.data == nullptr || x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[0] != latent ||
         tokens <= 0) {
@@ -81,7 +100,8 @@ void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, con
         throw std::invalid_argument("mxfp4_moe_prefill: acc must be contiguous FP32 [latent, tokens]");
     }
     detail::mxfp4_moe_prefill_launch(x, idx, wt, table, experts, topk, latent, inter, clamp_scale,
-                                     arena, acc, stream, allow_a4);
+                                     arena, acc, stream, allow_a4, allow_draft_prune,
+                                     base_token_mask, route_scale, causal_decay);
 }
 
 void mxfp4_moe_token(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,

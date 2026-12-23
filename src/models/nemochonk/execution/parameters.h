@@ -7,6 +7,8 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/rope.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "models/nemochonk/model.h"
 
 #include <optional>
@@ -102,15 +104,40 @@ struct VisionParameters {
     LinearParameters adapter_in, adapter_out;
 };
 
+struct DFlash2LayerParameters {
+    Tensor input_norm, post_attention_norm;
+    Weight query_key_value; // packed Q8 parent [Q + 2*KV, H]
+    LinearParameters context_key, context_value;
+    Tensor query_norm, key_norm;
+    LinearParameters output;
+    LinearParameters gate_up; // packed Q8 or NVFP4 parent [2*I, H]
+    LinearParameters down;    // Q8 or NVFP4 [H, I]
+    Tensor attention_base;    // BF16 [H, taps, 2]
+    LinearParameters attention_projection;
+    Tensor mlp_base;          // BF16 [H, taps, 2]
+    LinearParameters mlp_projection;
+};
+
+struct DFlash2Parameters {
+    LinearParameters feature_projection;
+    Tensor context_norm, final_norm;
+    ops::PreparedRope rope;
+    std::vector<DFlash2LayerParameters> layers;
+    LinearParameters selector_hidden;
+    Tensor predecessor_codebook, successor_codebook;
+};
+
 struct Parameters {
     Weight token_embedding; // BF16 [hidden, vocab] feature-major view of the [vocab, hidden] table
     LinearParameters output_head;
-    std::optional<Weight> output_head_screen; // 2-bit q2_g64_fp16 screen for MTP draft argmax
+    std::optional<Weight> output_head_screen; // 2-bit q2_g64_fp16 certified exact screen for target/MTP argmax
+    std::optional<ops::TieredLmHeadWeights> output_head_tiered; // 1-bit Had-32 FP8 head index for DFlash2 draft proposals only
     Tensor final_norm;
     Tensor wide_residual_readout; // BF16 [streams]
     std::vector<LayerParameters> layers;
     std::optional<MtpParameters> mtp;
     std::optional<VisionParameters> vision;
+    std::optional<DFlash2Parameters> dflash2;
 
     explicit Parameters(const Model& model);
     ~Parameters();

@@ -66,6 +66,8 @@ void rmsnorm_rope_pair_launch(const Tensor& positions, const Tensor& q_norm_weig
     // Independent head groups per token expose parallelism even at short block widths.
     if (q.ne[1] == 16) {
         launch_fixed<true, 16, 2>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream);
+    } else if (q.ne[1] == 24) {
+        launch_fixed<true, 24, 8>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream);
     } else {
         launch_fixed<true, 32, 8>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream);
     }
@@ -86,6 +88,8 @@ void rmsnorm_rope_prepared_launch(const Tensor& positions, const Tensor* q_norm_
     if (q != nullptr) {
         if (q->ne[1] == 16) {
             launch_fixed<true, 16, 2>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, coefficients);
+        } else if (q->ne[1] == 24) {
+            launch_fixed<true, 24, 8>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, coefficients);
         } else {
             launch_fixed<true, 32, 8>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, coefficients);
         }
@@ -108,6 +112,21 @@ void rmsnorm_rope_text_launch(const Tensor& positions, const Tensor& q_norm_weig
     } else {
         launch_text<24, 4>(positions, q_norm_weight, k_norm_weight, q_in, k_in, q_out, k_out,
                            tokens, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rmsnorm_qk_nope_launch(const Tensor& q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
+                            Tensor& k, std::int32_t tokens, cudaStream_t stream) {
+    Tensor dummy_pos;
+    if (q.ne[1] == 24) {
+        launch_fixed<true, 24, 8, IdentityRopeCoefficients>(
+            dummy_pos, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+            IdentityRopeCoefficients{});
+    } else {
+        launch_fixed<true, 32, 8, IdentityRopeCoefficients>(
+            dummy_pos, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+            IdentityRopeCoefficients{});
     }
     CUDA_CHECK(cudaGetLastError());
 }

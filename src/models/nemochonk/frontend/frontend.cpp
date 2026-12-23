@@ -272,9 +272,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     auto tools = parse_tool_names(input.options);
     frontend::EncodedPrompt encoded = frontend::encode_prompt(input, impl_->resources, options);
     auto data = std::make_unique<PreparedPromptData>();
-    data->token_ids = std::move(encoded.ids);
-    data->images    = std::move(encoded.images);
-    data->tools     = std::move(tools);
+    data->token_ids     = std::move(encoded.ids);
+    data->images        = std::move(encoded.images);
+    data->tap_frontiers = std::move(encoded.tap_frontiers);
+    data->tools         = std::move(tools);
     data->opens_reasoning = false;
     data->continue_final_assistant = options.continue_final_assistant;
     data->reusable = true;

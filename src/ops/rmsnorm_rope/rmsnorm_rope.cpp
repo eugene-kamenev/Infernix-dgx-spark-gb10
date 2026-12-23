@@ -89,8 +89,9 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     if (batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair B must be 1..8");
     }
-    if (!((q_heads == kQueryHeads && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2))) {
-        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8) or (16,2)");
+    if (!((q_heads == kQueryHeads && k_heads == kKeyHeads) ||
+          (q_heads == 24 && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2))) {
+        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8), (24,8) or (16,2)");
     }
     require_tensor(q, DType::BF16, {kHeadDim, q_heads, width, batch}, "q");
     require_tensor(k, DType::BF16, {kHeadDim, k_heads, width, batch}, "k");
@@ -130,8 +131,9 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     if (width < 2 || width > 16 || batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16 and B must be 1..8");
     }
-    if (!((q_heads == kQueryHeads && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2))) {
-        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8) or (16,2)");
+    if (!((q_heads == kQueryHeads && k_heads == kKeyHeads) ||
+          (q_heads == 24 && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2))) {
+        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8), (24,8) or (16,2)");
     }
     require_tensor(q, DType::BF16, {kHeadDim, q_heads, width, batch}, "q");
     require_tensor(k, DType::BF16, {kHeadDim, k_heads, width, batch}, "k");
@@ -187,6 +189,26 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     require_text_nonoverlap(positions, q_norm_weight, k_norm_weight, q_in, k_in, q_out, k_out);
     detail::rmsnorm_rope_text_launch(positions, q_norm_weight, k_norm_weight, q_in, k_in, q_out,
                                      k_out, tokens, stream);
+}
+
+void rmsnorm_qk_nope(const Tensor& q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
+                     Tensor& k, cudaStream_t stream) {
+    const std::int32_t q_heads = q.ne[1];
+    const std::int32_t width   = q.ne[2];
+    const std::int32_t batch   = q.ne[3];
+    if ((q_heads != 24 && q_heads != 32) || width < 1 || width > 16 || batch < 1 ||
+        batch > kMaximumBatch) {
+        throw std::invalid_argument("rmsnorm_qk_nope: unsupported geometry");
+    }
+    require_tensor(q, DType::BF16, {kHeadDim, q_heads, width, batch}, "q");
+    require_tensor(k, DType::BF16, {kHeadDim, kKeyHeads, width, batch}, "k");
+    require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q_norm_weight");
+    require_tensor(k_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "k_norm_weight");
+    if (overlaps(q, k) || overlaps(q, q_norm_weight) || overlaps(q, k_norm_weight) ||
+        overlaps(k, q_norm_weight) || overlaps(k, k_norm_weight)) {
+        throw std::invalid_argument("rmsnorm_qk_nope: mutable tensors overlap another operand");
+    }
+    detail::rmsnorm_qk_nope_launch(q_norm_weight, k_norm_weight, q, k, width * batch, stream);
 }
 
 } // namespace infernix::ops

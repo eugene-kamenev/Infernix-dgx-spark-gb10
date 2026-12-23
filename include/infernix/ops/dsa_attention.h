@@ -27,7 +27,9 @@ void dsa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
 
 /**
  * Same attention with identity causal keys when `idx` is null (all keys `0 .. start_position + t`
- * are attended without materializing an index tensor).
+ * are attended without materializing an index tensor). When `tree_masks != nullptr` (device
+ * I32 [tokens]), key `id >= start_position` is attended by query `t` only when bit
+ * `(id - start_position)` of `tree_masks[t]` is set (exact tree-structured causal masking).
  */
 void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& v,
                                 const Tensor* idx, std::int32_t start_position, Tensor& out,
@@ -35,7 +37,37 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
                                 WorkspaceArena* workspace = nullptr,
                                 const Tensor* k_scales = nullptr,
                                 const Tensor* v_scales = nullptr,
-                                bool batch_split_attention = false);
+                                bool batch_split_attention = false,
+                                const std::int32_t* tree_masks = nullptr);
+
+/**
+ * Mask non-ancestor tree columns in `scores` (FP32 [n, W], W <= 32) to quiet NaN before
+ * `indexer_topk`, so sparse indexer top-k selection considers only `id < start_position` and
+ * tree ancestors (`(tree_masks[t] >> (id - start_position)) & 1 != 0`).
+ */
+void dsa_mask_indexer_scores_tree(Tensor& scores, const std::int32_t* tree_masks,
+                                  std::int32_t start_position, cudaStream_t stream = nullptr);
+
+struct DsaCompactTreeTargets {
+    static constexpr std::int32_t kMaxLayers = 16;
+    void* k_base[kMaxLayers]{};
+    void* v_base[kMaxLayers]{};
+    void* ik_base[kMaxLayers]{};
+    float* ks_base[kMaxLayers]{};
+    float* vs_base[kMaxLayers]{};
+    float* iks_base[kMaxLayers]{};
+};
+
+/**
+ * Compact winning tree-branch KV/IK cache rows (and FP8 scales) across `layers` DSA layers in
+ * one kernel launch: for each `step` in `[1, kept - 1]` with `c = accepted_path[step] != step`,
+ * copies row `start_position + c` onto `start_position + step`. Sources (> main_depth) and
+ * destinations (<= main_depth) are disjoint.
+ */
+void dsa_compact_tree_kv(std::int32_t layers, const DsaCompactTreeTargets& targets,
+                         std::int32_t start_position, std::int32_t kd, std::int32_t id,
+                         bool fp8_kv, bool fp8_ik, const std::int32_t* accepted_path,
+                         std::int32_t kept, cudaStream_t stream = nullptr);
 
 /**
  * Row-quantize BF16 [D, T] to FP8 E4M3FN [D, T] with per-row FP32 scales [T] (`scale = max(|row|)/448`).

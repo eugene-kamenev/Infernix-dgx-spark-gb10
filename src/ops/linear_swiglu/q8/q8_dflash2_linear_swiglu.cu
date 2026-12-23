@@ -59,6 +59,8 @@ constexpr auto kShared35BLaunchers =
     make_launchers<1024, 2048>(std::make_index_sequence<kLastSmallT / 8>{});
 constexpr auto k122BLaunchers =
     make_launchers<18432, 3072>(std::make_index_sequence<kLastSmallT / 8>{});
+constexpr auto kNemoChonkLaunchers =
+    make_launchers<24576, 3072>(std::make_index_sequence<kLastSmallT / 8>{});
 constexpr auto kInklingLaunchers =
     make_launchers<13824, 2304>(std::make_index_sequence<kLastSmallT / 8>{});
 
@@ -78,6 +80,8 @@ void q8_dflash2_linear_swiglu_small_t_launch(const Tensor& x, const Weight& weig
         kShared35BLaunchers[index](x, weight, out, stream);
     } else if (x.ne[0] == 2560) {
         kFlashNextLaunchers[index](x, weight, out, stream);
+    } else if (x.ne[0] == 3072 && weight.n == 24576) {
+        kNemoChonkLaunchers[index](x, weight, out, stream);
     } else if (x.ne[0] == 3072) {
         k122BLaunchers[index](x, weight, out, stream);
     } else if (x.ne[0] == 2304) {

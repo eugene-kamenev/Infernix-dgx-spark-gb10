@@ -1880,6 +1880,432 @@ INFERNIX_OP_TEST(screened_head) {
                 } catch (const std::invalid_argument&) { bad_topk_threw = true; }
                 check(bad_topk_threw, "tiered_lm_head_topk rejects bad output shape");
             }
+
+            // ---- FP8 E4M3FN row-scaled screened head (H=3072, NemoChonk LM head):
+            // Independent FP64 oracle for build_fp8_screen_q2_g64 + screened_head_{argmax,top,compact}_fp8.
+            {
+                constexpr std::int32_t kH3072     = 3072;
+                constexpr std::int32_t kRowsFp8   = 2048;
+                constexpr std::int32_t kValidFp8  = 2033; // non-multiple of 16 -> tests tail clamp
+                constexpr std::int32_t kCapFp8    = 64;
+                constexpr std::int32_t kTopN      = 8;
+
+                auto decode_e4m3fn = [](std::uint8_t b) -> double {
+                    const int sign = (b >> 7) & 1;
+                    const int exp  = (b >> 3) & 0xF;
+                    const int mant = b & 0x7;
+                    if (exp == 0xF && mant == 0x7) return std::numeric_limits<double>::quiet_NaN();
+                    double v = 0.0;
+                    if (exp == 0) {
+                        v = std::ldexp(static_cast<double>(mant), -9);
+                    } else {
+                        v = std::ldexp(1.0 + static_cast<double>(mant) / 8.0, exp - 7);
+                    }
+                    return sign ? -v : v;
+                };
+
+                std::vector<std::uint8_t> h_fp8(static_cast<std::size_t>(kRowsFp8) * kH3072);
+                std::vector<std::uint16_t> h_rscale(static_cast<std::size_t>(kRowsFp8));
+                std::vector<double> w_f64(static_cast<std::size_t>(kRowsFp8) * kH3072);
+                parallel_for(static_cast<std::size_t>(kRowsFp8), [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t r = begin; r < end; ++r) {
+                        std::uint64_t st = qw::mix64(0xF83072ULL ^ (r * 0x9E3779B97F4A7C15ULL));
+                        st               = qw::mix64(st);
+                        const float rs   = 0.015F + 0.025F * static_cast<float>((st >> 11) * 0x1.0p-53);
+                        h_rscale[r]      = bf16_bits(rs);
+                        const double rsd = static_cast<double>(qw::bf16_to_f32(h_rscale[r]));
+                        for (int k = 0; k < kH3072; ++k) {
+                            st = qw::mix64(st);
+                            // Valid finite E4M3FN byte: avoid 0x7F and 0xFF (NaN).
+                            std::uint8_t b = static_cast<std::uint8_t>(st & 0xFFU);
+                            if ((b & 0x7FU) == 0x7FU) b = static_cast<std::uint8_t>(b ^ 1U);
+                            // Keep exponent moderate (<= 11) so rows have realistic scale.
+                            const int e = (b >> 3) & 0xF;
+                            if (e > 11) b = static_cast<std::uint8_t>((b & 0x87U) | (static_cast<std::uint8_t>(e - 5) << 3));
+                            h_fp8[r * kH3072 + k] = b;
+                            w_f64[r * kH3072 + k] = decode_e4m3fn(b) * rsd;
+                        }
+                    }
+                });
+
+                DeviceArray<std::uint8_t> d_fp8(h_fp8);
+                DeviceArray<std::uint16_t> d_rscale(h_rscale);
+                Weight fp8_w{};
+                fp8_w.qtype           = QType::FP8_E4M3FN_ROW_BF16;
+                fp8_w.layout          = QuantLayout::RowSplit;
+                fp8_w.ndim            = 2;
+                fp8_w.shape[0]        = kRowsFp8;
+                fp8_w.shape[1]        = kH3072;
+                fp8_w.padded_shape[0] = kRowsFp8;
+                fp8_w.padded_shape[1] = kH3072;
+                fp8_w.n               = kRowsFp8;
+                fp8_w.k               = kH3072;
+                fp8_w.qdata           = d_fp8.p;
+                fp8_w.scales          = d_rscale.p;
+
+                DeviceArray<std::uint8_t> d_sc_q(static_cast<std::size_t>(kRowsFp8) * (kH3072 / 4));
+                DeviceArray<std::uint16_t> d_sc_s(static_cast<std::size_t>(kRowsFp8) * (kH3072 / 64));
+                infernix::ops::build_fp8_screen_q2_g64(fp8_w, d_sc_q.p, d_sc_s.p, nullptr);
+                cuda(cudaDeviceSynchronize(), "build_fp8_screen_q2_g64");
+
+                Weight fp8_screen{};
+                fp8_screen.qtype           = QType::Q2_G64_FP16;
+                fp8_screen.layout          = QuantLayout::RowSplit;
+                fp8_screen.ndim            = 2;
+                fp8_screen.shape[0]        = kRowsFp8;
+                fp8_screen.shape[1]        = kH3072;
+                fp8_screen.padded_shape[0] = kRowsFp8;
+                fp8_screen.padded_shape[1] = kH3072;
+                fp8_screen.n               = kRowsFp8;
+                fp8_screen.k               = kH3072;
+                fp8_screen.group_size      = 64;
+                fp8_screen.group           = 64;
+                fp8_screen.qdata           = d_sc_q.p;
+                fp8_screen.scales          = d_sc_s.p;
+
+                // Build 16 columns, each strongly aligned with a distinct valid row (< kValidFp8)
+                // and also boost an invalid tail row (>= kValidFp8) to verify valid_rows masking.
+                constexpr int kTMax = 16;
+                std::vector<std::uint16_t> h_x3072(static_cast<std::size_t>(kH3072) * kTMax);
+                std::vector<int> expected_argmax(kTMax, -1);
+                std::vector<std::vector<double>> exact_logits(kTMax, std::vector<double>(kValidFp8, 0.0));
+                for (int t = 0; t < kTMax; ++t) {
+                    std::uint64_t st = qw::mix64(0x30720000ULL + 131ULL * t);
+                    std::vector<float> xv(kH3072);
+                    for (int k = 0; k < kH3072; ++k) xv[k] = 0.25F * normal(st);
+                    const int target_r = (t * 113 + 7) % kValidFp8;
+                    const int invalid_r = kValidFp8 + (t % (kRowsFp8 - kValidFp8));
+                    double norm_t = 0.0, norm_inv = 0.0;
+                    for (int k = 0; k < kH3072; ++k) {
+                        norm_t += w_f64[static_cast<std::size_t>(target_r) * kH3072 + k] *
+                                  w_f64[static_cast<std::size_t>(target_r) * kH3072 + k];
+                        norm_inv += w_f64[static_cast<std::size_t>(invalid_r) * kH3072 + k] *
+                                    w_f64[static_cast<std::size_t>(invalid_r) * kH3072 + k];
+                    }
+                    for (int k = 0; k < kH3072; ++k) {
+                        xv[k] += static_cast<float>(20.0 * w_f64[static_cast<std::size_t>(target_r) * kH3072 + k] / norm_t);
+                        xv[k] += static_cast<float>(28.0 * w_f64[static_cast<std::size_t>(invalid_r) * kH3072 + k] / norm_inv);
+                        h_x3072[static_cast<std::size_t>(t) * kH3072 + k] = bf16_bits(xv[k]);
+                    }
+                    double best_val = -1e300;
+                    int best_r      = -1;
+                    for (int r = 0; r < kValidFp8; ++r) {
+                        double dot = 0.0;
+                        for (int k = 0; k < kH3072; ++k) {
+                            dot += w_f64[static_cast<std::size_t>(r) * kH3072 + k] *
+                                   static_cast<double>(qw::bf16_to_f32(h_x3072[static_cast<std::size_t>(t) * kH3072 + k]));
+                        }
+                        exact_logits[t][r] = dot;
+                        if (dot > best_val) {
+                            best_val = dot;
+                            best_r   = r;
+                        }
+                    }
+                    expected_argmax[t] = best_r;
+                }
+
+                DeviceArray<std::uint16_t> d_x3072(h_x3072);
+                const infernix::ops::ScreenedHeadPolicy fp8_pol{.margin = 5.0F, .rescored = kCapFp8};
+                WorkspaceArena fp8_work(
+                    infernix::ops::screened_head_workspace_bytes(kRowsFp8, kTMax, fp8_pol) + 4096ULL);
+
+                std::vector<std::int32_t> col0_ids_t1;
+                std::vector<float> col0_lg_t1;
+                std::int32_t col0_cnt_t1 = 0;
+
+                for (int T : {1, 4, 16}) {
+                    Tensor x_t(d_x3072.p, DType::BF16, {kH3072, T});
+                    DeviceArray<std::int32_t> d_arg(T);
+                    DeviceArray<std::int32_t> d_top_r(static_cast<std::size_t>(kTopN) * T);
+                    DeviceArray<float> d_top_lp(static_cast<std::size_t>(kTopN) * T);
+                    DeviceArray<std::int32_t> d_cid(static_cast<std::size_t>(kCapFp8) * T);
+                    DeviceArray<float> d_clg(static_cast<std::size_t>(kCapFp8) * T);
+                    DeviceArray<std::int32_t> d_ccnt(T);
+                    Tensor t_arg(d_arg.p, DType::I32, {T});
+                    Tensor t_tr(d_top_r.p, DType::I32, {kTopN, T});
+                    Tensor t_tlp(d_top_lp.p, DType::FP32, {kTopN, T});
+                    Tensor t_cid(d_cid.p, DType::I32, {kCapFp8, T});
+                    Tensor t_clg(d_clg.p, DType::FP32, {kCapFp8, T});
+                    Tensor t_ccnt(d_ccnt.p, DType::I32, {T});
+
+                    infernix::ops::screened_head_argmax_fp8(x_t, fp8_w, fp8_screen, kValidFp8,
+                                                            fp8_pol, t_arg, fp8_work, nullptr);
+                    infernix::ops::screened_head_top_fp8(x_t, fp8_w, fp8_screen, kValidFp8,
+                                                         fp8_pol, t_tr, t_tlp, fp8_work, nullptr);
+                    infernix::ops::screened_head_compact_fp8(x_t, fp8_w, fp8_screen, kValidFp8,
+                                                             fp8_pol, t_cid, t_clg, t_ccnt,
+                                                             fp8_work, nullptr);
+                    cuda(cudaDeviceSynchronize(), "screened_head_fp8");
+
+                    const auto h_arg  = d_arg.host();
+                    const auto h_tr   = d_top_r.host();
+                    const auto h_tlp  = d_top_lp.host();
+                    const auto h_cid  = d_cid.host();
+                    const auto h_clg  = d_clg.host();
+                    const auto h_ccnt = d_ccnt.host();
+
+                    for (int t = 0; t < T; ++t) {
+                        check(h_arg[t] == expected_argmax[t],
+                              "screened_head_argmax_fp8 matches FP64 exact argmax (and masks invalid rows)");
+                        check(h_tr[static_cast<std::size_t>(t) * kTopN] == expected_argmax[t],
+                              "screened_head_top_fp8 rank-0 matches FP64 exact argmax");
+                        // Verify compact candidates match FP64 exact dot products and include exact argmax.
+                        const int cnt = h_ccnt[t];
+                        check(cnt >= 4 && cnt <= kCapFp8, "screened_head_compact_fp8 count in [4, cap]");
+                        int best_c_id  = -1;
+                        float best_c_l = -1e30F;
+                        double max_err = 0.0;
+                        for (int j = 0; j < cnt; ++j) {
+                            const std::size_t off = static_cast<std::size_t>(t) * kCapFp8 + j;
+                            const int rid         = h_cid[off];
+                            const float lg        = h_clg[off];
+                            check(rid >= 0 && rid < kValidFp8, "screened_head_compact_fp8 id < valid_rows");
+                            if (rid >= 0 && rid < kValidFp8) {
+                                max_err = std::max(max_err, std::abs(static_cast<double>(lg) - exact_logits[t][rid]));
+                                if (best_c_id < 0 || lg > best_c_l || (lg == best_c_l && rid < best_c_id)) {
+                                    best_c_l  = lg;
+                                    best_c_id = rid;
+                                }
+                            }
+                        }
+                        check(max_err < 1e-3, "screened_head_compact_fp8 logits match FP64 exact FP8 dot");
+                        check(best_c_id == expected_argmax[t],
+                              "screened_head_compact_fp8 argmax matches FP64 exact argmax");
+                        // Verify top_fp8 logprobs normalize over rescored candidates and are descending.
+                        for (int j = 1; j < kTopN; ++j) {
+                            const std::size_t o = static_cast<std::size_t>(t) * kTopN + j;
+                            check(h_tlp[o] <= h_tlp[o - 1] + 1e-6F, "screened_head_top_fp8 logprobs descending");
+                        }
+                    }
+
+                    if (T == 1) {
+                        col0_cnt_t1 = h_ccnt[0];
+                        col0_ids_t1.assign(h_cid.begin(), h_cid.begin() + col0_cnt_t1);
+                        col0_lg_t1.assign(h_clg.begin(), h_clg.begin() + col0_cnt_t1);
+                    } else {
+                        check(h_ccnt[0] == col0_cnt_t1, "screened_head_compact_fp8 col 0 count independent of T");
+                        if (h_ccnt[0] == col0_cnt_t1) {
+                            for (int j = 0; j < col0_cnt_t1; ++j) {
+                                check(h_cid[j] == col0_ids_t1[j] &&
+                                          std::memcmp(&h_clg[j], &col0_lg_t1[j], sizeof(float)) == 0,
+                                      "screened_head_compact_fp8 col 0 bits independent of T");
+                            }
+                        }
+                    }
+
+                    if (T == 4) {
+                        // CUDA Graph capture + replay bit-exactness for screened_head_compact_fp8.
+                        cudaStream_t gs = nullptr;
+                        cuda(cudaStreamCreate(&gs), "stream create");
+                        DeviceArray<std::int32_t> g_cid(static_cast<std::size_t>(kCapFp8) * T);
+                        DeviceArray<float> g_clg(static_cast<std::size_t>(kCapFp8) * T);
+                        DeviceArray<std::int32_t> g_ccnt(T);
+                        Tensor tg_cid(g_cid.p, DType::I32, {kCapFp8, T});
+                        Tensor tg_clg(g_clg.p, DType::FP32, {kCapFp8, T});
+                        Tensor tg_ccnt(g_ccnt.p, DType::I32, {T});
+                        cudaGraph_t graph = nullptr;
+                        cudaGraphExec_t exec = nullptr;
+                        cuda(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal), "begin capture");
+                        infernix::ops::screened_head_compact_fp8(x_t, fp8_w, fp8_screen, kValidFp8,
+                                                                 fp8_pol, tg_cid, tg_clg, tg_ccnt,
+                                                                 fp8_work, gs);
+                        cuda(cudaStreamEndCapture(gs, &graph), "end capture");
+                        cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+                        cuda(cudaGraphLaunch(exec, gs), "graph launch");
+                        cuda(cudaStreamSynchronize(gs), "graph sync");
+                        const auto gh_cid  = g_cid.host();
+                        const auto gh_clg  = g_clg.host();
+                        const auto gh_ccnt = g_ccnt.host();
+                        for (int t = 0; t < T; ++t) {
+                            check(gh_ccnt[t] == h_ccnt[t], "screened_head_compact_fp8 graph count exact");
+                            for (int j = 0; j < std::min(gh_ccnt[t], h_ccnt[t]); ++j) {
+                                const std::size_t off = static_cast<std::size_t>(t) * kCapFp8 + j;
+                                check(gh_cid[off] == h_cid[off] &&
+                                          std::memcmp(&gh_clg[off], &h_clg[off], sizeof(float)) == 0,
+                                      "screened_head_compact_fp8 graph replay bit-exact");
+                            }
+                        }
+                        cudaGraphExecDestroy(exec);
+                        cudaGraphDestroy(graph);
+                        cudaStreamDestroy(gs);
+                    }
+                }
+
+                // ---- Tiered 3-bit hot + 1-bit cold Hadamard-32 FP8 LM Head (H=3072, NemoChonk):
+                // Independent FP64 oracle for build_tiered_lm_head + compact/topk/argmax + CUDA Graph.
+                {
+                    const auto t_fp8 = infernix::ops::build_tiered_lm_head(
+                        Tensor{}, fp8_w, kValidFp8, nullptr, 1024);
+                    check(t_fp8.valid() && t_fp8.hidden == kH3072 && t_fp8.hot_rows == 1024 &&
+                              t_fp8.cold_rows > 0,
+                          "tiered FP8 H=3072 head built");
+                    WorkspaceArena tfp8_work(
+                        infernix::ops::tiered_lm_head_workspace_bytes(kTMax) + 4096ULL);
+                    for (int T : {1, 4, 16}) {
+                        Tensor x_t(d_x3072.p, DType::BF16, {kH3072, T});
+                        DeviceArray<std::int32_t> d_cid(static_cast<std::size_t>(kCapFp8) * T);
+                        DeviceArray<float> d_clg(static_cast<std::size_t>(kCapFp8) * T);
+                        DeviceArray<std::int32_t> d_ccnt(T);
+                        DeviceArray<std::int32_t> d_top_r(static_cast<std::size_t>(16) * T);
+                        DeviceArray<float> d_top_sc(static_cast<std::size_t>(16) * T);
+                        DeviceArray<std::int32_t> d_arg(T);
+                        Tensor t_cid(d_cid.p, DType::I32, {kCapFp8, T});
+                        Tensor t_clg(d_clg.p, DType::FP32, {kCapFp8, T});
+                        Tensor t_ccnt(d_ccnt.p, DType::I32, {T});
+                        Tensor t_tr(d_top_r.p, DType::I32, {16, T});
+                        Tensor t_ts(d_top_sc.p, DType::FP32, {16, T});
+                        Tensor t_arg(d_arg.p, DType::I32, {T});
+
+                        infernix::ops::tiered_lm_head_compact(x_t, Tensor{}, fp8_w, t_fp8, fp8_pol,
+                                                              t_cid, t_clg, t_ccnt, tfp8_work,
+                                                              nullptr);
+                        infernix::ops::tiered_lm_head_topk(x_t, Tensor{}, fp8_w, t_fp8, t_tr, t_ts,
+                                                           tfp8_work, nullptr);
+                        infernix::ops::tiered_lm_head_argmax(x_t, Tensor{}, fp8_w, t_fp8, t_arg,
+                                                             tfp8_work, nullptr);
+                        cuda(cudaDeviceSynchronize(), "tiered_lm_head_fp8_3072");
+
+                        const auto h_cid  = d_cid.host();
+                        const auto h_clg  = d_clg.host();
+                        const auto h_ccnt = d_ccnt.host();
+                        const auto h_tr   = d_top_r.host();
+                        const auto h_ts   = d_top_sc.host();
+                        const auto h_arg  = d_arg.host();
+
+                        for (int t = 0; t < T; ++t) {
+                            const int cnt = h_ccnt[t];
+                            check(cnt >= 4 && cnt <= kCapFp8, "tiered FP8 H=3072 count in [4, cap]");
+                            check(h_arg[t] == expected_argmax[t],
+                                  "tiered FP8 H=3072 argmax matches FP64 exact argmax");
+                            check(h_tr[static_cast<std::size_t>(t) * 16] == expected_argmax[t],
+                                  "tiered FP8 H=3072 topk rank-0 matches FP64 exact argmax");
+                            double max_err = 0.0;
+                            int best_id    = -1;
+                            float best_lg  = -1e30F;
+                            for (int j = 0; j < cnt; ++j) {
+                                const std::size_t off = static_cast<std::size_t>(t) * kCapFp8 + j;
+                                const int rid         = h_cid[off];
+                                const float lg        = h_clg[off];
+                                check(rid >= 0 && rid < kValidFp8, "tiered FP8 H=3072 id < valid_rows");
+                                if (rid >= 0 && rid < kValidFp8) {
+                                    max_err = std::max(
+                                        max_err, std::abs(static_cast<double>(lg) - exact_logits[t][rid]));
+                                    if (best_id < 0 || lg > best_lg || (lg == best_lg && rid < best_id)) {
+                                        best_lg = lg;
+                                        best_id = rid;
+                                    }
+                                }
+                            }
+                            check(max_err < 1e-3, "tiered FP8 H=3072 rescored logits match FP64 oracle");
+                            check(best_id == expected_argmax[t],
+                                  "tiered FP8 H=3072 compact argmax matches FP64 exact argmax");
+                            for (int r = 1; r < 16; ++r) {
+                                const std::size_t o = static_cast<std::size_t>(t) * 16 + r;
+                                check(h_ts[o] <= h_ts[o - 1] + 1e-6F,
+                                      "tiered FP8 H=3072 topk scores descending");
+                            }
+                        }
+
+                        if (T == 4) {
+                            cudaStream_t gs = nullptr;
+                            cuda(cudaStreamCreate(&gs), "stream create");
+                            DeviceArray<std::int32_t> g_cid(static_cast<std::size_t>(kCapFp8) * T);
+                            DeviceArray<float> g_clg(static_cast<std::size_t>(kCapFp8) * T);
+                            DeviceArray<std::int32_t> g_ccnt(T);
+                            Tensor tg_cid(g_cid.p, DType::I32, {kCapFp8, T});
+                            Tensor tg_clg(g_clg.p, DType::FP32, {kCapFp8, T});
+                            Tensor tg_ccnt(g_ccnt.p, DType::I32, {T});
+                            cudaGraph_t graph    = nullptr;
+                            cudaGraphExec_t exec = nullptr;
+                            cuda(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal),
+                                 "begin capture");
+                            infernix::ops::tiered_lm_head_compact(x_t, Tensor{}, fp8_w, t_fp8,
+                                                                  fp8_pol, tg_cid, tg_clg, tg_ccnt,
+                                                                  tfp8_work, gs);
+                            cuda(cudaStreamEndCapture(gs, &graph), "end capture");
+                            cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                                 "instantiate");
+                            cuda(cudaGraphLaunch(exec, gs), "graph launch");
+                            cuda(cudaStreamSynchronize(gs), "graph sync");
+                            const auto gh_cid  = g_cid.host();
+                            const auto gh_clg  = g_clg.host();
+                            const auto gh_ccnt = g_ccnt.host();
+                            for (int t = 0; t < T; ++t) {
+                                check(gh_ccnt[t] == h_ccnt[t],
+                                      "tiered FP8 H=3072 graph count exact");
+                                for (int j = 0; j < std::min(gh_ccnt[t], h_ccnt[t]); ++j) {
+                                    const std::size_t off =
+                                        static_cast<std::size_t>(t) * kCapFp8 + j;
+                                    check(gh_cid[off] == h_cid[off] &&
+                                              std::memcmp(&gh_clg[off], &h_clg[off], sizeof(float)) == 0,
+                                          "tiered FP8 H=3072 graph replay bit-exact");
+                                }
+                            }
+                            cudaGraphExecDestroy(exec);
+                            cudaGraphDestroy(graph);
+                            cudaStreamDestroy(gs);
+                        }
+                    }
+
+                    // Custom priority row permutation (hot_rows=0) + max_scan_rows shortlist check:
+                    // full scan (max_scan_rows=0) must recover exact full-vocab argmax, and
+                    // shortlist scan (max_scan_rows=512) must return only tokens from the leading
+                    // 512 permuted rows and match the exact argmax over that subset.
+                    {
+                        std::vector<std::int32_t> order(static_cast<std::size_t>(kValidFp8));
+                        for (std::int32_t i = 0; i < kValidFp8; ++i) { order[i] = kValidFp8 - 1 - i; }
+                        const auto t_ord = infernix::ops::build_tiered_lm_head(
+                            Tensor{}, fp8_w, kValidFp8, nullptr, 0, order.data());
+                        check(t_ord.valid() && t_ord.hot_rows == 0 && t_ord.custom_ordered,
+                              "tiered FP8 H=3072 custom_order built");
+                        constexpr std::int32_t kShortlist = 512;
+                        const int T                       = 4;
+                        Tensor x_t(d_x3072.p, DType::BF16, {kH3072, T});
+                        DeviceArray<std::int32_t> d_full_ids(static_cast<std::size_t>(16) * T);
+                        DeviceArray<float> d_full_sc(static_cast<std::size_t>(16) * T);
+                        DeviceArray<std::int32_t> d_sub_ids(static_cast<std::size_t>(16) * T);
+                        DeviceArray<float> d_sub_sc(static_cast<std::size_t>(16) * T);
+                        Tensor t_fi(d_full_ids.p, DType::I32, {16, T});
+                        Tensor t_fs(d_full_sc.p, DType::FP32, {16, T});
+                        Tensor t_si(d_sub_ids.p, DType::I32, {16, T});
+                        Tensor t_ss(d_sub_sc.p, DType::FP32, {16, T});
+                        infernix::ops::tiered_lm_head_topk(x_t, Tensor{}, fp8_w, t_ord, t_fi, t_fs,
+                                                           tfp8_work, nullptr, 0);
+                        infernix::ops::tiered_lm_head_topk(x_t, Tensor{}, fp8_w, t_ord, t_si, t_ss,
+                                                           tfp8_work, nullptr, kShortlist);
+                        cuda(cudaDeviceSynchronize(), "tiered_lm_head_fp8_custom_order");
+                        const auto h_fi = d_full_ids.host();
+                        const auto h_si = d_sub_ids.host();
+                        const auto h_ss = d_sub_sc.host();
+                        for (int t = 0; t < T; ++t) {
+                            check(h_fi[static_cast<std::size_t>(t) * 16] == expected_argmax[t],
+                                  "tiered FP8 custom_order full-scan rank-0 matches exact argmax");
+                            int sub_best_id  = -1;
+                            double sub_best  = -1e30;
+                            for (std::int32_t idx = 0; idx < kShortlist; ++idx) {
+                                const int rid   = order[idx];
+                                const double lg = exact_logits[t][rid];
+                                if (sub_best_id < 0 || lg > sub_best ||
+                                    (lg == sub_best && rid < sub_best_id)) {
+                                    sub_best    = lg;
+                                    sub_best_id = rid;
+                                }
+                            }
+                            check(h_si[static_cast<std::size_t>(t) * 16] == sub_best_id,
+                                  "tiered FP8 custom_order shortlist rank-0 matches exact subset argmax");
+                            for (int r = 0; r < 16; ++r) {
+                                const int rid = h_si[static_cast<std::size_t>(t) * 16 + r];
+                                check(rid >= kValidFp8 - kShortlist && rid < kValidFp8,
+                                      "tiered FP8 custom_order shortlist ids stay inside leading subset");
+                                check(std::abs(static_cast<double>(
+                                                   h_ss[static_cast<std::size_t>(t) * 16 + r]) -
+                                               exact_logits[t][rid]) < 1e-3,
+                                      "tiered FP8 custom_order shortlist score matches FP64 exact dot");
+                            }
+                        }
+                    }
+                }
+            }
         }
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

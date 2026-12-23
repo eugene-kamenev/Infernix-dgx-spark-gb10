@@ -85,6 +85,8 @@ __device__ __forceinline__ float fast_tanhf(float x) {
 //   - tile_expert[max_tiles], tile_start[max_tiles], tile_count[max_tiles], total_tiles[1]
 __global__ void __launch_bounds__(512)
     mxfp4_moe_group_sort_kernel(const std::int32_t* __restrict__ idx,
+                                const float* __restrict__ wt,
+                                float* __restrict__ wt_eff,
                                 std::int32_t* __restrict__ expert_offsets,
                                 std::int32_t* __restrict__ sorted_tok,
                                 std::int32_t* __restrict__ tok_to_sorted,
@@ -93,31 +95,142 @@ __global__ void __launch_bounds__(512)
                                 std::int32_t* __restrict__ tile_count,
                                 std::int32_t* __restrict__ total_tiles,
                                 std::int32_t experts, std::int32_t topk, std::int32_t tokens,
-                                std::int32_t max_tiles, std::int32_t tile_m) {
+                                std::int32_t max_tiles, std::int32_t tile_m,
+                                float draft_prune_cutoff, std::int32_t draft_expert_budget,
+                                std::uint64_t base_token_mask, float route_scale,
+                                bool causal_decay) {
     constexpr int kMaxExp = 1024;
     __shared__ std::int32_t counts[kMaxExp];
     __shared__ std::int32_t cursors[kMaxExp];
     __shared__ std::int32_t tiles[kMaxExp];
-    const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
-    const std::int32_t total = topk * tokens;
+    __shared__ std::uint32_t wmax_u[kMaxExp];
+    __shared__ std::uint32_t wsum_u[kMaxExp];
+    __shared__ std::uint8_t has_base[kMaxExp];
+    __shared__ std::uint64_t warp_best[16];
+    __shared__ std::int32_t pruned_flag;
+    __shared__ std::int32_t picked_flag;
+    const std::int32_t tid       = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp      = tid >> 5;
+    const std::int32_t lane      = tid & 31;
+    const std::int32_t total     = topk * tokens;
+    const bool do_budget         = (draft_expert_budget >= 0) && (wt != nullptr) && (wt_eff != nullptr) &&
+                                   (tokens <= 64);
+    const bool do_prune          = (do_budget || (draft_prune_cutoff > 0.0F)) && (wt != nullptr) &&
+                                   (wt_eff != nullptr) && (tokens <= 64);
+    const std::uint32_t cutoff_u = (draft_prune_cutoff > 0.0F) ? __float_as_uint(draft_prune_cutoff) : 0U;
 
     for (std::int32_t e = tid; e < experts; e += 512) {
         counts[e] = 0;
+        if (do_prune) {
+            wmax_u[e]   = 0U;
+            wsum_u[e]   = 0U;
+            has_base[e] = 0U;
+        }
     }
+    if (tid == 0) { pruned_flag = 0; }
     __syncthreads();
 
     for (std::int32_t p = tid; p < total; p += 512) {
         const std::int32_t e = idx[p];
-        if (e >= 0 && e < experts) { atomicAdd(&counts[e], 1); }
+        if (e >= 0 && e < experts) {
+            atomicAdd(&counts[e], 1);
+            if (do_prune) {
+                const std::int32_t tok = p / topk;
+                if (((base_token_mask >> tok) & 1ULL) != 0ULL) { has_base[e] = 1U; }
+                const float w = wt[p];
+                if (w > 0.0F) {
+                    if (draft_prune_cutoff > 0.0F) { atomicMax(&wmax_u[e], __float_as_uint(w)); }
+                    if (do_budget) {
+                        std::uint32_t wq =
+                            __float2uint_rn(fminf(fmaxf(w, 0.0F), 32.0F) * 1048576.0F);
+                        if (wq > 0U && causal_decay && tok >= 0 && tok < 64) {
+                            const std::uint64_t up_to_tok =
+                                (tok == 63) ? ~0ULL : ((1ULL << (tok + 1)) - 1ULL);
+                            const std::uint64_t prev_bases = base_token_mask & up_to_tok;
+                            if (prev_bases != 0ULL) {
+                                const std::int32_t dist = tok - (63 - __clzll(prev_bases));
+                                if (dist > 1) {
+                                    const std::int32_t sh = (dist - 1 > 4) ? 4 : (dist - 1);
+                                    wq                    = max(1U, wq >> sh);
+                                }
+                            }
+                        }
+                        atomicAdd(&wsum_u[e], wq);
+                    }
+                }
+            }
+        }
     }
     __syncthreads();
+
+    if (do_budget) {
+        for (std::int32_t b = 0; b < draft_expert_budget; ++b) {
+            std::uint64_t best_key = 0ULL;
+            for (std::int32_t e = tid; e < experts; e += 512) {
+                if (counts[e] > 0 && has_base[e] == 0U && wsum_u[e] > 0U &&
+                    (draft_prune_cutoff <= 0.0F || wmax_u[e] >= cutoff_u)) {
+                    const std::uint64_t key =
+                        (static_cast<std::uint64_t>(wsum_u[e]) << 32) |
+                        static_cast<std::uint32_t>(0x7FFFFFFFU - static_cast<std::uint32_t>(e));
+                    if (key > best_key) { best_key = key; }
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const std::uint64_t o = __shfl_xor_sync(0xFFFFFFFFU, best_key, off);
+                if (o > best_key) { best_key = o; }
+            }
+            if (lane == 0) { warp_best[warp] = best_key; }
+            __syncthreads();
+            if (tid == 0) {
+                std::uint64_t top = 0ULL;
+#pragma unroll
+                for (int w = 0; w < 16; ++w) {
+                    if (warp_best[w] > top) { top = warp_best[w]; }
+                }
+                if (top != 0ULL) {
+                    const std::int32_t best_e =
+                        static_cast<std::int32_t>(0x7FFFFFFFU - static_cast<std::uint32_t>(top));
+                    has_base[best_e] = 1U;
+                    picked_flag      = 1;
+                } else {
+                    picked_flag = 0;
+                }
+            }
+            __syncthreads();
+            if (picked_flag == 0) { break; }
+        }
+    } else if (do_prune) {
+        // Protect each draft token's #1 strongest expert so flat-routed draft tokens never suffer
+        // zero-expert collapse or extreme weight-renorm distortion.
+        if (tid < tokens && (((base_token_mask >> tid) & 1ULL) == 0ULL)) {
+            const std::int32_t base = tid * topk;
+            std::int32_t best_e     = -1;
+            float best_w            = 0.0F;
+            for (std::int32_t j = 0; j < topk; ++j) {
+                const std::int32_t ej = idx[base + j];
+                const float wj        = wt[base + j];
+                if (ej >= 0 && ej < experts && wj > best_w) {
+                    best_w = wj;
+                    best_e = ej;
+                }
+            }
+            if (best_e >= 0) { has_base[best_e] = 1U; }
+        }
+        __syncthreads();
+    }
 
     // Exclusive prefix sums for offsets and tile counts (thread 0, experts <= 1024 is ~2 us).
     if (tid == 0) {
         std::int32_t off = 0;
         std::int32_t tl  = 0;
         for (std::int32_t e = 0; e < experts; ++e) {
-            const std::int32_t c = counts[e];
+            std::int32_t c = counts[e];
+            if (do_prune && c > 0 && has_base[e] == 0U && (do_budget || wmax_u[e] < cutoff_u)) {
+                c           = 0;
+                counts[e]   = 0;
+                pruned_flag = 1;
+            }
             expert_offsets[e]    = off;
             cursors[e]           = off;
             tiles[e]             = tl;
@@ -132,12 +245,27 @@ __global__ void __launch_bounds__(512)
 
     for (std::int32_t p = tid; p < total; p += 512) {
         const std::int32_t e = idx[p];
-        if (e >= 0 && e < experts) {
+        if (e >= 0 && e < experts && counts[e] > 0) {
             const std::int32_t dst = atomicAdd(&cursors[e], 1);
             sorted_tok[dst]        = p / topk;
             tok_to_sorted[p]       = dst;
+            if (do_prune) { wt_eff[p] = wt[p]; }
         } else {
             tok_to_sorted[p] = -1;
+            if (do_prune) { wt_eff[p] = 0.0F; }
+        }
+    }
+    if (do_prune) {
+        __syncthreads();
+        if (pruned_flag != 0 && tid < tokens && route_scale > 0.0F &&
+            (((base_token_mask >> tid) & 1ULL) == 0ULL)) {
+            float kept_sum          = 0.0F;
+            const std::int32_t base = tid * topk;
+            for (std::int32_t j = 0; j < topk; ++j) kept_sum += wt_eff[base + j];
+            if (kept_sum > 0.0F) {
+                const float renorm = route_scale / kept_sum;
+                for (std::int32_t j = 0; j < topk; ++j) wt_eff[base + j] *= renorm;
+            }
         }
     }
 

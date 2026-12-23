@@ -89,6 +89,14 @@ void launch_mma(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Ten
                                     stream);
         return;
     }
+    if (q.ne[0] == 3072) {
+        const LinearBf16SegmentedOutput<3072, 1024, 1024> output{
+            static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(v.data)};
+        launch_q8_a16_mma<Schedule>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{},
+                                    stream);
+        return;
+    }
     const LinearBf16SegmentedOutput<4096, 1024, 1024> output{
         static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
         static_cast<__nv_bfloat16*>(v.data)};
@@ -109,6 +117,7 @@ void q8_dflash2_attn_input_small_t_launch(const Tensor& x, const Weight& weight,
     case 2560:
         return small_t<4096, 1024, 2560>(x, weight, q, k, v, stream);
     case 3072:
+        if (q.ne[0] == 3072) return small_t<3072, 1024, 3072>(x, weight, q, k, v, stream);
         return small_t<4096, 1024, 3072>(x, weight, q, k, v, stream);
     case 2304:
         return small_t<4096, 1024, 2304>(x, weight, q, k, v, stream);

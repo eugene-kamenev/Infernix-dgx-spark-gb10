@@ -8,6 +8,7 @@
 // Skips (77) without the directory.
 
 #include "models/nemochonk/frontend/output_session.h"
+#include "text/unicode.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -244,6 +245,138 @@ int main() {
             check(session.tool_call_parse_diagnostics().fallback_reason ==
                       ToolCallParseFallbackReason::MalformedStructure,
                   "the malformed block is not reported");
+        }
+        // Multi-token UTF-8 characters (e.g. superscripts like ᵉ and 4-byte emoji) streamed one
+        // token at a time with no stop strings must never publish partial UTF-8 sequences.
+        {
+            OutputSession session(settings_for());
+            const std::string target = "a\xE1\xB5\x89\xF0\x9F\x98\x80z";  // "aᵉ😀z"
+            const std::vector<TokenId> tokens = encode_text(tokenizer, target);
+            check(tokens.size() > 1, "expected multi-token encoding for UTF-8 streaming test");
+            std::string streamed;
+            bool all_deltas_valid_utf8 = true;
+            std::size_t held_back_steps = 0;
+            for (const TokenId token : tokens) {
+                const TokenId one[1] = {token};
+                const runtime::OutputDecision decision =
+                    session.preview_model(one, 1000, FinishReason::OutputLimit);
+                check(decision.finish_reason == FinishReason::None,
+                      "unexpected finish while streaming multi-token UTF-8");
+                const PublishedOutput output = session.commit_preview();
+                const std::string delta = channel_text(output, OutputChannel::Content);
+                if (delta.empty()) {
+                    ++held_back_steps;
+                } else {
+                    try {
+                        (void)text::unicode_internal::utf8_codepoints(delta, "streamed delta");
+                    } catch (const std::exception&) {
+                        all_deltas_valid_utf8 = false;
+                    }
+                    streamed += delta;
+                }
+            }
+            check(held_back_steps > 0, "test input did not exercise a split UTF-8 code point");
+            check(all_deltas_valid_utf8, "a streamed delta contained invalid UTF-8");
+            check(streamed == target, "streamed multi-token UTF-8 content differs");
+        }
+        // Malformed model-emitted UTF-8 bytes and truncated sequences across phase switches or
+        // terminalization must emit U+FFFD rather than invalid UTF-8.
+        {
+            const auto find_byte_token = [&](unsigned char byte) -> TokenId {
+                const std::string want(1, static_cast<char>(byte));
+                for (TokenId id = 0; id < static_cast<TokenId>(config.text.vocab_size); ++id) {
+                    if (tokenizer.decode_token_bytes(static_cast<int>(id), false) == want) {
+                        return id;
+                    }
+                }
+                return -1;
+            };
+            const auto valid_utf8 = [](std::string_view text) {
+                try {
+                    (void)text::unicode_internal::utf8_codepoints(text, "delta");
+                    return true;
+                } catch (const std::exception&) {
+                    return false;
+                }
+            };
+            const std::string kReplacement = "\xEF\xBF\xBD";
+            const TokenId tok_a  = find_byte_token(0x61);
+            const TokenId tok_e1 = find_byte_token(0xE1);
+            const TokenId tok_80 = find_byte_token(0x80);
+            const TokenId tok_ff = find_byte_token(0xFF);
+            check(tok_a >= 0 && tok_e1 >= 0 && tok_80 >= 0 && tok_ff >= 0,
+                  "failed to locate single-byte Tekken tokens");
+            if (tok_a >= 0 && tok_e1 >= 0 && tok_80 >= 0 && tok_ff >= 0) {
+                // 1a: incomplete 3-byte lead (0xE1) followed by ASCII 'a'.
+                {
+                    OutputSession session(settings_for());
+                    const TokenId t1[1] = {tok_e1};
+                    (void)session.preview_model(t1, 1000, FinishReason::OutputLimit);
+                    const std::string d1 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    const TokenId t2[1] = {tok_a};
+                    (void)session.preview_model(t2, 999, FinishReason::OutputLimit);
+                    const std::string d2 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    check(d1.empty() && valid_utf8(d2) && d2 == kReplacement + "a",
+                          "incomplete lead followed by ASCII emitted invalid UTF-8");
+                }
+                // 1b: invalid UTF-8 byte (0xFF).
+                {
+                    OutputSession session(settings_for());
+                    const TokenId t1[1] = {tok_ff};
+                    (void)session.preview_model(t1, 1000, FinishReason::OutputLimit);
+                    const std::string d1 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    check(valid_utf8(d1) && d1 == kReplacement,
+                          "invalid byte 0xFF emitted invalid UTF-8");
+                }
+                // 1c: orphan continuation byte (0x80) followed by ASCII 'a'.
+                {
+                    OutputSession session(settings_for());
+                    const TokenId t1[1] = {tok_80};
+                    (void)session.preview_model(t1, 1000, FinishReason::OutputLimit);
+                    const std::string d1 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    const TokenId t2[1] = {tok_a};
+                    (void)session.preview_model(t2, 999, FinishReason::OutputLimit);
+                    const std::string d2 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    check(valid_utf8(d1) && valid_utf8(d2) && (d1 + d2) == kReplacement + "a",
+                          "orphan continuation byte emitted invalid UTF-8");
+                }
+                // 2: partial UTF-8 in Content, then [THINK], then preview_terminal().
+                {
+                    OutputSession session(settings_for());
+                    const TokenId t1[1] = {tok_e1};
+                    (void)session.preview_model(t1, 1000, FinishReason::OutputLimit);
+                    const std::string d1 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    const TokenId t2[1] = {ids.begin_think};
+                    (void)session.preview_model(t2, 999, FinishReason::OutputLimit);
+                    const std::string d2 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    (void)session.preview_terminal(FinishReason::OutputLimit);
+                    const std::string d3 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    check(valid_utf8(d1) && valid_utf8(d2) && valid_utf8(d3) &&
+                              (d1 + d2 + d3) == kReplacement,
+                          "phase switch + preview_terminal emitted invalid UTF-8");
+                }
+                // 3: truncated UTF-8 at OutputLimit and at EOS.
+                {
+                    OutputSession session(settings_for());
+                    const TokenId t1[1] = {tok_e1};
+                    const runtime::OutputDecision dec =
+                        session.preview_model(t1, 1, FinishReason::OutputLimit);
+                    const std::string d1 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    check(dec.finish_reason == FinishReason::OutputLimit && valid_utf8(d1) &&
+                              d1 == kReplacement,
+                          "truncated UTF-8 at OutputLimit emitted invalid UTF-8");
+                }
+                {
+                    OutputSession session(settings_for());
+                    const TokenId toks[2] = {tok_e1, ids.eos};
+                    const runtime::OutputDecision dec =
+                        session.preview_model(toks, 1000, FinishReason::OutputLimit);
+                    const std::string d1 = channel_text(session.commit_preview(), OutputChannel::Content);
+                    check(dec.finish_reason == FinishReason::StopToken && valid_utf8(d1) &&
+                              d1 == kReplacement,
+                          "truncated UTF-8 before EOS emitted invalid UTF-8");
+                }
+            }
         }
         std::cout << (failures == 0 ? "nemochonk output session: ok\n" : "nemochonk output session: FAIL\n");
         return failures == 0 ? 0 : 1;

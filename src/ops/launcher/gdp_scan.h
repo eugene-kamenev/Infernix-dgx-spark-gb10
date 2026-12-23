@@ -43,14 +43,16 @@ void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_
                                            const Tensor& beta_logits, const Tensor& a_log,
                                            const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
                                            Tensor& vc, Tensor& decay, Tensor& beta,
-                                           cudaStream_t stream);
+                                           cudaStream_t stream,
+                                           const Tensor* tree_rows = nullptr);
 
 void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
                                    std::int32_t tokens_per_lane, const Tensor& q_norm,
                                    const Tensor& k_norm, const Tensor& v, const Tensor& decay,
                                    const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
                                    const std::uint64_t* ssm_out_ptrs, Tensor& out,
-                                   cudaStream_t stream, DType ssm_dtype = DType::FP32);
+                                   cudaStream_t stream, DType ssm_dtype = DType::FP32,
+                                   const Tensor* tree_rows = nullptr);
 
 void gdp_conv1d_silu_batched_lanes_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
                                           const Tensor& x, const Tensor& weight,
@@ -68,5 +70,29 @@ void gdp_conv_commit_multilayer_launch(std::int32_t layers, std::int32_t width, 
                                        std::int32_t kept, std::int32_t window_stride,
                                        const void* in_rec, const std::uint64_t* state_ptrs,
                                        cudaStream_t stream);
+
+void gdp_commit_multilayer_path_launch(const GdpScanConfig& cfg, std::int32_t layers,
+                                       std::int32_t kept, std::int32_t window_stride,
+                                       const std::int32_t* path, const void* k_norm_rec,
+                                       const void* v_rec, const void* decay_rec,
+                                       const void* beta_rec, const std::uint64_t* ssm_ptrs,
+                                       cudaStream_t stream, DType ssm_dtype = DType::FP32);
+
+void gdp_conv_commit_multilayer_path_launch(std::int32_t layers, std::int32_t width,
+                                            std::int32_t taps, std::int32_t kept,
+                                            std::int32_t window_stride, const std::int32_t* path,
+                                            const void* in_rec, const std::uint64_t* state_ptrs,
+                                            cudaStream_t stream);
+
+void gdp_commit_multilayer_batch_launch(const GdpScanConfig& cfg, std::int32_t layers,
+                                        std::int32_t lanes, std::int32_t window_stride,
+                                        const GdpSsmCommitBatchDesc& desc, cudaStream_t stream,
+                                        DType ssm_dtype = DType::FP32);
+
+void gdp_conv_commit_multilayer_batch_launch(std::int32_t layers, std::int32_t lanes,
+                                             std::int32_t width, std::int32_t taps,
+                                             std::int32_t window_stride,
+                                             const GdpConvCommitBatchDesc& desc,
+                                             cudaStream_t stream);
 
 } // namespace infernix::ops::detail

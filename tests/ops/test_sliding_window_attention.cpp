@@ -51,26 +51,24 @@ std::vector<std::uint16_t> fp16_bits(std::vector<float>& v) {
 }
 
 struct Cache {
-    int window, padded;
+    int window, cache_capacity, padded;
     bool boundary;
     std::vector<float> k, v;
     std::vector<std::uint16_t> k_bits, v_bits;
     GuardedDeviceBuffer device_k, device_v;
 
     std::size_t index(int lane, int head, int position, int d) const {
-        return (((static_cast<std::size_t>(lane) * g_hkv + head) * padded +
-                 (position & (window - 1))) *
-                D) +
-               d;
+        const int slot = window > 0 ? (position & (window - 1)) : position;
+        return (((static_cast<std::size_t>(lane) * g_hkv + head) * padded + slot) * D) + d;
     }
 
-    Cache(int w, bool edge = false)
-        : window(w), padded(w + 8), boundary(edge),
-          k(static_cast<std::size_t>(D) * padded * g_hkv * Lanes), v(k.size()),
+    Cache(int w, bool edge = false, int full_capacity = 0)
+        : window(w), cache_capacity(w > 0 ? w : full_capacity), padded(cache_capacity + 8),
+          boundary(edge), k(static_cast<std::size_t>(D) * padded * g_hkv * Lanes), v(k.size()),
           device_k(k.size() * 2), device_v(v.size() * 2) {
         if (!edge) {
-            fill_uniform(k, 401U + w, -0.4f, 0.4f);
-            fill_uniform(v, 503U + w, -0.8f, 0.8f);
+            fill_uniform(k, 401U + cache_capacity + w, -0.4f, 0.4f);
+            fill_uniform(v, 503U + cache_capacity + w, -0.8f, 0.8f);
         } else {
             for (int lane = 0; lane < Lanes; ++lane)
                 for (int head = 0; head < g_hkv; ++head)
@@ -90,7 +88,7 @@ struct Cache {
     CyclicKVCacheLayerView view() {
         return {.k               = Tensor(device_k.data(), DType::BF16, {D, padded, g_hkv, Lanes}),
                 .v               = Tensor(device_v.data(), DType::FP16, {D, padded, g_hkv, Lanes}),
-                .capacity        = static_cast<std::uint32_t>(window),
+                .capacity        = static_cast<std::uint32_t>(cache_capacity),
                 .padded_capacity = static_cast<std::uint32_t>(padded),
                 .num_kv_heads    = g_hkv,
                 .head_dim        = D,
@@ -122,7 +120,7 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
         workers.emplace_back([&, b] {
             if (valid[b] == 0) return;
             const int length        = positions[b * width];
-            const int start         = std::max(0, length - cache.window);
+            const int start         = cache.window > 0 ? std::max(0, length - cache.window) : 0;
             const int context_count = length - start;
             for (int token = 0; token < valid[b]; ++token) {
                 const int p = positions[b * width + token];
@@ -159,6 +157,7 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
                             return g_mask == ops::SlidingWindowMask::Symmetric ||
                                    (key - context_count) <= token;
                         }
+                        if (cache.window == 0) return true;
                         const int kp = start + key;
                         return std::abs(static_cast<std::int64_t>(kp) - p) < cache.window;
                     },
@@ -424,6 +423,66 @@ int qualify() {
             }
         }
         failures += q4_cache.verify();
+        g_hq   = 32;
+        g_hkv  = 8;
+        g_mask = ops::SlidingWindowMask::Symmetric;
+    }
+    // NemoChonk Nano DFlash2 (Hq=24, Hkv=8, group=3): both sliding-window (window=4096) on layers
+    // 0..3 and non-cyclic full linear context (window=0) on layer 4 across direct, split-KV past
+    // 4096, and graph replay.
+    {
+        g_hq   = 24;
+        g_hkv  = 8;
+        g_mask = ops::SlidingWindowMask::Symmetric;
+        Cache nc_sw(4096);
+        for (int batch : {1, 4, 8}) {
+            const int maximum = batch == 1 ? 4096 : 96;
+            std::array<std::size_t, 17> peaks{};
+            for (int width = 1; width <= 16; ++width) {
+                failures += run_case(nc_sw, width, batch, -1, maximum, Prefix::Mixed,
+                                     batch == 1 || batch == 8, &peaks[width]);
+            }
+            for (const auto [lo, hi] : {std::pair{1, 16}, std::pair{5, 6}, std::pair{10, 11}}) {
+                const auto peak = *std::max_element(peaks.begin() + lo, peaks.begin() + hi + 1);
+                if (peak != ops::sliding_window_attention_workspace_capacity_bytes(
+                                geometry(), 4096, {0, static_cast<std::uint32_t>(maximum)}, lo, hi,
+                                batch)) {
+                    std::cerr << "SWA Hq=24 sliding interval capacity differs from observed peak\n";
+                    ++failures;
+                }
+            }
+        }
+        for (int width : {2, 8, 16}) {
+            failures += run_case(nc_sw, width, 1, 4096, 4096, Prefix::Mixed, true);
+            failures += run_case(nc_sw, width, 8, 8194, 8194, Prefix::Mixed, width == 16);
+        }
+        failures += run_case(nc_sw, 8, 1, 4096, 4096, Prefix::Zero, true);
+        failures += nc_sw.verify();
+
+        Cache nc_full(0, false, 5120);
+        for (int batch : {1, 4, 8}) {
+            const int maximum = batch == 1 ? 5120 : 96;
+            std::array<std::size_t, 17> peaks{};
+            for (int width = 1; width <= 16; ++width) {
+                failures += run_case(nc_full, width, batch, -1, maximum, Prefix::Mixed,
+                                     batch == 1 || batch == 8, &peaks[width]);
+            }
+            for (const auto [lo, hi] : {std::pair{1, 16}, std::pair{5, 6}, std::pair{10, 11}}) {
+                const auto peak = *std::max_element(peaks.begin() + lo, peaks.begin() + hi + 1);
+                if (peak != ops::sliding_window_attention_workspace_capacity_bytes(
+                                geometry(), 0, {0, static_cast<std::uint32_t>(maximum)}, lo, hi,
+                                batch)) {
+                    std::cerr << "SWA Hq=24 full interval capacity differs from observed peak\n";
+                    ++failures;
+                }
+            }
+        }
+        for (int width : {1, 8, 16}) {
+            failures += run_case(nc_full, width, 1, 4500, 5120, Prefix::Full, true);
+            failures += run_case(nc_full, width, 4, 5120, 5120, Prefix::Mixed, width == 16);
+        }
+        failures += run_case(nc_full, 16, 2, 4500, 5120, Prefix::Zero, true);
+        failures += nc_full.verify();
         g_hq   = 32;
         g_hkv  = 8;
         g_mask = ops::SlidingWindowMask::Symmetric;

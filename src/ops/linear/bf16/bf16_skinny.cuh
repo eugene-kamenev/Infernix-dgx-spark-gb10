@@ -42,6 +42,34 @@ __device__ __forceinline__ void skinny_accumulate(const __nv_bfloat16* __restric
     }
 }
 
+// Clamped variant for tail tiles (cnt < Tokens) so `sums[r][t]` is always statically indexed
+// in registers (eliminating local-memory spills and +240-300% latency cliffs at T = 9..15).
+template <int Tokens, int RowsPerWarp>
+__device__ __forceinline__ void skinny_accumulate_clamped(const __nv_bfloat16* __restrict__ x,
+                                                          std::int32_t K, std::int32_t chunk,
+                                                          std::int32_t cnt,
+                                                          const uint4 (&w)[RowsPerWarp],
+                                                          float (&sums)[RowsPerWarp][Tokens]) {
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const std::int32_t col = min(t, cnt - 1);
+        const uint4 xp =
+            __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(col) * K) + chunk);
+        const __nv_bfloat162* xv = reinterpret_cast<const __nv_bfloat162*>(&xp);
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const __nv_bfloat162* wv = reinterpret_cast<const __nv_bfloat162*>(&w[r]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 a = __bfloat1622float2(wv[i]);
+                const float2 b = __bfloat1622float2(xv[i]);
+                sums[r][t]     = fmaf(a.x, b.x, sums[r][t]);
+                sums[r][t]     = fmaf(a.y, b.y, sums[r][t]);
+            }
+        }
+    }
+}
+
 // Small-T path of the runtime-shape fallback: each warp owns RowsPerWarp weight rows, reads them
 // once in 16-byte chunks and accumulates every token column from them, so a decode-sized call
 // streams the weight at close to memory bandwidth instead of re-tiling it per 32 tokens. Lane l
@@ -131,6 +159,108 @@ void launch_bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out,
     } else {
         CUDA_CHECK(pdl::launch_consumer(cfg, bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload, __nv_bfloat16>,
                                         xs, ws, static_cast<__nv_bfloat16*>(out.data), weight.n, weight.k));
+    }
+}
+
+// Multi-chunk tiled skinny GEMV for T > 8 on small-N weights (N <= 256, K % 8 == 0):
+// blockIdx.y selects an 8-token slice [t0, min(T, t0 + 8)), keeping the exact same FP32
+// k-chunk accumulation order as bf16_skinny_gemv_kernel while avoiding the 1-CTA general TC GEMM.
+template <int Warps, int RowsPerWarp, int Preload, class Out>
+__global__ void __launch_bounds__(Warps * 32)
+    bf16_skinny_gemv_tiled_kernel(const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ weight,
+                                  Out* __restrict__ out, std::int32_t N, std::int32_t K,
+                                  std::int32_t T) {
+    const std::int32_t t0     = static_cast<std::int32_t>(blockIdx.y) * 8;
+    const std::int32_t cnt    = min(8, T - t0);
+    if (cnt <= 0) return;
+    const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x % 32);
+    const std::int32_t warp   = static_cast<std::int32_t>(threadIdx.x / 32);
+    const std::int32_t chunks = K / 8;
+    const std::int32_t first  = (static_cast<std::int32_t>(blockIdx.x) * Warps + warp) * RowsPerWarp;
+    float sums[RowsPerWarp][8] = {};
+    const uint4* rows[RowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+        const std::int32_t row = min(first + r, N - 1);
+        rows[r] = reinterpret_cast<const uint4*>(weight + static_cast<std::int64_t>(row) * K);
+    }
+    const auto accum_tile = [&](const __nv_bfloat16* __restrict__ x_tile, std::int32_t chunk,
+                                const uint4 (&w)[RowsPerWarp]) {
+        if (cnt == 8) {
+            skinny_accumulate<8, RowsPerWarp>(x_tile, K, chunk, w, sums);
+        } else {
+            skinny_accumulate_clamped<8, RowsPerWarp>(x_tile, K, chunk, cnt, w, sums);
+        }
+    };
+    if constexpr (Preload > 0) {
+        uint4 loaded[Preload][RowsPerWarp];
+#pragma unroll
+        for (int i = 0; i < Preload; ++i) {
+            const std::int32_t chunk = lane + 32 * i;
+            if (chunk < chunks) {
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) { loaded[i][r] = __ldcs(rows[r] + chunk); }
+            }
+        }
+        pdl::enter();
+        const auto* __restrict__ x_tile =
+            pdl::after_wait_restrict(x) + static_cast<std::int64_t>(t0) * K;
+#pragma unroll
+        for (int i = 0; i < Preload; ++i) {
+            const std::int32_t chunk = lane + 32 * i;
+            if (chunk < chunks) { accum_tile(x_tile, chunk, loaded[i]); }
+        }
+    } else {
+        uint4 w0[RowsPerWarp]{};
+        if (lane < chunks) {
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) { w0[r] = __ldcs(rows[r] + lane); }
+        }
+        pdl::enter();
+        const auto* __restrict__ x_tile =
+            pdl::after_wait_restrict(x) + static_cast<std::int64_t>(t0) * K;
+        if (lane < chunks) { accum_tile(x_tile, lane, w0); }
+        for (std::int32_t chunk = lane + 32; chunk < chunks; chunk += 32) {
+            uint4 w[RowsPerWarp];
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) { w[r] = __ldcs(rows[r] + chunk); }
+            accum_tile(x_tile, chunk, w);
+        }
+    }
+    Out* __restrict__ out_tile = out + static_cast<std::int64_t>(t0) * N;
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            float v = sums[r][t];
+            for (int offset = 16; offset > 0; offset >>= 1) { v += __shfl_xor_sync(0xFFFFFFFFU, v, offset); }
+            if (t < cnt && lane == 0 && first + r < N) {
+                if constexpr (std::is_same_v<Out, float>) {
+                    out_tile[static_cast<std::int64_t>(t) * N + first + r] = v;
+                } else {
+                    out_tile[static_cast<std::int64_t>(t) * N + first + r] = __float2bfloat16_rn(v);
+                }
+            }
+        }
+    }
+}
+
+template <int Warps, int RowsPerWarp, int Preload>
+void launch_bf16_skinny_gemv_tiled(const Tensor& x, const Weight& weight, Tensor& out,
+                                   cudaStream_t stream) {
+    constexpr std::int32_t rows_per_block = Warps * RowsPerWarp;
+    const std::int32_t T                  = x.ne[1];
+    const dim3 grid(static_cast<unsigned>((weight.n + rows_per_block - 1) / rows_per_block),
+                    static_cast<unsigned>((T + 7) / 8));
+    const auto* xs = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* ws = static_cast<const __nv_bfloat16*>(weight.qdata);
+    const pdl::LaunchConfig cfg{grid, dim3(static_cast<unsigned>(Warps * 32)), 0, stream};
+    if (out.dtype == DType::FP32) {
+        CUDA_CHECK(pdl::launch_consumer(cfg, bf16_skinny_gemv_tiled_kernel<Warps, RowsPerWarp, Preload, float>,
+                                        xs, ws, static_cast<float*>(out.data), weight.n, weight.k, T));
+    } else {
+        CUDA_CHECK(pdl::launch_consumer(cfg, bf16_skinny_gemv_tiled_kernel<Warps, RowsPerWarp, Preload, __nv_bfloat16>,
+                                        xs, ws, static_cast<__nv_bfloat16*>(out.data), weight.n, weight.k, T));
     }
 }
 

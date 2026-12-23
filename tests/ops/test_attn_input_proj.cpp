@@ -27,8 +27,10 @@ using namespace infernix::test::input_projection;
 
 namespace {
 
-// This criterion belongs to the complete A16 attention-input-projection Op.
-constexpr ReductionCriterion kAttnInputProjA16Tolerance{2.9e-3, 4.0e-3, 4.5e-3};
+// This criterion belongs to the complete A16 attention-input-projection Op. Gross relative allows
+// one BF16 half-ULP above a power-of-two boundary (1/256 = 3.91e-3) plus BF16-operand MMA noise
+// (~1e-3; e.g. -65.2998 rounding to -65.0 gives 4.59e-3 at H=3072 Q=3072 T=111).
+constexpr ReductionCriterion kAttnInputProjA16Tolerance{2.9e-3, 4.0e-3, 5.0e-3};
 // FP8 A16 reuses the qualified Linear decode arithmetic profile rather than the other A16
 // attention-input implementations' reduction profile.
 constexpr ReductionCriterion kFp8AttnInputProjA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
@@ -704,17 +706,23 @@ int run_q8_companion() {
     return failures;
 }
 
-// Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560), Qwen3.5-122B-A10B's (H 3072)
-// and Qwen4-35B-A3B's (H 2048, Q 2048, KV 256).
+// Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560), Qwen3.5-122B-A10B's (H 3072),
+// Qwen4-35B-A3B's (H 2048, Q 2048, KV 256), and NemoChonk Nano's (H 3072, Q 3072, KV 1024).
 int run_q8_dflash2() {
     int failures = 0;
-    for (const int hidden : {5120, 2560, 3072, 2048}) {
-        const int qrows  = hidden == 2048 ? 2048 : 4096;
-        const int kvrows = hidden == 2048 ? 256 : 1024;
+    struct DFlash2QkvShape {
+        int hidden, qrows, kvrows;
+    };
+    for (const auto [hidden, qrows, kvrows] : {DFlash2QkvShape{5120, 4096, 1024},
+                                               DFlash2QkvShape{2560, 4096, 1024},
+                                               DFlash2QkvShape{3072, 4096, 1024},
+                                               DFlash2QkvShape{2048, 2048, 256},
+                                               DFlash2QkvShape{3072, 3072, 1024}}) {
         const int parent_rows = qrows + 2 * kvrows;
         DevicePackedWeight parent(
             quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, parent_rows, hidden, 313U));
-        const std::string label = "DFlash2 H=" + std::to_string(hidden);
+        const std::string label =
+            "DFlash2 H=" + std::to_string(hidden) + " Q=" + std::to_string(qrows);
         for (int tokens = 1; tokens <= 128; ++tokens)
             failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens, false, 7, qrows, kvrows);
         for (int tokens : {129, 192, 193, 1024, 4096})

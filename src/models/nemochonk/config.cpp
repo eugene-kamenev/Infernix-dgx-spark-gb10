@@ -336,4 +336,141 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
     }
 }
 
+DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target) {
+    try {
+        if (!companion.companion || companion.components.size() != 1 ||
+            !companion.components.contains("dflash2")) {
+            throw ArtifactError(
+                "the draft model must be a DFlash2 companion artifact (one dflash2 component, no text)");
+        }
+        const Json& value = companion.component("dflash2").config;
+        require_members(value,
+                        {"architectures", "model_type", "intermediate_size", "num_attention_heads",
+                         "num_key_value_heads", "head_dim", "num_hidden_layers",
+                         "max_position_embeddings", "rms_norm_eps", "rope_parameters",
+                         "layer_types", "dflash_config", "target_config"},
+                        {"is_causal", "sliding_window", "no_rope_layers"}, "DFlash2 config");
+        const auto& names = value.at("architectures");
+        if (!names.is_array() || names.size() != 1 || names[0] != "DFlash2DraftModel" ||
+            value.at("model_type") != "qwen3") {
+            throw ArtifactError("the draft model is not a DFlash2DraftModel");
+        }
+        const Json& t = value.at("target_config");
+        require_members(t, {"architectures", "hidden_size", "vocab_size", "num_hidden_layers"}, {},
+                        "DFlash2 target");
+        if (!t.at("architectures").is_array() || t.at("architectures").size() != 1 ||
+            t.at("architectures")[0] != "NemoChonkForCausalLM" ||
+            dimension(t, "hidden_size") != target.hidden_size ||
+            dimension(t, "vocab_size") != target.vocab_size ||
+            dimension(t, "num_hidden_layers") != target.num_hidden_layers) {
+            throw ArtifactError("the DFlash2 drafter was converted for another target (" +
+                                t.dump() + ")");
+        }
+        DFlash2Config out;
+        out.layers             = dimension(value, "num_hidden_layers");
+        out.attention.heads    = dimension(value, "num_attention_heads");
+        out.attention.kv_heads = dimension(value, "num_key_value_heads");
+        out.attention.head_dim = dimension(value, "head_dim");
+        out.intermediate       = dimension(value, "intermediate_size");
+        out.rms_norm_eps       = positive_float(value, "rms_norm_eps");
+        if (value.contains("is_causal")) {
+            if (!value.at("is_causal").is_boolean()) {
+                throw ArtifactError("is_causal must be boolean");
+            }
+            out.causal = value.at("is_causal").get<bool>();
+        }
+        require_members(value.at("rope_parameters"), {"rope_theta"}, {}, "DFlash2 RoPE");
+        out.rope_theta = positive_float(value.at("rope_parameters"), "rope_theta");
+        if (out.attention.heads % out.attention.kv_heads || out.attention.head_dim % 2) {
+            throw ArtifactError("invalid DFlash2 attention geometry");
+        }
+        const auto& layers = value.at("layer_types");
+        if (!layers.is_array() || layers.size() != out.layers) {
+            throw ArtifactError("DFlash2 layer_types length mismatch");
+        }
+        bool any_sliding = false;
+        out.layer_is_sliding.reserve(out.layers);
+        for (const auto& layer : layers) {
+            if (layer == "sliding_attention") {
+                out.layer_is_sliding.push_back(true);
+                any_sliding = true;
+            } else if (layer == "full_attention") {
+                out.layer_is_sliding.push_back(false);
+            } else {
+                throw ArtifactError("DFlash2 layer_types entries must be sliding_attention or full_attention");
+            }
+        }
+        if (any_sliding) {
+            if (!value.contains("sliding_window")) {
+                throw ArtifactError("DFlash2 sliding_attention layers require sliding_window");
+            }
+            out.window = dimension(value, "sliding_window");
+        }
+        out.layer_has_rope.assign(out.layers, true);
+        if (value.contains("no_rope_layers")) {
+            const auto& nr = value.at("no_rope_layers");
+            if (!nr.is_array()) { throw ArtifactError("no_rope_layers must be an array"); }
+            for (const auto& item : nr) {
+                const auto idx = integer(item, "no_rope_layers entry", false);
+                if (idx >= out.layers) {
+                    throw ArtifactError("no_rope_layers entry exceeds layer count");
+                }
+                out.layer_has_rope[idx] = false;
+            }
+        }
+        const Json& d = value.at("dflash_config");
+        require_members(d,
+                        {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
+                         "selector_rank", "selector_top_k"},
+                        {"block_size", "tap_mode"}, "DFlash2 dflash_config");
+        if (d.contains("tap_mode")) {
+            if (!d.at("tap_mode").is_string() ||
+                d.at("tap_mode").get<std::string>() != "block_readout") {
+                throw ArtifactError("NemoChonk DFlash2 tap_mode must be 'block_readout'");
+            }
+        }
+        if (d.contains("block_size")) {
+            out.block_size = dimension(d, "block_size");
+            if (out.block_size < 2 || out.block_size > 16) {
+                throw ArtifactError("DFlash2 block_size must be in [2, 16]");
+            }
+        }
+        const auto& taps = d.at("target_layer_ids");
+        if (!taps.is_array() || taps.empty()) {
+            throw ArtifactError("target_layer_ids must be nonempty");
+        }
+        for (const auto& tap : taps) {
+            const auto layer = integer(tap, "target layer", false);
+            if (layer >= target.num_hidden_layers ||
+                (!out.target_layer_ids.empty() && layer <= out.target_layer_ids.back())) {
+                throw ArtifactError("target_layer_ids must be ascending target layers");
+            }
+            out.target_layer_ids.push_back(layer);
+        }
+        out.mask_token_id  = integer(d.at("mask_token_id"), "mask token", false);
+        out.conv_kernel    = dimension(d, "conv_kernel_size");
+        out.conv_group     = dimension(d, "conv_group_size");
+        out.selector_rank  = dimension(d, "selector_rank");
+        out.selector_top_k = dimension(d, "selector_top_k");
+        if (out.mask_token_id >= target.vocab_size) {
+            throw ArtifactError("the mask token exceeds the embedding rows");
+        }
+        if (target.hidden_size % out.conv_group) {
+            throw ArtifactError("the DFlash2 conv group does not divide the hidden width");
+        }
+        return out;
+    } catch (const std::exception& error) {
+        throw ArtifactError(std::string("DFlash2 companion config: ") + error.what());
+    }
+}
+
+bool dflash2_companion_of(const artifact::Directory& companion, const TextConfig& target) noexcept {
+    try {
+        (void)parse_dflash2_config(companion, target);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace infernix::models::nemochonk

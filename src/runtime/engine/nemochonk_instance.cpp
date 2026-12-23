@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace infernix::runtime {
 namespace {
@@ -19,16 +21,51 @@ void refuse(bool condition, const char* what) {
     if (condition) { throw std::invalid_argument(std::string("NemoChonk: ") + what); }
 }
 
+std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesystem::path& artifact_path,
+                                                             const artifact::Directory& target_dir) {
+    std::vector<std::filesystem::path> out;
+    const auto parent = artifact_path.parent_path();
+    if (parent.empty() || !std::filesystem::is_directory(parent)) { return out; }
+    models::nemochonk::Config target_cfg;
+    try {
+        target_cfg = models::nemochonk::parse_config(target_dir, {});
+    } catch (...) {
+        return out;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(parent)) {
+        if (!entry.is_regular_file()) { continue; }
+        const auto ext = entry.path().extension();
+        if (ext != ".infernix" && ext != ".ninfer") { continue; }
+        if (entry.path() == artifact_path) { continue; }
+        try {
+            const artifact::Reader candidate(entry.path());
+            if (models::nemochonk::dflash2_companion_of(candidate.directory(), target_cfg.text)) {
+                out.push_back(entry.path());
+            }
+        } catch (...) {}
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 } // namespace
 
 bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemochonk::is_nemochonk(reader); }
 
 EngineOptions normalize_nemochonk_options(EngineOptions options) {
     refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
-    refuse((options.speculative.backend != SpeculativeBackend::None &&
-            options.speculative.backend != SpeculativeBackend::Mtp) ||
-               !options.speculative.draft_model.empty(),
-           "only MTP speculative drafting is supported");
+    const bool ok_backend = options.speculative.backend == SpeculativeBackend::None ||
+                            options.speculative.backend == SpeculativeBackend::Mtp ||
+                            options.speculative.backend == SpeculativeBackend::DFlash2;
+    refuse(!ok_backend, "only MTP (--spec mtp) and DFlash2 (--spec dflash2 --draft-model FILE) "
+                        "speculative drafting are supported");
+    if (!options.speculative.draft_model.empty() && options.speculative.backend_auto) {
+        options.speculative.backend_auto = false;
+        options.speculative.backend      = SpeculativeBackend::DFlash2;
+    }
+    refuse(!options.speculative.draft_model.empty() &&
+               options.speculative.backend != SpeculativeBackend::DFlash2,
+           "--draft-model requires --spec dflash2 or --spec auto");
     refuse(options.lossless || options.reference, "the lossless route is not supported yet");
     if (options.prefill_chunk == 0) { options.prefill_chunk = 4096; }
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }
@@ -70,6 +107,23 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         throw std::invalid_argument("artifact is not NemoChonkForCausalLM");
     }
     EngineOptions options = normalize_nemochonk_options(requested);
+    if ((options.speculative.backend == SpeculativeBackend::DFlash2 ||
+         options.speculative.backend_auto) &&
+        options.speculative.draft_model.empty()) {
+        const auto companions = dflash2_companions_beside(options.artifact_path, reader.directory());
+        if (companions.size() == 1) {
+            options.speculative.draft_model  = companions.front();
+            options.speculative.backend_auto = false;
+            options.speculative.backend      = SpeculativeBackend::DFlash2;
+        } else if (options.speculative.backend == SpeculativeBackend::DFlash2) {
+            throw std::invalid_argument(
+                companions.empty()
+                    ? "NemoChonk: --spec dflash2 requires --draft-model FILE (no compatible "
+                      "DFlash2 companion found beside the model artifact)"
+                    : "NemoChonk: multiple DFlash2 companions found beside the model artifact; "
+                      "select one with --draft-model FILE");
+        }
+    }
     models::LoadOptions load_options = models::load_options(options, models::Architecture::NemoChonk);
     auto plan = models::nemochonk::plan_load(reader, load_options);
     if (options.enable_vision && !plan.config().vision.has_value()) {
@@ -78,7 +132,10 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     if (options.speculative.backend_auto) {
         options.speculative.backend_auto = false;
         options.speculative.backend =
-            plan.config().mtp.has_value() ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
+            plan.config().dflash2.has_value()
+                ? SpeculativeBackend::DFlash2
+                : (plan.config().mtp.has_value() ? SpeculativeBackend::Mtp
+                                                 : SpeculativeBackend::None);
     }
     const std::uint32_t concurrency =
         std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency,
@@ -88,7 +145,24 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     program_options.max_concurrency = concurrency;
     program_options.prefill_chunk = options.prefill_chunk;
     program_options.use_cuda_graph = options.use_cuda_graph;
-    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+    if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+        plan.config().dflash2.has_value()) {
+        const std::uint32_t max_k = std::min<std::uint32_t>(15U, plan.config().dflash2->block_size - 1U);
+        if (options.speculative.draft_tokens > max_k) {
+            throw std::invalid_argument(
+                "NemoChonk: DFlash2 --draft-tokens must be in [1, " + std::to_string(max_k) + "]");
+        }
+        program_options.dflash2_draft_tokens =
+            options.speculative.draft_tokens > 0 ? options.speculative.draft_tokens : max_k;
+        program_options.dflash2_draft_tokens_auto = options.speculative.draft_tokens_auto;
+        program_options.draft_tree_nodes          = options.speculative.draft_tree_nodes;
+        program_options.draft_tree_auto           = options.speculative.draft_tree_auto;
+        program_options.draft_tree_paths =
+            std::clamp<std::uint32_t>(options.speculative.draft_tree_paths, 2U, 8U);
+        program_options.draft_min_p =
+            static_cast<double>(options.speculative.draft_min_p.value_or(0.0F));
+        options.speculative.draft_tokens = program_options.dflash2_draft_tokens;
+    } else if (options.speculative.backend == SpeculativeBackend::Mtp) {
         program_options.mtp_draft_tokens =
             options.speculative.draft_tokens > 0 ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U) : 3U;
         program_options.mtp_draft_tokens_auto = options.speculative.draft_tokens_auto;
@@ -105,6 +179,7 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     program_options.ngram_min_match       = std::clamp<std::uint32_t>(options.speculative.ngram_min_match, 4U, 64U);
     program_options.context_cache_enabled = options.context_cache.enabled;
     program_options.enable_vision         = options.enable_vision && plan.config().vision.has_value();
+    program_options.reproducible          = !options.fast_paths;
     if (program_options.enable_vision) {
         const auto& vc              = *plan.config().vision;
         const std::uint32_t max_e   = vc.max_image_size / vc.patch_size;

@@ -12,7 +12,7 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
                                 const Tensor* idx, std::int32_t start_position, Tensor& out,
                                 float scale, cudaStream_t stream, WorkspaceArena* workspace,
                                 const Tensor* k_scales, const Tensor* v_scales,
-                                bool batch_split_attention) {
+                                bool batch_split_attention, const std::int32_t* tree_masks) {
     if (q.data == nullptr || q.dtype != DType::BF16 || !q.is_contiguous() ||
         out.data == nullptr || out.dtype != DType::BF16 || !out.is_contiguous()) {
         throw std::invalid_argument("dsa_attention: q/out must be contiguous BF16");
@@ -59,7 +59,29 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
     }
     if (!std::isfinite(scale)) { throw std::invalid_argument("dsa_attention: scale must be finite"); }
     detail::dsa_attention_launch(q, k, v, idx, start_position, out, scale, stream, workspace,
-                                 k_scales, v_scales, batch_split_attention);
+                                 k_scales, v_scales, batch_split_attention, tree_masks);
+}
+
+void dsa_mask_indexer_scores_tree(Tensor& scores, const std::int32_t* tree_masks,
+                                  std::int32_t start_position, cudaStream_t stream) {
+    if (scores.data == nullptr || scores.dtype != DType::FP32 || !scores.is_contiguous() ||
+        tree_masks == nullptr || scores.ne[1] <= 0 || scores.ne[1] > 32) {
+        throw std::invalid_argument("dsa_mask_indexer_scores_tree: invalid arguments");
+    }
+    detail::dsa_mask_indexer_scores_tree_launch(scores, tree_masks, start_position, stream);
+}
+
+void dsa_compact_tree_kv(std::int32_t layers, const DsaCompactTreeTargets& targets,
+                         std::int32_t start_position, std::int32_t kd, std::int32_t id,
+                         bool fp8_kv, bool fp8_ik, const std::int32_t* accepted_path,
+                         std::int32_t kept, cudaStream_t stream) {
+    if (layers <= 0 || layers > DsaCompactTreeTargets::kMaxLayers || accepted_path == nullptr ||
+        kd <= 0 || id <= 0) {
+        throw std::invalid_argument("dsa_compact_tree_kv: invalid arguments");
+    }
+    if (kept <= 1) return;
+    detail::dsa_compact_tree_kv_launch(layers, targets, start_position, kd, id, fp8_kv, fp8_ik,
+                                       accepted_path, kept, stream);
 }
 
 void dsa_quantize_fp8_rows(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,

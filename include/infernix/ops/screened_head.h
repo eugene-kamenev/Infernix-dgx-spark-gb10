@@ -242,4 +242,17 @@ void screened_head_top_fp8(const Tensor& x, const Weight& fp8_head, const Weight
                            Tensor& rows_out, Tensor& logprobs_out, WorkspaceArena& workspace,
                            cudaStream_t stream = nullptr);
 
+/**
+ * Screened compact candidate logits over a row-scaled FP8 E4M3FN head (`x` BF16 [K, T],
+ * T in [1, 64], K in {2048, 2560, 3072}): screens all R rows via the 2-bit `q2_g64_fp16` copy,
+ * rescores the top `<= policy.rescored` candidate rows (at least `min(2, valid_rows)`) with exact
+ * FP8 dot products, and writes compact candidate IDs (`compact_ids` I32 [cap, T]), exact FP32
+ * logits (`compact_logits` FP32 [cap, T]), and per-column counts (`compact_counts` I32 [T])
+ * without materializing the full `[R, T]` logits plane.
+ */
+void screened_head_compact_fp8(const Tensor& x, const Weight& fp8_head, const Weight& screen,
+                               std::int32_t valid_rows, const ScreenedHeadPolicy& policy,
+                               Tensor& compact_ids, Tensor& compact_logits, Tensor& compact_counts,
+                               WorkspaceArena& workspace, cudaStream_t stream = nullptr);
+
 } // namespace infernix::ops

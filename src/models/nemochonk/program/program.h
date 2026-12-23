@@ -281,12 +281,19 @@ struct ProgramOptions {
     // one call (the workspace follows max_context, like DeepSeek-V4.1's).
     std::uint32_t prefill_chunk = 256;
     bool use_cuda_graph         = false;
-    std::uint32_t mtp_draft_tokens   = 0;
-    bool mtp_draft_tokens_auto       = false;
-    std::uint32_t ngram_draft_tokens = 0;
+    std::uint32_t mtp_draft_tokens     = 0;
+    bool mtp_draft_tokens_auto         = false;
+    std::uint32_t dflash2_draft_tokens = 0;
+    bool dflash2_draft_tokens_auto     = false;
+    std::array<std::uint32_t, kMaximumConcurrency> draft_tree_nodes{};
+    bool draft_tree_auto               = false;
+    std::uint32_t draft_tree_paths     = 8;
+    double draft_min_p                 = 0.0;
+    std::uint32_t ngram_draft_tokens   = 0;
     std::uint32_t ngram_min_match    = 12;
     bool context_cache_enabled       = true;
     bool enable_vision               = false;
+    bool reproducible                = false;
     std::uint32_t vision_max_patches = 0;
     execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;

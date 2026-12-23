@@ -29,7 +29,13 @@ struct DeviceLayerView {
     __half* cache_v;
     std::int32_t padded_capacity;
     std::int32_t capacity_mask;
+    bool apply_rope;
+    bool cyclic;
 };
+
+__device__ __forceinline__ int cache_slot(int position, const DeviceLayerView& layer) {
+    return layer.cyclic ? (position & layer.capacity_mask) : position;
+}
 
 struct DeviceLayers {
     DeviceLayerView layer[kContextKVMaterializeMaxLayers];
@@ -58,14 +64,19 @@ __device__ __forceinline__ void store_key_head(const float* input, const DeviceL
     x1 *= inverse * __bfloat162float(layer.key_norm[j + 1]);
     y0 *= inverse * __bfloat162float(layer.key_norm[j + 64]);
     y1 *= inverse * __bfloat162float(layer.key_norm[j + 65]);
-    float sin0, cos0, sin1, cos1;
-    rope_sincos(layers, positions, column, j, &sin0, &cos0);
-    rope_sincos(layers, positions, column, j + 1, &sin1, &cos1);
-    const auto dst = 128LL * ((positions[column] & layer.capacity_mask) +
+    const auto dst = 128LL * (cache_slot(positions[column], layer) +
                               (long long)layer.padded_capacity * (head + KVHeads * slots[column / width]));
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
-    out[lane]      = __floats2bfloat162_rn(x0 * cos0 - y0 * sin0, x1 * cos1 - y1 * sin1);
-    out[lane + 32] = __floats2bfloat162_rn(y0 * cos0 + x0 * sin0, y1 * cos1 + x1 * sin1);
+    if (layer.apply_rope) {
+        float sin0, cos0, sin1, cos1;
+        rope_sincos(layers, positions, column, j, &sin0, &cos0);
+        rope_sincos(layers, positions, column, j + 1, &sin1, &cos1);
+        out[lane]      = __floats2bfloat162_rn(x0 * cos0 - y0 * sin0, x1 * cos1 - y1 * sin1);
+        out[lane + 32] = __floats2bfloat162_rn(y0 * cos0 + x0 * sin0, y1 * cos1 + x1 * sin1);
+    } else {
+        out[lane]      = __floats2bfloat162_rn(x0, x1);
+        out[lane + 32] = __floats2bfloat162_rn(y0, y1);
+    }
 }
 
 union alignas(16) Bf16x8 {
@@ -377,7 +388,7 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                 key_scratch[row + static_cast<std::int64_t>(kRows) *
                                       (packed_column + max_count * batch * layer_index)] = result;
             } else {
-                const auto dst     = row % 128 + 128LL * ((positions[column] & layer.capacity_mask) +
+                const auto dst     = row % 128 + 128LL * (cache_slot(positions[column], layer) +
                                                       (long long)layer.padded_capacity *
                                                           (row / 128 + KVHeads * slots[request]));
                 layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
@@ -432,7 +443,7 @@ struct MaterializeProjectionEpilogue {
             scratch[row + static_cast<std::int64_t>(kRows) *
                               (packed_column + max_count * batch * layer_index)] = result;
         else {
-            const auto dst     = row % 128 + 128LL * ((positions[column] & layer.capacity_mask) +
+            const auto dst     = row % 128 + 128LL * (cache_slot(positions[column], layer) +
                                                   (long long)layer.padded_capacity *
                                                       (row / 128 + KVHeads * slots[request]));
             layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
@@ -544,7 +555,9 @@ DeviceLayers make_device_layers(std::span<const ContextKVMaterializeLayerView> l
             static_cast<__nv_bfloat16*>(source.cache.k.data),
             static_cast<__half*>(source.cache.v.data),
             static_cast<std::int32_t>(source.cache.padded_capacity),
-            static_cast<std::int32_t>(source.cache.capacity - 1U),
+            source.cyclic ? static_cast<std::int32_t>(source.cache.capacity - 1U) : 0,
+            source.apply_rope,
+            source.cyclic,
         };
     }
     return result;

@@ -4,6 +4,7 @@
 
 #include "models/nemochonk/frontend/output_session.h"
 
+#include "models/output_text.h"
 #include "runtime/contract/execution.h"
 #include "text/grammar.h"
 
@@ -46,8 +47,7 @@ std::size_t utf8_complete(std::string_view text) {
 }
 
 std::size_t utf8_floor(std::string_view text, std::size_t limit) {
-    if (limit >= text.size()) return text.size();
-    return utf8_complete(text.substr(0, limit));
+    return utf8_complete(text.substr(0, std::min(limit, text.size())));
 }
 
 // The Mistral v13+ tool-call form inside the content: `[TOOL_CALLS]` + function name +
@@ -160,6 +160,8 @@ public:
         std::uint32_t injected_tokens = 0;
         std::string reasoning;
         std::string content;
+        std::string pending_reasoning_utf8;
+        std::string pending_content_utf8;
         std::string calls_text;
         std::size_t published_reasoning = 0;
         std::size_t published_content = 0;
@@ -189,32 +191,34 @@ public:
                s.policy.token_ids.end();
     }
 
-    // The longest suffix of `text` that is a proper prefix of one of the patterns: the bytes that
-    // could still become a stop string (or the calls marker) must stay unpublished.
-    static std::size_t suffix_hold(std::string_view text, const std::vector<std::string_view>& patterns) {
-        std::size_t hold = 0;
-        for (const std::string_view pattern : patterns) {
-            for (std::size_t k = std::min(pattern.size() - 1, text.size()); k > hold; --k) {
-                if (text.substr(text.size() - k) == pattern.substr(0, k)) {
-                    hold = k;
-                    break;
-                }
-            }
-        }
-        return hold;
-    }
-
     // The safe publishable end of a channel: complete UTF-8, holding back only the suffix that
-    // could still complete a stop string (the content: the calls marker too, in the content phase).
+    // could still complete a stop string.
     std::size_t safe_len(const State& state, OutputChannel channel) const {
         const std::string& text = channel == OutputChannel::Reasoning ? state.reasoning : state.content;
-        std::vector<std::string_view> patterns;
-        for (const StopString& stop : s.policy.strings) {
-            if (stop.channel != channel || stop.text.empty()) continue;
-            patterns.push_back(stop.text);
-        }
-        const std::size_t hold = suffix_hold(text, patterns);
+        const std::size_t hold = stop_hold_size(text, channel, s.policy);
         return utf8_floor(text, text.size() - hold);
+    }
+
+    static void feed_channel_utf8(State& state, OutputChannel channel, std::string_view bytes) {
+        std::string& pending =
+            channel == OutputChannel::Reasoning ? state.pending_reasoning_utf8 : state.pending_content_utf8;
+        std::string& text = channel == OutputChannel::Reasoning ? state.reasoning : state.content;
+        pending.append(bytes);
+        text.append(consume_generated_utf8(pending));
+    }
+
+    static void flush_channel_utf8(State& state, OutputChannel channel) {
+        std::string& pending =
+            channel == OutputChannel::Reasoning ? state.pending_reasoning_utf8 : state.pending_content_utf8;
+        if (pending.empty()) return;
+        std::string& text = channel == OutputChannel::Reasoning ? state.reasoning : state.content;
+        pending.clear();
+        text.append(kUtf8Replacement);
+    }
+
+    static void flush_pending_utf8(State& state) {
+        flush_channel_utf8(state, OutputChannel::Reasoning);
+        flush_channel_utf8(state, OutputChannel::Content);
     }
 
     struct Match {
@@ -334,16 +338,25 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                         ToolCallParseFallbackReason::MalformedStructure;
                 }
             }
+            m.flush_pending_utf8(state);
+            m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
+            m.publish(state, m.preview_output, OutputChannel::Content, state.content.size());
             if (m.s.policy.publish_stop_token && state.phase != Impl::Phase::Calls) {
+                std::string raw = m.raw_bytes(token);
+                std::string valid = consume_generated_utf8(raw);
+                if (!raw.empty()) { valid.append(kUtf8Replacement); }
                 m.preview_output.append(state.phase == Impl::Phase::Reasoning ? OutputChannel::Reasoning
                                                                               : OutputChannel::Content,
-                                        m.raw_bytes(token));
+                                        valid);
             }
             m.terminalize(state);
             return complete(count, FinishReason::StopToken);
         }
         if (token == m.thinking_end) {
             if (state.phase == Impl::Phase::Reasoning) {
+                m.flush_channel_utf8(state, OutputChannel::Reasoning);
+                m.publish(state, m.preview_output, OutputChannel::Reasoning,
+                          m.safe_len(state, OutputChannel::Reasoning));
                 if (budget && state.model_thinking_tokens >= *budget) { state.spent = true; }
                 state.phase = Impl::Phase::Content;
             } else if (state.phase == Impl::Phase::Calls) {
@@ -354,6 +367,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
         if (token == m.thinking_start) {
             if (state.phase == Impl::Phase::Content) {
+                m.flush_channel_utf8(state, OutputChannel::Content);
+                m.publish(state, m.preview_output, OutputChannel::Content,
+                          m.safe_len(state, OutputChannel::Content));
                 state.phase = Impl::Phase::Reasoning;
                 ++state.reasoning_tokens;
             } else if (state.phase == Impl::Phase::Reasoning) {
@@ -366,6 +382,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         if (m.s.parse_tool_calls && token == m.tool_calls &&
             (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content)) {
             // A tool call ends the reasoning (and the content before it) implicitly.
+            m.flush_pending_utf8(state);
             state.phase           = Impl::Phase::Calls;
             state.opened_call     = true;
             state.calls_text      = m.raw_bytes(token);
@@ -376,10 +393,10 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             if (budget && !state.applied && !state.spent && state.model_thinking_tokens > *budget) {
                 throw std::logic_error("model output exceeded the licensed thinking budget");
             }
-            state.reasoning += m.raw_bytes(token);
+            m.feed_channel_utf8(state, OutputChannel::Reasoning, m.raw_bytes(token));
         } else if (state.phase == Impl::Phase::Content) {
             state.opened_content = true;
-            state.content += m.raw_bytes(token);
+            m.feed_channel_utf8(state, OutputChannel::Content, m.raw_bytes(token));
         } else if (state.phase == Impl::Phase::Calls) {
             state.calls_text += m.raw_bytes(token);
             const ParseResult parsed = parse_calls(state.calls_text, state.calls, state.diagnostics);
@@ -409,6 +426,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     }
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == total_budget_remaining) {
+        m.flush_pending_utf8(state);
+        m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
+        m.publish(state, m.preview_output, OutputChannel::Content, state.content.size());
         m.terminalize(state);
         return complete(count, limit_reason);
     }
@@ -417,6 +437,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const std::uint64_t remaining = total_budget_remaining - count;
         const std::size_t control = m.s.thinking_control ? m.s.thinking_control->size() : 0;
         if (remaining < control + 1U) {
+            m.flush_pending_utf8(state);
+            m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
+            m.publish(state, m.preview_output, OutputChannel::Content, state.content.size());
             m.terminalize(state);
             return complete(count, FinishReason::OutputLimit);
         }
@@ -460,6 +483,9 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     m.preview_output.clear();
     m.preview_stop_string.reset();
     m.accept_grammar(tokens);
+    m.flush_channel_utf8(state, OutputChannel::Reasoning);
+    m.publish(state, m.preview_output, OutputChannel::Reasoning,
+              m.safe_len(state, OutputChannel::Reasoning));
     state.phase = Impl::Phase::Content;
     state.control_pending = false;
     state.applied = true;
@@ -500,12 +526,10 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
             m.preview.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
         }
     }
-    // Flush the held-back text (the turn ended at a limit).
-    m.publish(m.preview, m.preview_output, OutputChannel::Reasoning,
-              utf8_complete(m.preview.reasoning));
-    m.publish(m.preview, m.preview_output, OutputChannel::Content,
-              m.preview.phase == Impl::Phase::Content ? utf8_complete(m.preview.content)
-                                                       : m.preview.content.size());
+    // Flush any incomplete UTF-8 code point as U+FFFD and publish held-back text.
+    m.flush_pending_utf8(m.preview);
+    m.publish(m.preview, m.preview_output, OutputChannel::Reasoning, m.preview.reasoning.size());
+    m.publish(m.preview, m.preview_output, OutputChannel::Content, m.preview.content.size());
     m.terminalize(m.preview);
     m.preview_finish = reason;
     m.preview_ready = true;

@@ -42,7 +42,9 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
     const std::int32_t tokens = x.ne[1];
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) &&
                            (reinterpret_cast<std::uintptr_t>(gate.data) % 16 == 0);
-    if (allow_mma && aligned16 && tokens >= 16 && (k & 31) == 0) {
+    // At T <= 64 on 48-SM GB10, the 64x128 MMA kernel only launches 4 CTAs (94.5 us/layer);
+    // the 256-CTA streaming GEMV reads `gate` once for T <= 16 (~18 us) and 2x-4x for T <= 64.
+    if (allow_mma && aligned16 && tokens > 64 && (k & 31) == 0) {
         const pdl::LaunchConfig scores_cfg{
             dim3(static_cast<std::uint32_t>((experts + 127) / 128),
                  static_cast<std::uint32_t>((tokens + 63) / 64)),
@@ -59,8 +61,12 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
             launch_vec_toks<2>(x, gate, scores, k, experts, tokens, stream);
         } else if (tokens == 3) {
             launch_vec_toks<3>(x, gate, scores, k, experts, tokens, stream);
-        } else {
+        } else if (tokens == 4) {
             launch_vec_toks<4>(x, gate, scores, k, experts, tokens, stream);
+        } else if (tokens <= 8) {
+            launch_vec_toks<8>(x, gate, scores, k, experts, tokens, stream);
+        } else {
+            launch_vec_toks<16>(x, gate, scores, k, experts, tokens, stream);
         }
     } else {
         constexpr std::int32_t kWarps = 8;
@@ -76,13 +82,13 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
 
     static const float s_prefill_cap = parse_env_cap("INFERNIX_PREFILL_MOE_MASS_CAP");
     static const float s_decode_cap  = parse_env_cap("INFERNIX_DECODE_MOE_MASS_CAP");
-    const float mass_cap   = (tokens > 8) ? s_prefill_cap : s_decode_cap;
-    const bool renorm_kept = (tokens <= 8);
+    const float mass_cap   = (tokens > 64) ? s_prefill_cap : s_decode_cap;
+    const bool renorm_kept = (tokens <= 64);
 
-    if (experts <= 512) {
-        const pdl::LaunchConfig select_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(32), 0, stream};
+    if (experts <= 512 && topk <= 10) {
+        const pdl::LaunchConfig select_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(128), 0, stream};
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, select_cfg,
-                                    sigmoid_router_select_warp_kernel,
+                                    sigmoid_router_select_fast512_kernel,
                                     static_cast<const float*>(scores.data),
                                     static_cast<const float*>(bias.data),
                                     static_cast<std::int32_t*>(idx.data),

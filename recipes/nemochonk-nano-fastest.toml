@@ -1,14 +1,19 @@
-# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 fast GB10 serving recipe:
+# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 fast GB10 serving recipe (DFlash2 companion drafter):
 # 8 lanes at 262,144 max context (2,097,152 per-lane FP8 KV tokens + 524,288 shared block-paged
-# prefix KV cache pool), 16,384-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
+# prefix KV cache pool), 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
 # Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
-# (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), lossless adaptive MTP + SuffixAutomaton n-gram.
-# Measured 2026-12-20 on GB10 (presets/nemochonk-nano-fast.sh, 53.5 GiB weights + 12.6 GiB state + 3.46 GiB workspace):
-#   Cold prefill: d16k 6,771 tok/s, d64k 6,637 tok/s, d115k 6,434 tok/s, 64K NIAH 6,497 pp / 124.1 tg (32/32).
-#   Decode: c=1 greedy 89.3-107.1 tok/s (mean 93.5 across 6 d0 prompts), c=1 sampled (T=0.7) 82.0-83.0 tok/s,
-#           c=4 agg 221.7 tok/s, c=8 agg 257.4 tok/s, code_repeat 164.0 tok/s, 87K 256-needle NIAH 126.4 tok/s (255/256).
+# (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), 5-layer NVFP4+Q8 DFlash2 drafter + SuffixAutomaton n-gram.
+# Measured 2026-12-22 on GB10 (presets/nemochonk-nano-fast.sh, INFERNIX_DRAFT_EXPERT_BUDGET="",
+# INFERNIX_DRAFT_LEAD_EXPERTS=4, INFERNIX_DRAFT_EXPERT_PRUNE=0.15, mc=0.20, A4_TERMS=1, draft-tree-nodes="auto"):
+#   llama-benchy pp2048 tg128 @ d0 / d8192 / d16354:
+#     c=1: 93.8 / 94.8 / 91.2 tg t/s (4,550 / 5,663 / 6,237 pp t/s)
+#     c=2: 157.4 / 140.6 / 132.1 tg t/s (4,133 / 5,550 / 6,158 pp t/s)
+#     c=4: 224.1 / 187.9 / 183.9 tg t/s (4,243 / 5,566 / 6,153 pp t/s)
+#   llama-benchy pp512 tg128 @ d0: c=1 110.5 / c=2 157.3 / c=4 234.0 tg t/s
+#   tool-eval-bench --short: 100/100 Quality (15/15), 62–106 ms prefix-cached Turn-1 TTFT.
 reasoning-effort = "high"
 reasoning-loop = "off"
+restore-tool-reasoning = true
 no-thinking-answer-room = true
 tolerant-tool-calls = true
 temperature = 1.0
@@ -17,13 +22,17 @@ top-k = 0
 min-p = 0.005
 max-context = 262144
 max-concurrency = 8
+max-pending-requests = 7
+pending-timeout-ms = 60000
 kv-capacity = 524288
 kv-dtype = "fp8"
-prefill-chunk = 16384
+prefill-chunk = 20480
 default-max-tokens = 65536
-decode-share = 0.5
-spec = "auto"
+decode-share = 0.0
+spec = "dflash2"
+draft-model = "models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix"
 draft-tokens = "auto"
+draft-tree-nodes = "auto"
 ngram-draft-tokens = "auto"
 vision = true
 model-id = "nemochonk-nano"

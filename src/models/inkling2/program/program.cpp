@@ -3032,6 +3032,9 @@ private:
         const ResolvedSamplingParameters& s = lane.options.sampling;
         if (sparse_eligible && s.temperature > 0.0F) {
             draw.temperature     = s.temperature;
+            draw.top_k           = s.top_k;
+            draw.top_p           = s.top_p;
+            draw.min_p           = s.min_p;
             draw.seed            = s.seed;
             draw.full_vocabulary = samples_full_vocabulary(s);
         }

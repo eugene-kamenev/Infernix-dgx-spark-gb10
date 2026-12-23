@@ -155,6 +155,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
                           (x.ne[0] == 3072 && out.ne[0] == 9216 && gate_up_weight.n == 18432 &&
                            gate_up_weight.k == 3072 && gate_up_weight.padded_shape[0] == 18432 &&
                            gate_up_weight.padded_shape[1] == 3072) ||
+                          (x.ne[0] == 3072 && out.ne[0] == 12288 && gate_up_weight.n == 24576 &&
+                           gate_up_weight.k == 3072 && gate_up_weight.padded_shape[0] == 24576 &&
+                           gate_up_weight.padded_shape[1] == 3072) ||
                           (x.ne[0] == 2304 && out.ne[0] == 6912 && gate_up_weight.n == 13824 &&
                            gate_up_weight.k == 2304 && gate_up_weight.padded_shape[0] == 13824 &&
                            gate_up_weight.padded_shape[1] == 2304);

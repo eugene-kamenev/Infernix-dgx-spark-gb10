@@ -11,7 +11,8 @@
 namespace infernix::ops {
 
 void indexer_topk(const Tensor& scores, const Tensor& lens, const Tensor* blocks, Tensor& out,
-                  std::int32_t topk, std::int32_t offset, cudaStream_t stream) {
+                  std::int32_t topk, std::int32_t offset, cudaStream_t stream,
+                  WorkspaceArena* workspace) {
     if (topk <= 0 || offset < 0) {
         throw std::invalid_argument("indexer_topk: topk must be positive and offset non-negative");
     }
@@ -40,7 +41,7 @@ void indexer_topk(const Tensor& scores, const Tensor& lens, const Tensor* blocks
         out.ne[1] != columns || out.ne[2] != 1 || out.ne[3] != 1 || !out.is_contiguous()) {
         throw std::invalid_argument("indexer_topk: out must be contiguous I32 [topk, T]");
     }
-    detail::indexer_topk_launch(scores, lens, blocks, out, topk, offset, 0, stream);
+    detail::indexer_topk_launch(scores, lens, blocks, out, topk, offset, 0, stream, workspace);
 }
 
 }  // namespace infernix::ops

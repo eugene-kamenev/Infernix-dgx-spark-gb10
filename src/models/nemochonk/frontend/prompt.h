@@ -30,6 +30,7 @@ struct EncodedPrompt {
     // template and the user/system/tool text.
     std::vector<std::uint8_t> generated;
     std::vector<PreparedVisionImage> images;
+    std::vector<std::uint32_t> tap_frontiers;
     double media_preprocess_seconds = 0.0;
 };
 

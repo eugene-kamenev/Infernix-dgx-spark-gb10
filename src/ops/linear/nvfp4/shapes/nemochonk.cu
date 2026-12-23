@@ -236,7 +236,6 @@ struct ShapeN4096K3072 {
         if (t <= 2) return nvfp4_linear_a16_simt<G, 2, SimtWpr2R4T2, false>;
         if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
         if (t <= 16) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<16, 4, 2, 2>>;
-        if (t <= 24) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<24, 4, 2, 2>>;
         if (t <= 32) return nvfp4_linear_a16_mma<G, Mma32x32K128>;
         if (t <= 64) return nvfp4_linear_a16_mma<G, Mma32x64K128S1>;
         if (t <= 96) return nvfp4_linear_a16_mma<G, Mma64x32K64>;
@@ -324,6 +323,53 @@ struct ShapeN12288K3072 {
 };
 
 // ---------------------------------------------------------------------------
+// 11b. [24576, 3072] — NemoChonk DFlash2 packed MLP gate/up (recipe nemochonk_dflash2_nvfp4_mlp).
+// ---------------------------------------------------------------------------
+struct ShapeN24576K3072 {
+    using G    = Nvfp4Geometry<24576, 3072>;
+    using Gemv = GemvR16Staged;
+    static Nvfp4Launch select(int t) {
+        if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
+        if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
+        if (t <= 24) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<24, 4, 2, 2>>;
+        if (t <= 32) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<32, 4, 1, 2>>;
+        if (t <= 64) return nvfp4_linear_a16_mma<G, Mma64x64K128S1>;
+        if (t <= 96) return nvfp4_linear_a16_mma<G, Mma64x96K128>;
+        if (t <= 192) return nvfp4_linear_a16_mma<G, Mma128x64K64>;
+        if (t <= 1536) return nvfp4_linear_a16_mma<G, Mma64x128K64>;
+        return nvfp4_linear_a16_mma<G, Mma128x64K64>;
+    }
+    static void launch(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t s) {
+        select(x.ne[1])(x, w, y, s);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 11c. [5120, 3072] — NemoChonk DFlash2 fused QKV projection (recipe nemochonk_dflash2_nvfp4).
+// ---------------------------------------------------------------------------
+struct ShapeN5120K3072 {
+    using G    = Nvfp4Geometry<5120, 3072>;
+    using Gemv = GemvR16Staged;
+    static Nvfp4Launch select(int t) {
+        if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
+        if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
+        if (t <= 24) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<24, 4, 2, 2>>;
+        if (t <= 32) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<32, 4, 1, 2>>;
+        if (t <= 64) return nvfp4_linear_a16_mma<G, Mma32x64K128S1>;
+        if (t <= 96) return nvfp4_linear_a16_mma<G, Mma64x96K128>;
+        if (t <= 128) return nvfp4_linear_a16_mma<G, Mma64x128K128>;
+        if (t <= 192) return nvfp4_linear_a16_mma<G, Mma64x96K64>;
+        if (t <= 1536) return nvfp4_linear_a16_mma<G, Mma64x128K64>;
+        return nvfp4_linear_a16_mma<G, Mma128x64K64>;
+    }
+    static void launch(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t s) {
+        select(x.ne[1])(x, w, y, s);
+    }
+};
+
+// ---------------------------------------------------------------------------
 // 12. [3072, 4096] — DSA wo (9x: 8 trunk + 1 MTP).
 // ---------------------------------------------------------------------------
 struct ShapeN3072K4096 {
@@ -332,8 +378,7 @@ struct ShapeN3072K4096 {
     static Nvfp4Launch select(int t) {
         if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
         if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
-        if (t <= 12) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
-        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 8, 2, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
         if (t <= 24) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<24, 4, 1>>;
         if (t <= 32) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<32, 4, 1>>;
         if (t <= 64) return nvfp4_linear_a16_mma<G, Mma64x64K128S2>;
@@ -395,6 +440,28 @@ struct ShapeN3072K12288 {
     }
 };
 
+// ---------------------------------------------------------------------------
+// 15. [3072, 15360] — NemoChonk DFlash2 context feature projection fc (recipe nemochonk_dflash2_nvfp4).
+// ---------------------------------------------------------------------------
+struct ShapeN3072K15360 {
+    using G    = Nvfp4Geometry<3072, 15360>;
+    using Gemv = GemvR16Staged;
+    static Nvfp4Launch select(int t) {
+        if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
+        if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
+        if (t <= 64) return nvfp4_linear_a16_mma<G, Mma32x64K128S2>;
+        if (t <= 128) return nvfp4_linear_a16_mma<G, Mma64x128K128>;
+        if (t <= 192) return nvfp4_linear_a16_mma<G, Mma64x96K128W64>;
+        if (t <= 256) return nvfp4_linear_a16_mma<G, Mma128x128K64>;
+        if (t <= 1536) return nvfp4_linear_a16_mma<G, Mma64x128K64>;
+        return nvfp4_linear_a16_mma<G, Mma128x128K64>;
+    }
+    static void launch(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t s) {
+        select(x.ne[1])(x, w, y, s);
+    }
+};
+
 #define INFERNIX_NEMOCHONK_NVFP4_REG(SYM, SHAPE)                                                    \
     const Nvfp4LinearShape SYM{                                                                     \
         SHAPE::G::kOutputRows, SHAPE::G::kInputRows, SHAPE::launch, nullptr, no_a4,                 \
@@ -413,9 +480,12 @@ INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N4096K3072, ShapeN4096K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N4608K3072, ShapeN4608K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N9216K3072, ShapeN9216K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N12288K3072, ShapeN12288K3072)
+INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N24576K3072, ShapeN24576K3072)
+INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N5120K3072, ShapeN5120K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N3072K4096, ShapeN3072K4096)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N3072K6144, ShapeN3072K6144)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N3072K12288, ShapeN3072K12288)
+INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N3072K15360, ShapeN3072K15360)
 
 const Nvfp4LinearShape kNvfp4N3072K768{
     ShapeN3072K768::G::kOutputRows, ShapeN3072K768::G::kInputRows, ShapeN3072K768::launch, nullptr,

@@ -111,6 +111,32 @@ struct MtpConfig {
     std::optional<IndexerConfig> dsa; // the MTP layer's own indexer geometry
 };
 
+// Companion DFlash2 block-diffusion drafter (loaded beside any NemoChonk artifact via
+// --draft-model). Supports hybrid sliding-window + full-attention layers, per-layer NoPE
+// (no_rope_layers), 2- or 4-tap dynamic grouped convolutions, and block_readout target taps.
+struct DFlash2Config {
+    std::uint32_t layers         = 0;
+    std::uint32_t intermediate   = 0;
+    AttentionConfig attention;
+    float rms_norm_eps           = 0;
+    float rope_theta             = 0;
+    std::uint32_t window         = 0;
+    bool causal                  = false;
+    std::vector<bool> layer_is_sliding;
+    std::vector<bool> layer_has_rope;
+    std::vector<std::uint32_t> target_layer_ids;
+    std::uint32_t mask_token_id  = 0;
+    std::uint32_t block_size     = 16;
+    std::uint32_t conv_kernel    = 0;
+    std::uint32_t conv_group     = 0;
+    std::uint32_t selector_rank  = 0;
+    std::uint32_t selector_top_k = 0;
+
+    [[nodiscard]] std::uint64_t feature_width(std::uint32_t hidden) const noexcept {
+        return static_cast<std::uint64_t>(target_layer_ids.size()) * hidden;
+    }
+};
+
 struct TextConfig {
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0;
@@ -142,8 +168,13 @@ struct Config {
     TextConfig text;
     std::optional<VisionConfig> vision;
     std::optional<MtpConfig> mtp;
+    std::optional<DFlash2Config> dflash2;
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
+[[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& companion,
+                                                 const TextConfig& target);
+[[nodiscard]] bool dflash2_companion_of(const artifact::Directory& companion,
+                                        const TextConfig& target) noexcept;
 
 } // namespace infernix::models::nemochonk

@@ -236,6 +236,7 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     for key, value in (
         ("hidden_size", target["hidden_size"]),
         ("vocab_size", target["vocab_size"]),
+        ("draft_vocab_size", target["vocab_size"]),
     ):
         _fixed(raw, key, value, backend)
     if raw.get("num_target_layers") is not None:
@@ -291,6 +292,19 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
         result["sliding_window"] = _positive(
             raw.get("sliding_window"), backend + ".sliding_window"
         )
+    no_rope = raw.get("no_rope_layers")
+    if no_rope is not None:
+        if (
+            not isinstance(no_rope, list)
+            or any(
+                type(i) is not int or not 0 <= i < result["num_hidden_layers"]
+                for i in no_rope
+            )
+            or len(set(no_rope)) != len(no_rope)
+        ):
+            raise ValueError(f"{backend}: invalid no_rope_layers")
+        if no_rope:
+            result["no_rope_layers"] = sorted(no_rope)
     draft = raw.get("dflash_config", {})
     taps = draft.get("target_layer_ids")
     if (
@@ -314,6 +328,16 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
             "selector_top_k",
         ):
             output[key] = _positive(draft.get(key), backend + "." + key)
+        if "block_size" in draft and draft["block_size"] is not None:
+            block_size = _positive(draft["block_size"], backend + ".block_size")
+            if block_size > 16:
+                raise ValueError(f"{backend}.block_size must be in [1, 16]")
+            output["block_size"] = block_size
+        if "tap_mode" in draft and draft["tap_mode"] is not None:
+            tap_mode = draft["tap_mode"]
+            if tap_mode != "block_readout":
+                raise ValueError(f"{backend}.tap_mode: unsupported tap_mode {tap_mode!r}")
+            output["tap_mode"] = tap_mode
         if target["hidden_size"] % output["conv_group_size"]:
             raise ValueError(
                 "DFlash2 hidden width must be divisible by conv_group_size"

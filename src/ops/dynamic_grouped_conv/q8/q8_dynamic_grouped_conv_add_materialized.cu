@@ -55,17 +55,19 @@ constexpr auto attention_5120 = make_launchers<5120, 4096>(std::make_index_seque
 constexpr auto mlp_5120       = make_launchers<5120, 17408>(std::make_index_sequence<11>{});
 constexpr auto attention_2560 = make_launchers<2560, 4096>(std::make_index_sequence<11>{});
 constexpr auto mlp_2560       = make_launchers<2560, 7680>(std::make_index_sequence<11>{});
-constexpr auto attention_3072 = make_launchers<3072, 4096>(std::make_index_sequence<11>{});
-constexpr auto mlp_3072       = make_launchers<3072, 9216>(std::make_index_sequence<11>{});
-constexpr auto attention_2304 = make_launchers<2304, 4096>(std::make_index_sequence<11>{});
-constexpr auto mlp_2304       = make_launchers<2304, 6912>(std::make_index_sequence<11>{});
-constexpr auto attention_2048 = make_launchers<2048, 2048>(std::make_index_sequence<11>{});
-constexpr auto mlp_2048       = make_launchers<2048, 6144>(std::make_index_sequence<11>{});
+constexpr auto attention_3072      = make_launchers<3072, 4096>(std::make_index_sequence<11>{});
+constexpr auto mlp_3072            = make_launchers<3072, 9216>(std::make_index_sequence<11>{});
+constexpr auto attention_3072_3072 = make_launchers<3072, 3072>(std::make_index_sequence<11>{});
+constexpr auto mlp_3072_12288      = make_launchers<3072, 12288>(std::make_index_sequence<11>{});
+constexpr auto attention_2304      = make_launchers<2304, 4096>(std::make_index_sequence<11>{});
+constexpr auto mlp_2304            = make_launchers<2304, 6912>(std::make_index_sequence<11>{});
+constexpr auto attention_2048      = make_launchers<2048, 2048>(std::make_index_sequence<11>{});
+constexpr auto mlp_2048            = make_launchers<2048, 6144>(std::make_index_sequence<11>{});
 
 // Each thread folds one 16-byte slice of the projected column into the residual. Rows is a
 // multiple of 16, so an eight-channel slice that starts on a multiple of 8 never crosses a
-// 16-channel group boundary and both delta taps stay scalar.
-template <int Rows>
+// 16-channel group boundary and every delta tap stays scalar.
+template <int Rows, int Taps>
 __global__ void finish_kernel(const __nv_bfloat16* projected, const __nv_bfloat16* base,
                               const __nv_bfloat16* delta, __nv_bfloat16* residual, int width) {
     constexpr int kGroups = Rows / 16;
@@ -74,42 +76,43 @@ __global__ void finish_kernel(const __nv_bfloat16* projected, const __nv_bfloat1
                      static_cast<int>(threadIdx.x)) * kFinishChannels;
     const int col = blockIdx.y;
     if (row >= Rows) return;
-    const int index = col * Rows + row, di = col * 2 * kGroups + row / 16;
-    const bool has_previous = col % width != 0;
-    const float current_tap = __bfloat162float(delta[di]);
-    const float previous_tap = has_previous ? __bfloat162float(delta[di + kGroups]) : 0.0f;
+    const int index        = col * Rows + row;
+    const int di           = col * Taps * kGroups + row / 16;
+    const int pos_in_block = col % width;
 
-    const uint4 current_bits   = *reinterpret_cast<const uint4*>(projected + index);
-    const uint4 base_bits      = *reinterpret_cast<const uint4*>(base + 2 * Rows + row);
-    const uint4 residual_bits  = *reinterpret_cast<const uint4*>(residual + index);
-    const uint4 previous_bits  = has_previous
-                                     ? *reinterpret_cast<const uint4*>(projected + index - Rows)
-                                     : make_uint4(0U, 0U, 0U, 0U);
-    const uint4 prior_base_bits = has_previous
-                                      ? *reinterpret_cast<const uint4*>(base + 3 * Rows + row)
-                                      : make_uint4(0U, 0U, 0U, 0U);
-    const auto* current  = reinterpret_cast<const __nv_bfloat162*>(&current_bits);
-    const auto* previous = reinterpret_cast<const __nv_bfloat162*>(&previous_bits);
-    const auto* tap      = reinterpret_cast<const __nv_bfloat162*>(&base_bits);
-    const auto* prior    = reinterpret_cast<const __nv_bfloat162*>(&prior_base_bits);
-    const auto* carried  = reinterpret_cast<const __nv_bfloat162*>(&residual_bits);
+    const uint4 residual_bits = *reinterpret_cast<const uint4*>(residual + index);
+    const auto* carried       = reinterpret_cast<const __nv_bfloat162*>(&residual_bits);
+    float2 values[kFinishChannels / 2];
+#pragma unroll
+    for (int pair = 0; pair < kFinishChannels / 2; ++pair) {
+        values[pair] = __bfloat1622float2(carried[pair]);
+    }
+
+#pragma unroll
+    for (int tap = 0; tap < Taps; ++tap) {
+        if (tap == 0 || pos_in_block >= tap) {
+            const float tap_delta = __bfloat162float(delta[di + tap * kGroups]);
+            const uint4 proj_bits =
+                *reinterpret_cast<const uint4*>(projected + index - tap * Rows);
+            const uint4 base_bits =
+                *reinterpret_cast<const uint4*>(base + (Taps + tap) * Rows + row);
+            const auto* proj_p = reinterpret_cast<const __nv_bfloat162*>(&proj_bits);
+            const auto* base_p = reinterpret_cast<const __nv_bfloat162*>(&base_bits);
+#pragma unroll
+            for (int pair = 0; pair < kFinishChannels / 2; ++pair) {
+                const float2 coeff = __bfloat1622float2(base_p[pair]);
+                const float2 proj  = __bfloat1622float2(proj_p[pair]);
+                values[pair].x     = fmaf(coeff.x + tap_delta, proj.x, values[pair].x);
+                values[pair].y     = fmaf(coeff.y + tap_delta, proj.y, values[pair].y);
+            }
+        }
+    }
 
     uint4 result;
     auto* folded = reinterpret_cast<__nv_bfloat162*>(&result);
 #pragma unroll
     for (int pair = 0; pair < kFinishChannels / 2; ++pair) {
-        float2 value = __bfloat1622float2(carried[pair]);
-        const float2 current_coefficient = __bfloat1622float2(tap[pair]);
-        const float2 current_projection  = __bfloat1622float2(current[pair]);
-        value.x = fmaf(current_coefficient.x + current_tap, current_projection.x, value.x);
-        value.y = fmaf(current_coefficient.y + current_tap, current_projection.y, value.y);
-        if (has_previous) {
-            const float2 previous_coefficient = __bfloat1622float2(prior[pair]);
-            const float2 previous_projection  = __bfloat1622float2(previous[pair]);
-            value.x = fmaf(previous_coefficient.x + previous_tap, previous_projection.x, value.x);
-            value.y = fmaf(previous_coefficient.y + previous_tap, previous_projection.y, value.y);
-        }
-        folded[pair] = __floats2bfloat162_rn(value.x, value.y);
+        folded[pair] = __floats2bfloat162_rn(values[pair].x, values[pair].y);
     }
     *reinterpret_cast<uint4*>(residual + index) = result;
 }
@@ -121,6 +124,8 @@ const std::array<Launch, 11>& tiled_launchers(int rows, int input_rows) {
     if (rows == 2560 && input_rows == 7680) return mlp_2560;
     if (rows == 3072 && input_rows == 4096) return attention_3072;
     if (rows == 3072 && input_rows == 9216) return mlp_3072;
+    if (rows == 3072 && input_rows == 3072) return attention_3072_3072;
+    if (rows == 3072 && input_rows == 12288) return mlp_3072_12288;
     if (rows == 2304 && input_rows == 4096) return attention_2304;
     if (rows == 2304 && input_rows == 6912) return mlp_2304;
     if (rows == 2048 && input_rows == 2048) return attention_2048;
@@ -128,11 +133,12 @@ const std::array<Launch, 11>& tiled_launchers(int rows, int input_rows) {
     throw std::logic_error("linear dynamic grouped conv add: unregistered (H, C)");
 }
 
-template <int Rows>
+template <int Rows, int Taps>
 void finish(const Tensor& projected, const Tensor& base, const Tensor& delta, Tensor& residual,
             int width, int tokens, cudaStream_t stream) {
     const dim3 grid((Rows / kFinishChannels + kFinishThreads - 1) / kFinishThreads, tokens);
-    CUDA_CHECK(pdl::launch_consumer({grid, dim3(kFinishThreads), 0, stream}, finish_kernel<Rows>,
+    CUDA_CHECK(pdl::launch_consumer({grid, dim3(kFinishThreads), 0, stream},
+                                    finish_kernel<Rows, Taps>,
                                     static_cast<const __nv_bfloat16*>(projected.data),
                                     static_cast<const __nv_bfloat16*>(base.data),
                                     static_cast<const __nv_bfloat16*>(delta.data),
@@ -142,16 +148,23 @@ void finish(const Tensor& projected, const Tensor& base, const Tensor& delta, Te
 void finish_rows(const Tensor& projected, const Tensor& base, const Tensor& delta, Tensor& residual,
                  int width, int tokens, cudaStream_t stream) {
     const int rows = residual.ne[0];
+    if (base.ne[1] == 4) {
+        if (rows == 3072) {
+            finish<3072, 4>(projected, base, delta, residual, width, tokens, stream);
+            return;
+        }
+        throw std::logic_error("linear dynamic grouped conv add: unregistered 4-tap hidden width");
+    }
     if (rows == 5120) {
-        finish<5120>(projected, base, delta, residual, width, tokens, stream);
+        finish<5120, 2>(projected, base, delta, residual, width, tokens, stream);
     } else if (rows == 3072) {
-        finish<3072>(projected, base, delta, residual, width, tokens, stream);
+        finish<3072, 2>(projected, base, delta, residual, width, tokens, stream);
     } else if (rows == 2304) {
-        finish<2304>(projected, base, delta, residual, width, tokens, stream);
+        finish<2304, 2>(projected, base, delta, residual, width, tokens, stream);
     } else if (rows == 2048) {
-        finish<2048>(projected, base, delta, residual, width, tokens, stream);
+        finish<2048, 2>(projected, base, delta, residual, width, tokens, stream);
     } else {
-        finish<2560>(projected, base, delta, residual, width, tokens, stream);
+        finish<2560, 2>(projected, base, delta, residual, width, tokens, stream);
     }
 }
 

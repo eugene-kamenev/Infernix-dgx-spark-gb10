@@ -130,7 +130,8 @@ public:
 
     EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options)
         : instance_(instance), device_(device), max_context_(options.max_context),
-          max_concurrency_(options.max_concurrency), decision_lanes_(options.decision_lanes),
+          prefill_chunk_(options.prefill_chunk), max_concurrency_(options.max_concurrency),
+          decision_lanes_(options.decision_lanes),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
@@ -1170,7 +1171,7 @@ private:
     }
 
     [[nodiscard]] bool has_tail_prefill_ready() const noexcept {
-        if (scheduler_.decode_share().share > 0.0) { return false; }
+        const bool share_active = scheduler_.decode_share().share > 0.0;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& slot = slots_[lane];
             if (!slot ||
@@ -1184,6 +1185,11 @@ private:
             const std::uint32_t total_to_compute =
                 begin.prompt_tokens - begin.reused_prompt_tokens;
             if (total_to_compute > slot->computed_prompt_tokens) {
+                if (share_active &&
+                    (slot->computed_prompt_tokens > 0U ||
+                     (prefill_chunk_ > 0U && total_to_compute > prefill_chunk_))) {
+                    continue;
+                }
                 return true;
             }
         }
@@ -3276,6 +3282,7 @@ private:
     Instance& instance_;
     DeviceContext& device_;
     const std::uint32_t max_context_;
+    const std::uint32_t prefill_chunk_ = 0;
     const std::uint32_t max_concurrency_;
     const std::uint32_t decision_lanes_ = 0;
     const std::size_t max_outstanding_;

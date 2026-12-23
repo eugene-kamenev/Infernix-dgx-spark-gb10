@@ -26,7 +26,7 @@ namespace {
 std::int32_t g_hidden = 0;
 constexpr std::int32_t kMaximumWidth = 16;
 std::int32_t g_groups = 0;
-constexpr std::int32_t kTaps         = 2;
+std::int32_t g_taps                  = 2;
 constexpr std::int32_t kSides        = 2;
 constexpr std::int32_t kMaximumBatch = 8;
 constexpr std::int32_t kMaximumCols  = kMaximumWidth * kMaximumBatch;
@@ -69,16 +69,18 @@ std::vector<float> make_activation(std::int32_t input_rows) {
 }
 
 std::vector<std::uint16_t> make_base_kernel() {
-    std::vector<std::uint16_t> result(static_cast<std::size_t>(g_hidden) * kTaps * kSides);
+    std::vector<std::uint16_t> result(static_cast<std::size_t>(g_hidden) * g_taps * kSides);
     for (std::int32_t side = 0; side < kSides; ++side) {
-        for (std::int32_t tap = 0; tap < kTaps; ++tap) {
+        for (std::int32_t tap = 0; tap < g_taps; ++tap) {
             for (std::int32_t row = 0; row < g_hidden; ++row) {
                 const float center =
-                    side == 1 ? (tap == 0 ? 0.375F : -0.15625F) : (tap == 0 ? -0.25F : 0.0625F);
+                    side == 1
+                        ? (tap == 0 ? 0.375F : (tap % 2 == 1 ? -0.15625F : 0.078125F) / static_cast<float>(tap))
+                        : (tap == 0 ? -0.25F : (tap % 2 == 1 ? 0.0625F : -0.03125F) / static_cast<float>(tap));
                 const float variation =
-                    signed_pattern(static_cast<std::uint32_t>((side * kTaps + tap) * g_hidden + row),
+                    signed_pattern(static_cast<std::uint32_t>((side * g_taps + tap) * g_hidden + row),
                                    211U, 1.0F / 32768.0F);
-                result[static_cast<std::size_t>(side * kTaps + tap) * g_hidden + row] =
+                result[static_cast<std::size_t>(side * g_taps + tap) * g_hidden + row] =
                     f32_to_bf16(center + variation);
             }
         }
@@ -87,15 +89,16 @@ std::vector<std::uint16_t> make_base_kernel() {
 }
 
 std::vector<std::uint16_t> make_finish_delta() {
-    std::vector<std::uint16_t> result(static_cast<std::size_t>(g_groups) * kTaps * kMaximumCols);
+    std::vector<std::uint16_t> result(static_cast<std::size_t>(g_groups) * g_taps * kMaximumCols);
     for (std::int32_t col = 0; col < kMaximumCols; ++col) {
-        for (std::int32_t tap = 0; tap < kTaps; ++tap) {
+        for (std::int32_t tap = 0; tap < g_taps; ++tap) {
             for (std::int32_t group = 0; group < g_groups; ++group) {
-                const float center    = tap == 0 ? 0.046875F : -0.03125F;
+                const float center =
+                    tap == 0 ? 0.046875F : (tap % 2 == 1 ? -0.03125F : 0.015625F) / static_cast<float>(tap);
                 const float variation = signed_pattern(
-                    static_cast<std::uint32_t>((col * kTaps + tap) * g_groups + group), 307U,
+                    static_cast<std::uint32_t>((col * g_taps + tap) * g_groups + group), 307U,
                     1.0F / 65536.0F);
-                result[(static_cast<std::size_t>(col) * kTaps + tap) * g_groups + group] =
+                result[(static_cast<std::size_t>(col) * g_taps + tap) * g_groups + group] =
                     f32_to_bf16(center + variation);
             }
         }
@@ -144,17 +147,18 @@ std::vector<double> result_oracle(const std::vector<double>& projection,
         for (std::int32_t col = 0; col < cols; ++col) {
             const std::size_t residual_offset = static_cast<std::size_t>(col) * g_hidden + row;
             const std::size_t delta0_offset =
-                (static_cast<std::size_t>(col) * kTaps) * g_groups + group;
-            const double current_coefficient =
-                static_cast<double>(bf16_to_f32(base_kernel[2 * g_hidden + row])) +
-                static_cast<double>(bf16_to_f32(finish_delta[delta0_offset]));
-            double value = static_cast<double>(bf16_to_f32(residual[residual_offset])) +
-                           current_coefficient * projection[sample * kMaximumCols + col];
-            if ((col % width) != 0) {
-                const double previous_coefficient =
-                    static_cast<double>(bf16_to_f32(base_kernel[3 * g_hidden + row])) +
-                    static_cast<double>(bf16_to_f32(finish_delta[delta0_offset + g_groups]));
-                value += previous_coefficient * projection[sample * kMaximumCols + col - 1];
+                (static_cast<std::size_t>(col) * g_taps) * g_groups + group;
+            double value = static_cast<double>(bf16_to_f32(residual[residual_offset]));
+            const std::int32_t pos = col % width;
+            for (std::int32_t tap = 0; tap < g_taps; ++tap) {
+                if (pos >= tap) {
+                    const double coeff =
+                        static_cast<double>(bf16_to_f32(
+                            base_kernel[static_cast<std::size_t>(g_taps + tap) * g_hidden + row])) +
+                        static_cast<double>(bf16_to_f32(
+                            finish_delta[delta0_offset + static_cast<std::size_t>(tap) * g_groups]));
+                    value += coeff * projection[sample * kMaximumCols + col - tap];
+                }
             }
             result.push_back(value);
         }
@@ -183,9 +187,11 @@ int verify_preserved(std::string_view label, const DeviceBuffer& device,
                         std::vector<std::uint16_t>(expected.begin(), expected.end()));
 }
 
-int run_profile(std::int32_t hidden, std::int32_t input_rows) {
+int run_profile(std::int32_t hidden, std::int32_t input_rows, std::int32_t taps = 2,
+                QType qtype = QType::Q8_G32_FP16) {
     g_hidden = hidden;
     g_groups = hidden / 16;
+    g_taps   = taps;
     g_sampled_rows.clear();
     for (const std::int32_t row : kRowCandidates) {
         if (row < hidden - 1) { g_sampled_rows.push_back(row); }
@@ -199,10 +205,15 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows) {
     const std::vector<std::uint16_t> residual     = make_residual();
 
     quantized_weight::PatternedWeightOptions weight_options;
-    weight_options.row_split_scale = quantized_weight::RowSplitScalePattern::Tiny;
-    weight_options.row_split_codes = quantized_weight::RowSplitCodePattern::Hashed;
+    if (qtype == QType::NVFP4) {
+        weight_options.weight_scale_divisor = 0.125F;
+        weight_options.input_scale_divisor  = 1.0F;
+    } else {
+        weight_options.row_split_scale = quantized_weight::RowSplitScalePattern::Tiny;
+        weight_options.row_split_codes = quantized_weight::RowSplitCodePattern::Hashed;
+    }
     input_projection::DevicePackedWeight projection_weight(quantized_weight::make_patterned_weight(
-        QType::Q8_G32_FP16, g_hidden, input_rows, 503U + static_cast<std::uint32_t>(input_rows),
+        qtype, g_hidden, input_rows, 503U + static_cast<std::uint32_t>(input_rows),
         weight_options));
     const std::vector<double> projection =
         projection_oracle(projection_weight.host, activation, input_rows);
@@ -211,9 +222,9 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows) {
     DeviceBuffer base_device       = to_device(base_kernel);
     DeviceBuffer delta_device      = to_device(finish_delta);
     const std::size_t capacity     = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        g_hidden, input_rows, 2, 16, 1, kMaximumBatch);
+        g_hidden, input_rows, 2, 16, 1, kMaximumBatch, qtype);
 
-    Tensor base(base_device.p, DType::BF16, {g_hidden, kTaps, kSides});
+    Tensor base(base_device.p, DType::BF16, {g_hidden, g_taps, kSides});
     const Weight weight = projection_weight.view();
     int failures        = 0;
     for (int width = 2; width <= 16; ++width)
@@ -221,14 +232,14 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows) {
             const std::size_t bytes =
                 static_cast<std::size_t>(g_hidden) * width * batch_size * sizeof(std::uint16_t);
             const auto exact = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                g_hidden, input_rows, width, width, batch_size, batch_size);
+                g_hidden, input_rows, width, width, batch_size, batch_size, qtype);
             if (exact > capacity)
                 throw std::runtime_error("workspace interval does not cover exact shape");
             GuardedDeviceBuffer scratch(exact);
             WorkspaceArena workspace(DeviceSpan{scratch.data(), exact});
             GuardedDeviceBuffer residual_device(bytes);
             Tensor x(activation_device.p, DType::BF16, {input_rows, width, batch_size});
-            Tensor delta(delta_device.p, DType::BF16, {g_groups, kTaps, width, batch_size});
+            Tensor delta(delta_device.p, DType::BF16, {g_groups, g_taps, width, batch_size});
             Tensor residual_view(residual_device.data(), DType::BF16, {g_hidden, width, batch_size});
             const auto expected =
                 result_oracle(projection, base_kernel, finish_delta, residual, width, batch_size);
@@ -266,15 +277,25 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows) {
                 cuda_synchronize();
                 const std::string label = "dynamic conv add H=" + std::to_string(g_hidden) +
                                           " C=" + std::to_string(input_rows) +
+                                          " Taps=" + std::to_string(g_taps) +
+                                          (qtype == QType::NVFP4 ? " NVFP4" : " Q8") +
                                           " W=" + std::to_string(width) +
                                           " B=" + std::to_string(batch_size) +
                                           " graph=" + std::to_string(replay);
+                const ReductionCriterion criterion =
+                    (g_taps > 2 || qtype == QType::NVFP4)
+                        ? ReductionCriterion{/*relative_l2=*/1.0 / 256.0,
+                                             /*gross_absolute=*/2.0e-3,
+                                             /*gross_relative=*/1.0 / 256.0}
+                        : kCriterion;
                 failures += verify_reduction(
                     label, gather_actual(residual_device.data(), width, batch_size), expected,
-                    kCriterion);
+                    criterion);
                 failures += residual_device.verify_guards(label);
                 failures += scratch.verify_guards(label + " workspace");
-                if (workspace.used() != 0 || workspace.peak_used() != exact) {
+                if (workspace.used() != 0 ||
+                    (qtype == QType::NVFP4 ? workspace.peak_used() > exact
+                                           : workspace.peak_used() != exact)) {
                     std::cerr << label << ": workspace mismatch\n";
                     ++failures;
                 }
@@ -298,11 +319,15 @@ INFERNIX_OP_TEST(linear_dynamic_grouped_conv_add) {
             std::cout << "SKIP: no usable CUDA device\n";
             return 77;
         }
-        // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's and Qwen4-35B-A3B's.
+        // Qwen3.8-27B's, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's, Qwen4-35B-A3B's, and
+        // NemoChonk Nano's (H=3072, C in {3072, 12288}, taps=4, Q8 & NVFP4) drafters.
         const int failures = run_profile(5120, 4096) + run_profile(5120, 17408) +
                              run_profile(2560, 4096) + run_profile(2560, 7680) +
                              run_profile(3072, 4096) + run_profile(3072, 9216) +
-                             run_profile(2048, 2048) + run_profile(2048, 6144);
+                             run_profile(2048, 2048) + run_profile(2048, 6144) +
+                             run_profile(3072, 3072, 4, QType::Q8_G32_FP16) +
+                             run_profile(3072, 12288, 4, QType::Q8_G32_FP16) +
+                             run_profile(3072, 12288, 4, QType::NVFP4);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_dynamic_grouped_conv_add\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

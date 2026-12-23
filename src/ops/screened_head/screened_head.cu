@@ -1715,7 +1715,7 @@ std::size_t screened_head_workspace_bytes(std::int32_t head_rows, std::int32_t m
         throw std::invalid_argument("screened_head workspace: invalid rows or column interval");
     }
     WorkspaceLayoutBuilder layout;
-    (void)allocate_scratch(layout, max_columns, policy.rescored, kHidden);
+    (void)allocate_scratch(layout, max_columns, policy.rescored, 3072);
     return layout.peak_bytes();
 }
 
@@ -2190,6 +2190,79 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+template <int Hidden>
+__global__ void __launch_bounds__(256)
+    fp8_rescore_compact_kernel(const bf16* __restrict__ x,
+                               const std::uint8_t* __restrict__ w_fp8,
+                               const bf16* __restrict__ row_scales,
+                               const std::int32_t* __restrict__ entries,
+                               const std::int32_t* __restrict__ counts,
+                               float* __restrict__ compact_logits,
+                               std::int32_t cap, std::int32_t valid_rows) {
+    // Stage x in FP32 once per CTA so candidate rows avoid repeating BF16->FP32 conversions.
+    __shared__ __align__(16) float s_x[Hidden];
+
+    const std::int32_t col  = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp = tid >> 5;
+    const std::int32_t lane = tid & 31;
+
+    const uint4* x_src = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(col) * Hidden);
+    float4* x_dst      = reinterpret_cast<float4*>(s_x);
+    for (std::int32_t i = tid; i < (Hidden >> 3); i += 256) {
+        const uint4 xv    = __ldg(x_src + i);
+        const bf16* xb    = reinterpret_cast<const bf16*>(&xv);
+        x_dst[i * 2 + 0]  = make_float4(__bfloat162float(xb[0]), __bfloat162float(xb[1]),
+                                        __bfloat162float(xb[2]), __bfloat162float(xb[3]));
+        x_dst[i * 2 + 1]  = make_float4(__bfloat162float(xb[4]), __bfloat162float(xb[5]),
+                                        __bfloat162float(xb[6]), __bfloat162float(xb[7]));
+    }
+    const std::int32_t count = min(cap, counts[col]);
+    __syncthreads();
+
+    const std::int64_t col_base = static_cast<std::int64_t>(col) * cap;
+    for (std::int32_t i = warp; i < count; i += 8) {
+        const std::int32_t r = entries[col_base + i];
+        float acc            = -3.402823e38F;
+        if (r >= 0 && r < valid_rows) {
+            const uint4* w_row =
+                reinterpret_cast<const uint4*>(w_fp8 + static_cast<std::int64_t>(r) * Hidden);
+            acc = 0.0F;
+            for (std::int32_t c = lane; c < (Hidden >> 4); c += 32) {
+                const uint4 wv         = __ldcs(w_row + c);
+                const float4 x0        = x_dst[c * 4 + 0];
+                const float4 x1        = x_dst[c * 4 + 1];
+                const float4 x2        = x_dst[c * 4 + 2];
+                const float4 x3        = x_dst[c * 4 + 3];
+                const std::uint8_t* wb = reinterpret_cast<const std::uint8_t*>(&wv);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[0])), x0.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[1])), x0.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[2])), x0.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[3])), x0.w, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[4])), x1.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[5])), x1.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[6])), x1.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[7])), x1.w, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[8])), x2.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[9])), x2.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[10])), x2.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[11])), x2.w, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[12])), x3.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[13])), x3.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[14])), x3.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[15])), x3.w, acc);
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
+            }
+            acc *= __bfloat162float(__ldcs(row_scales + r));
+        }
+        if (lane == 0) {
+            compact_logits[col_base + i] = acc;
+        }
+    }
+}
+
 } // namespace
 
 void build_fp8_screen_q2_g64(const Weight& fp8_head, void* qdata_out, void* scales_out,
@@ -2308,6 +2381,77 @@ void screened_head_top_fp8(const Tensor& x, const Weight& fp8_head, const Weight
             static_cast<float*>(logprobs_out.data),
             n, policy.rescored, valid_rows);
         CUDA_CHECK(cudaGetLastError());
+    });
+}
+
+void screened_head_compact_fp8(const Tensor& x, const Weight& fp8_head, const Weight& screen,
+                               std::int32_t valid_rows, const ScreenedHeadPolicy& policy,
+                               Tensor& compact_ids, Tensor& compact_logits, Tensor& compact_counts,
+                               WorkspaceArena& workspace, cudaStream_t stream) {
+    validate_policy(policy);
+    const std::int32_t hidden = validate_x(x);
+    validate_screen(screen, hidden);
+    const std::int32_t T = x.ne[1], R = screen.n;
+    require(T >= 1 && T <= kScreenedHeadMaxColumns,
+            "screened_head_compact_fp8: T must be in [1, 64]");
+    require(fp8_head.qtype == QType::FP8_E4M3FN_ROW_BF16 && fp8_head.n == R &&
+                fp8_head.k == hidden && fp8_head.qdata != nullptr && fp8_head.scales != nullptr,
+            "screened_head_compact_fp8: fp8_head must match screen");
+    require(valid_rows >= 1 && valid_rows <= R, "screened_head_compact_fp8: invalid valid_rows");
+    require(compact_ids.data != nullptr && compact_ids.dtype == DType::I32 &&
+                compact_ids.is_contiguous() && compact_ids.ne[0] == policy.rescored &&
+                compact_ids.ne[1] == T && compact_ids.ne[2] == 1 && compact_ids.ne[3] == 1,
+            "screened_head_compact_fp8: compact_ids must be contiguous I32 [rescored, T]");
+    require(compact_logits.data != nullptr && compact_logits.dtype == DType::FP32 &&
+                compact_logits.is_contiguous() && compact_logits.ne[0] == policy.rescored &&
+                compact_logits.ne[1] == T && compact_logits.ne[2] == 1 &&
+                compact_logits.ne[3] == 1,
+            "screened_head_compact_fp8: compact_logits must be contiguous FP32 [rescored, T]");
+    require(compact_counts.data != nullptr && compact_counts.dtype == DType::I32 &&
+                compact_counts.is_contiguous() && compact_counts.ne[0] == T &&
+                compact_counts.ne[1] == 1 && compact_counts.ne[2] == 1 &&
+                compact_counts.ne[3] == 1,
+            "screened_head_compact_fp8: compact_counts must be contiguous I32 [T]");
+
+    auto scope                   = workspace.scope();
+    const Scratch scratch        = allocate_scratch(workspace, T, policy.rescored, hidden);
+    ScreenParams params          = screen_params(x, screen, valid_rows, scratch);
+    params.rows                  = std::min(R, ((valid_rows + kItemRows - 1) / kItemRows) * kItemRows);
+    params.logits                = nullptr;
+    params.partials              = nullptr;
+    const std::int32_t min_ranks = std::min<std::int32_t>(4, valid_rows);
+    with_hidden(hidden, [&]<int Hidden>(std::integral_constant<int, Hidden>) {
+        const int grid = run_screen<Hidden, false, false>(params, stream);
+        const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
+                              .grid     = grid,
+                              .margin   = policy.margin,
+                              .ranks    = min_ranks,
+                              .cap      = policy.rescored,
+                              .entries  = static_cast<std::int32_t*>(compact_ids.data),
+                              .counts   = static_cast<std::int32_t*>(compact_counts.data),
+                              .counters = policy.counters};
+        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                        screened_list_kernel, list));
+        fp8_rescore_compact_kernel<Hidden><<<dim3(T), dim3(256), 0, stream>>>(
+            static_cast<const bf16*>(x.data),
+            static_cast<const std::uint8_t*>(fp8_head.qdata),
+            static_cast<const bf16*>(fp8_head.scales),
+            list.entries, list.counts,
+            static_cast<float*>(compact_logits.data),
+            policy.rescored, valid_rows);
+        CUDA_CHECK(cudaGetLastError());
+        if (policy.counters != nullptr && policy.audit_exact_logits != nullptr) {
+            const AuditParams audit{.exact_logits    = policy.audit_exact_logits,
+                                    .screened_logits = static_cast<const float*>(compact_logits.data),
+                                    .ids             = static_cast<const std::int32_t*>(compact_ids.data),
+                                    .counts          = static_cast<const std::int32_t*>(compact_counts.data),
+                                    .rows            = screen.n,
+                                    .valid_rows      = valid_rows,
+                                    .stride          = policy.rescored,
+                                    .counters        = policy.counters};
+            CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                            screened_audit_kernel<false, 2>, audit));
+        }
     });
 }
 

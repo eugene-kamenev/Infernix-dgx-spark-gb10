@@ -1471,10 +1471,12 @@ int main() {
         const ServeOptions opts = parse({"infernix-serve", "model.infernix", "--max-context", "1048576",
                                          "--max-concurrency", "2", "--kv-capacity", "2097152", "--kv-dtype", "int8",
                                          "--ram-free-mib", "8192", "--host-context-mib", "4096", "--w4-weights",
+                                         "--decode-share", "0.25", "--prefill-layer-steps", "4",
                                          "--spec", "dflash2", "--draft-tokens", "auto", "--draft-model", "draft.infernix"});
         const infernix::EngineOptions engine_opts = to_engine_options(opts);
         failures += check(engine_opts.artifact_path == "model.infernix" &&
                               engine_opts.max_context == 1048576 && engine_opts.max_concurrency == 2 &&
+                              engine_opts.decode_share == 0.25 && engine_opts.prefill_layer_steps == 4U &&
                               engine_opts.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
                               engine_opts.kv_capacity.explicit_tokens == 2097152 &&
                               engine_opts.kv_cache == infernix::KvCacheStorage::Int8Group64 &&

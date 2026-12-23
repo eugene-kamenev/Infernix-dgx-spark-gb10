@@ -1459,7 +1459,7 @@ struct TreeBuildBuffers {
 // The builder against the path walk (main chain, bit for bit) and the host replay of
 // check_tree_rows over FP64 lattice laws. With transport the sampled tree rows are UniVer trees:
 // check_transport_row checks their token fill against the laws of their filled tokens.
-int selector_case(int width, int max_paths, bool transport = false) {
+int selector_case(int width, int max_paths, bool transport = false, bool filtered = false) {
     constexpr int kSteps = 7, batch = 5;
     std::vector<int> ids(static_cast<std::size_t>(kCandidates) * kSteps * batch);
     std::vector<float> unary(ids.size());
@@ -1474,7 +1474,7 @@ int selector_case(int width, int max_paths, bool transport = false) {
                                     (mix32(static_cast<std::uint32_t>(at) + 307U) >> 10) & 0xffU) -
                                 128) /
                                 64.0F +
-                            static_cast<float>(kCandidates - c) * 0.0625F;
+                            static_cast<float>(kCandidates - c) * (filtered ? 0.35F : 0.0625F);
             }
     for (std::size_t i = 0; i < hidden.size(); ++i)
         hidden[i] =
@@ -1489,6 +1489,20 @@ int selector_case(int width, int max_paths, bool transport = false) {
     for (int r = 0; r < batch; ++r) {
         configs[static_cast<std::size_t>(r)].temperature = temperature[static_cast<std::size_t>(r)];
         configs[static_cast<std::size_t>(r)].seed        = 77U + 13U * static_cast<unsigned>(r);
+        if (filtered) {
+            if (r == 0) {
+                configs[static_cast<std::size_t>(r)].top_k = 0;
+                configs[static_cast<std::size_t>(r)].min_p = 0.25F;
+            } else if (r == 2) {
+                configs[static_cast<std::size_t>(r)].top_k = 4;
+                configs[static_cast<std::size_t>(r)].top_p = 0.85F;
+            } else if (r == 3) {
+                configs[static_cast<std::size_t>(r)].top_k = 6;
+                configs[static_cast<std::size_t>(r)].min_p = 0.10F;
+            } else if (r == 4) {
+                configs[static_cast<std::size_t>(r)].min_p = 0.20F;
+            }
+        }
     }
     const auto pred_value = [](int token, int rank) {
         return static_cast<double>(pattern(static_cast<std::uint32_t>(token),
@@ -1613,11 +1627,35 @@ int selector_case(int width, int max_paths, bool transport = false) {
             edge[static_cast<std::size_t>(c)] = sum;
             maximum                           = std::max(maximum, sum);
         }
-        double total = 0.0;
+        std::array<double, kCandidates> weights{};
+        std::array<int, kCandidates> order{};
         for (int c = 0; c < kCandidates; ++c) {
-            law[static_cast<std::size_t>(c)] =
+            weights[static_cast<std::size_t>(c)] =
                 std::exp((edge[static_cast<std::size_t>(c)] - maximum) / law_temperature);
-            total += law[static_cast<std::size_t>(c)];
+            order[static_cast<std::size_t>(c)] = c;
+        }
+        const auto& rcfg = configs[static_cast<std::size_t>(r)];
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return edge[static_cast<std::size_t>(a)] > edge[static_cast<std::size_t>(b)];
+        });
+        const int eff_top_k  = (!greedy && rcfg.top_k > 0 && rcfg.top_k < kCandidates) ? rcfg.top_k : kCandidates;
+        const bool has_min_p = !greedy && rcfg.min_p > 0.0F;
+        const bool has_top_p = !greedy && rcfg.top_p < 1.0F;
+        double topk_total    = 0.0;
+        for (int j = 0; j < eff_top_k; ++j) topk_total += weights[static_cast<std::size_t>(order[static_cast<std::size_t>(j)])];
+        const double target = static_cast<double>(rcfg.top_p) * topk_total;
+        double mass_before  = 0.0;
+        double total        = 0.0;
+        for (int j = 0; j < eff_top_k; ++j) {
+            const int c     = order[static_cast<std::size_t>(j)];
+            const double w  = weights[static_cast<std::size_t>(c)];
+            const bool keep = j == 0 || ((!has_min_p || w >= static_cast<double>(rcfg.min_p)) &&
+                                         (!has_top_p || mass_before < target));
+            mass_before += w;
+            if (keep) {
+                law[static_cast<std::size_t>(c)] = w;
+                total += w;
+            }
         }
         for (auto& value : law) value /= total;
         return law;
@@ -2713,6 +2751,8 @@ INFERNIX_OP_TEST(speculative_tree) {
         failures += selector_case(32, 8);
         failures += selector_case(24, 2);
         failures += selector_case(16, 8, true);
+        failures += selector_case(16, 4, false, true);
+        failures += selector_case(16, 8, true, true);
         failures += candidate_tree_case(16, 4);
         failures += candidate_tree_case(32, 8);
         failures += candidate_tree_case(24, 2);

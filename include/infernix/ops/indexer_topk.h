@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
@@ -22,9 +23,11 @@ namespace infernix::ops {
  * [ceil(clen / 8), T] (0/1); out is I32 [topk, T], topk <= clen. Ties select the lower position
  * (deterministic; the reference's torch.topk leaves ties implementation-defined). The selected
  * positions are sorted ascending. The selection is exact: it depends only on the FP32 scores and
- * the integer masks.
+ * the integer masks. When `workspace` is non-null and `clen >= 32768`, uses a multi-CTA split-N
+ * exact radix path across SMs.
  */
 void indexer_topk(const Tensor& scores, const Tensor& lens, const Tensor* blocks, Tensor& out,
-                  std::int32_t topk, std::int32_t offset, cudaStream_t stream = nullptr);
+                  std::int32_t topk, std::int32_t offset, cudaStream_t stream = nullptr,
+                  WorkspaceArena* workspace = nullptr);
 
 }  // namespace infernix::ops

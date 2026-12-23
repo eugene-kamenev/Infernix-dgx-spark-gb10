@@ -95,3 +95,5 @@ task_orchestrator.py
 TASK_ORCHESTRATOR.md
 .tandem/
 runs/
+data/
+nohup.out

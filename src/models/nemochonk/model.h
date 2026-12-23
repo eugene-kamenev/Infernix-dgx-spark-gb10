@@ -27,6 +27,7 @@ struct InstanceInfo {
     std::string metadata_json;
     std::string provenance_json;
     artifact::ArtifactId artifact_id{};
+    std::optional<artifact::ArtifactId> draft_artifact_id;
 };
 
 class LoadPlan;
@@ -54,10 +55,12 @@ private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*);
     Model(Config config, LoadOptions options, TextWeights weights, FrontendResources resources,
-          std::vector<BoundWeight> bound, InstanceInfo info, artifact::MaterializedArtifact backing);
+          std::vector<BoundWeight> bound, InstanceInfo info, artifact::MaterializedArtifact backing,
+          std::optional<artifact::MaterializedArtifact> draft_backing);
 
     // The backing is declared before the views into it, so the views are destroyed first.
     artifact::MaterializedArtifact backing_;
+    std::optional<artifact::MaterializedArtifact> draft_backing_;
     Config config_;
     LoadOptions options_;
     TextWeights weights_;

@@ -48,11 +48,11 @@ __global__ void sigmoid_router_scores_kernel(const __nv_bfloat16* __restrict__ x
     }
 }
 
-// Zero-SMEM, 2-warp/CTA (64 threads -> 256 CTAs for E=512, 32 warps/SM) streaming gate GEMV
-// for small decode/verify batches (`kToks` in {1..4}). Tiny `x` (<= 24 KiB) stays hot in L1/L2
-// via __ldg while `gate` streams 2x-unrolled ld.global.cs.v4.u32 with zero SMEM / barrier overhead.
+// Zero-SMEM, 2-warp/CTA (64 threads -> 256 CTAs for E=512) streaming gate GEMV for small-to-medium
+// decode/verify batches (`kToks` in {1, 2, 3, 4, 8, 16}). Activations `x` stay hot in L1/L2 via
+// __ldg while `gate` streams 2x-unrolled ld.global.cs.v4.u32 with zero SMEM / barrier overhead.
 template <int kWarps, int kToks>
-__global__ void __launch_bounds__(kWarps * 32, 16)
+__global__ void __launch_bounds__(kWarps * 32, (kToks > 8) ? 6 : ((kToks > 4) ? 10 : 16))
     sigmoid_router_scores_vec_kernel(const __nv_bfloat16* __restrict__ x,
                                      const __nv_bfloat16* __restrict__ gate,
                                      float* __restrict__ scores, std::int32_t k,
@@ -66,12 +66,7 @@ __global__ void __launch_bounds__(kWarps * 32, 16)
 
     const std::int32_t k_u4 = k >> 3;
     const uint4* row        = reinterpret_cast<const uint4*>(gate + static_cast<std::int64_t>(e) * k);
-    const uint4* x_ptrs[kToks];
-#pragma unroll
-    for (int s = 0; s < kToks; ++s) {
-        const std::int32_t tok = (t0 + s < tokens) ? (t0 + s) : (tokens - 1);
-        x_ptrs[s]              = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * k);
-    }
+    const uint4* x_u4       = reinterpret_cast<const uint4*>(x);
 
     float acc[kToks] = {};
     std::int32_t i   = lane;
@@ -88,8 +83,10 @@ __global__ void __launch_bounds__(kWarps * 32, 16)
         }
 #pragma unroll
         for (int s = 0; s < kToks; ++s) {
-            const uint4 xv0 = __ldg(x_ptrs[s] + i);
-            const uint4 xv1 = __ldg(x_ptrs[s] + i + 32);
+            const std::int32_t tok = (t0 + s < tokens) ? (t0 + s) : (tokens - 1);
+            const uint4* xs        = x_u4 + static_cast<std::int64_t>(tok) * k_u4;
+            const uint4 xv0        = __ldg(xs + i);
+            const uint4 xv1        = __ldg(xs + i + 32);
             const __nv_bfloat162* x0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
             const __nv_bfloat162* x1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
 #pragma unroll
@@ -109,7 +106,9 @@ __global__ void __launch_bounds__(kWarps * 32, 16)
         for (int j = 0; j < 4; ++j) fg[j] = __bfloat1622float2(g2[j]);
 #pragma unroll
         for (int s = 0; s < kToks; ++s) {
-            const uint4 xv           = __ldg(x_ptrs[s] + i);
+            const std::int32_t tok   = (t0 + s < tokens) ? (t0 + s) : (tokens - 1);
+            const uint4* xs          = x_u4 + static_cast<std::int64_t>(tok) * k_u4;
+            const uint4 xv           = __ldg(xs + i);
             const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -276,92 +275,176 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// Single-warp (32-thread, zero __syncthreads) top-k selector for experts <= 512.
-__global__ void __launch_bounds__(32)
-    sigmoid_router_select_warp_kernel(const float* __restrict__ scores,
-                                      const float* __restrict__ bias,
-                                      std::int32_t* __restrict__ idx,
-                                      float* __restrict__ wt, std::int32_t experts,
-                                      std::int32_t topk, float route_scale,
-                                      float mass_cap, bool renorm_kept) {
-    __shared__ float selector[512];
-    __shared__ float raw_sc[10];
+// 1-barrier 4-warp (128-thread) register-resident top-k selector for experts <= 512, topk <= 10.
+// Each warp owns 128 experts (4/lane) and extracts its local top-k with pure warp shuffles
+// (0 barriers); a single __syncthreads() hands the 4*topk <= 40 candidates to warp 0 for the
+// final top-k merge and optional mass_cap tail pruning (20 barriers -> 1 barrier, 0 spills).
+__global__ void __launch_bounds__(128)
+    sigmoid_router_select_fast512_kernel(const float* __restrict__ scores,
+                                         const float* __restrict__ bias,
+                                         std::int32_t* __restrict__ idx,
+                                         float* __restrict__ wt, std::int32_t experts,
+                                         std::int32_t topk, float route_scale,
+                                         float mass_cap, bool renorm_kept) {
     const std::int32_t t    = static_cast<std::int32_t>(blockIdx.x);
-    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp = tid >> 5;
+    const std::int32_t lane = tid & 31;
     const float* sc_row     = scores + static_cast<std::int64_t>(t) * experts;
-    for (std::int32_t e = lane; e < experts; e += 32) {
-        selector[e] = sc_row[e] + bias[e];
-    }
-    __syncwarp();
 
-    std::int32_t* dst_idx = idx + static_cast<std::int64_t>(t) * topk;
-    float* dst_wt         = wt + static_cast<std::int64_t>(t) * topk;
-    float sum             = 0.0F;
+    const std::int32_t base_e = warp * 128 + lane;
+    float sc[4];
+    float sel[4];
+    std::uint32_t alive = 0U;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const std::int32_t e = base_e + r * 32;
+        if (e < experts) {
+            const float s = sc_row[e];
+            sc[r]         = s;
+            sel[r]        = s + __ldg(bias + e);
+            alive |= (1U << r);
+        } else {
+            sc[r]  = 0.0F;
+            sel[r] = -3.402823466e38F;
+        }
+    }
+
+    __shared__ float s_wv[4][10];
+    __shared__ std::int32_t s_wi[4][10];
+    __shared__ float s_ws[4][10];
+
     for (std::int32_t j = 0; j < topk; ++j) {
-        float best_val       = -3.402823e38F;
+        float best_val       = -3.402823466e38F;
         std::int32_t best_id = -1;
-        for (std::int32_t e = lane; e < experts; e += 32) {
-            const float v = selector[e];
-            if (v > best_val || (v == best_val && (best_id < 0 || e < best_id))) {
-                best_val = v;
-                best_id  = e;
+        float best_sc        = 0.0F;
+        int best_r           = -1;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if ((alive & (1U << r)) != 0U) {
+                const float v = sel[r];
+                if (best_id < 0 || v > best_val) {
+                    best_val = v;
+                    best_id  = base_e + r * 32;
+                    best_sc  = sc[r];
+                    best_r   = r;
+                }
             }
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov        = __shfl_down_sync(0xFFFFFFFFU, best_val, off);
-            const std::int32_t oi = __shfl_down_sync(0xFFFFFFFFU, best_id, off);
-            if (ov > best_val || (ov == best_val && oi >= 0 && (best_id < 0 || oi < best_id))) {
+            const float ov        = __shfl_xor_sync(0xFFFFFFFFU, best_val, off);
+            const std::int32_t oi = __shfl_xor_sync(0xFFFFFFFFU, best_id, off);
+            const float osc       = __shfl_xor_sync(0xFFFFFFFFU, best_sc, off);
+            if (oi >= 0 && (best_id < 0 || ov > best_val || (ov == best_val && oi < best_id))) {
                 best_val = ov;
                 best_id  = oi;
+                best_sc  = osc;
             }
+        }
+        if (best_id >= 0 && best_r >= 0 && best_id == base_e + best_r * 32) {
+            alive &= ~(1U << best_r);
         }
         if (lane == 0) {
-            if (best_id >= 0) {
-                reinterpret_cast<std::int32_t*>(&selector[best_id])[0] = -0x7F000000;
-            }
-            const float sc = best_id >= 0 ? sc_row[best_id] : 0.0F;
-            dst_idx[j]     = best_id;
-            dst_wt[j]      = sc;
-            sum += sc;
+            s_wv[warp][j] = best_val;
+            s_wi[warp][j] = best_id;
+            s_ws[warp][j] = best_sc;
         }
-        __syncwarp();
     }
+    __syncthreads();
+
+    if (warp != 0) { return; }
+
+    // Warp 0 merges the 4 * topk (<= 40) warp candidates with zero block barriers.
+    const std::int32_t total_c = 4 * topk;
+    auto load_cand             = [&](std::int32_t c, float& cv, std::int32_t& ci, float& cs) {
+        if (c < total_c) {
+            const int cw = c / topk;
+            const int cj = c % topk;
+            cv           = s_wv[cw][cj];
+            ci           = s_wi[cw][cj];
+            cs           = s_ws[cw][cj];
+        } else {
+            cv = -3.402823466e38F;
+            ci = -1;
+            cs = 0.0F;
+        }
+    };
+    float cv0, cs0, cv1, cs1;
+    std::int32_t ci0, ci1;
+    load_cand(lane, cv0, ci0, cs0);
+    load_cand(lane + 32, cv1, ci1, cs1);
+
+    std::int32_t* dst_idx = idx + static_cast<std::int64_t>(t) * topk;
+    float* dst_wt         = wt + static_cast<std::int64_t>(t) * topk;
+    std::int32_t picked_id[10];
+    float raw_sc[10];
+    float sum = 0.0F;
+
+    for (std::int32_t j = 0; j < topk; ++j) {
+        float bv        = cv0;
+        std::int32_t bi = ci0;
+        float bsc       = cs0;
+        if (ci1 >= 0 && (bi < 0 || cv1 > bv || (cv1 == bv && ci1 < bi))) {
+            bv  = cv1;
+            bi  = ci1;
+            bsc = cs1;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov        = __shfl_xor_sync(0xFFFFFFFFU, bv, off);
+            const std::int32_t oi = __shfl_xor_sync(0xFFFFFFFFU, bi, off);
+            const float osc       = __shfl_xor_sync(0xFFFFFFFFU, bsc, off);
+            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+                bv  = ov;
+                bi  = oi;
+                bsc = osc;
+            }
+        }
+        if (bi >= 0) {
+            if (ci0 == bi) { ci0 = -1; }
+            if (ci1 == bi) { ci1 = -1; }
+        }
+        if (lane == 0) {
+            picked_id[j] = bi;
+            raw_sc[j]    = bsc;
+            sum += bsc;
+        }
+    }
+
     if (lane == 0) {
-        if (mass_cap > 0.0F && topk == 10 && sum > 0.0F) {
-            for (int j = 0; j < 10; ++j) raw_sc[j] = dst_wt[j];
-            const float inv = route_scale / sum;
-            for (int j = 0; j < 10; ++j) dst_wt[j] = raw_sc[j] * inv;
+        if (topk == 10 && mass_cap > 0.0F && sum > 0.0F) {
             const float cap = mass_cap * sum;
             float dropped   = 0.0F;
             int live        = 10;
             while (live > 4) {
                 int min_j   = -1;
-                float min_s = 3.402823e38F;
+                float min_s = 3.402823466e38F;
+#pragma unroll
                 for (int j = 0; j < 10; ++j) {
-                    if (dst_idx[j] >= 0 && raw_sc[j] < min_s) {
+                    if (picked_id[j] >= 0 && raw_sc[j] < min_s) {
                         min_s = raw_sc[j];
                         min_j = j;
                     }
                 }
                 if (min_j < 0 || dropped + min_s > cap) break;
                 dropped += min_s;
-                dst_idx[min_j] = -1;
-                dst_wt[min_j]  = 0.0F;
+                picked_id[min_j] = -1;
                 --live;
             }
-            if (renorm_kept && dropped > 0.0F) {
-                const float kept = sum - dropped;
-                if (kept > 0.0F) {
-                    const float rscale = route_scale / kept;
-                    for (int j = 0; j < 10; ++j) {
-                        if (dst_idx[j] >= 0) dst_wt[j] = raw_sc[j] * rscale;
-                    }
-                }
+            const float kept   = (renorm_kept && dropped > 0.0F) ? (sum - dropped) : sum;
+            const float rscale = kept > 0.0F ? (route_scale / kept) : 0.0F;
+#pragma unroll
+            for (int j = 0; j < 10; ++j) {
+                dst_idx[j] = picked_id[j];
+                dst_wt[j]  = (picked_id[j] >= 0) ? (raw_sc[j] * rscale) : 0.0F;
             }
         } else {
             const float inv = sum > 0.0F ? route_scale / sum : 0.0F;
-            for (std::int32_t j = 0; j < topk; ++j) dst_wt[j] *= inv;
+            for (std::int32_t j = 0; j < topk; ++j) {
+                dst_idx[j] = picked_id[j];
+                dst_wt[j]  = raw_sc[j] * inv;
+            }
         }
     }
 }

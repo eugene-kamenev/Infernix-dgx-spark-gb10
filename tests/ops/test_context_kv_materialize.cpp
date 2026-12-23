@@ -588,6 +588,254 @@ int run_geometry(int layers, int hidden, double theta, int heads = 8) {
     return failures;
 }
 
+int run_nemochonk_hybrid() {
+    // NemoChonk DFlash2: 5 layers, H=3072, 8 KV heads, theta=1e4.
+    // Layers 0..3: cyclic sliding-window cache (cap=4096, padded=4104), apply_rope=true.
+    // Layer 4: linear full-attention cache (cap=5000, padded=5008), apply_rope=false, cyclic=false.
+    g_layers = 5;
+    g_hidden = 3072;
+    g_heads  = 8;
+    g_rows   = g_heads * kHeadDim;
+    g_theta  = 1.0e4;
+
+    constexpr std::array<int, 5> kLayerCap{4096, 4096, 4096, 4096, 5000};
+    constexpr std::array<int, 5> kLayerPad{4104, 4104, 4104, 4104, 5008};
+    constexpr std::array<bool, 5> kLayerRope{true, true, true, true, false};
+    constexpr std::array<bool, 5> kLayerCyclic{true, true, true, true, false};
+
+    struct HybridLayer {
+        quantized_weight::PackedWeight key_host;
+        quantized_weight::PackedWeight value_host;
+        std::vector<double> key_logical;
+        std::vector<double> value_logical;
+        DeviceBuffer key_dev;
+        DeviceBuffer value_dev;
+        std::vector<float> norm_host;
+        DeviceBuffer norm_dev;
+        GuardedDeviceBuffer cache_k;
+        GuardedDeviceBuffer cache_v;
+        HybridLayer(int pad)
+            : cache_k(static_cast<std::size_t>(kHeadDim) * pad * g_heads * kLaneCapacity * 2U),
+              cache_v(static_cast<std::size_t>(kHeadDim) * pad * g_heads * kLaneCapacity * 2U) {}
+    };
+
+    const quantized_weight::PatternedWeightOptions opts{quantized_weight::RowSplitScalePattern::Tiny};
+    std::vector<HybridLayer> storage;
+    storage.reserve(5);
+    std::array<ops::ContextKVMaterializeLayerView, 5> views{};
+    for (int l = 0; l < 5; ++l) {
+        storage.emplace_back(kLayerPad[l]);
+        HybridLayer& s = storage.back();
+        s.key_host = quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, g_rows, g_hidden,
+                                                             0x910U + 2U * l, opts);
+        s.value_host = quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, g_rows, g_hidden,
+                                                               0x911U + 2U * l, opts);
+        s.key_logical   = logical_weights(s.key_host);
+        s.value_logical = logical_weights(s.value_host);
+        s.key_dev       = to_device(s.key_host.payload);
+        s.value_dev     = to_device(s.value_host.payload);
+        s.norm_host     = make_norm(l);
+        s.norm_dev      = to_device_bf16(s.norm_host);
+        views[l]        = {
+            s.key_host.device_weight(s.key_dev.p),
+            s.value_host.device_weight(s.value_dev.p),
+            Tensor(s.norm_dev.p, DType::BF16, {kHeadDim}),
+            CyclicKVCacheLayerView{
+                .k               = Tensor(s.cache_k.data(), DType::BF16,
+                                          {kHeadDim, kLayerPad[l], g_heads, kLaneCapacity}),
+                .v               = Tensor(s.cache_v.data(), DType::FP16,
+                                          {kHeadDim, kLayerPad[l], g_heads, kLaneCapacity}),
+                .capacity        = static_cast<std::uint32_t>(kLayerCap[l]),
+                .padded_capacity = static_cast<std::uint32_t>(kLayerPad[l]),
+                .num_kv_heads    = g_heads,
+                .head_dim        = kHeadDim,
+                .lane_capacity   = kLaneCapacity,
+            },
+            kLayerRope[l],
+            kLayerCyclic[l],
+        };
+    }
+
+    auto verify_run = [&](const std::string& label, int width, int batch,
+                          const std::vector<int>& counts, const std::vector<int>& slots,
+                          const std::vector<int>& positions, const std::vector<float>& context) {
+        int failures = 0;
+        for (int l = 0; l < 5; ++l) {
+            const HybridLayer& s = storage[l];
+            const int cap        = kLayerCap[l];
+            const int pad        = kLayerPad[l];
+            const bool cyclic    = kLayerCyclic[l];
+            const bool rope      = kLayerRope[l];
+            const std::int64_t total_rows = static_cast<std::int64_t>(pad) * g_heads * kLaneCapacity;
+            const auto flags = ring_row_flags(s.cache_k.data(), s.cache_v.data(), kHeadDim,
+                                              total_rows, kSentinel);
+            std::vector<std::set<int>> written(kLaneCapacity);
+            for (int b = 0; b < batch; ++b)
+                for (int i = 0; i < counts[b]; ++i) {
+                    const int pos  = positions[b * width + i];
+                    const int slot = cyclic ? (pos & (cap - 1)) : pos;
+                    written[slots[b]].insert(slot);
+                }
+            for (int lane = 0; lane < kLaneCapacity; ++lane) {
+                for (int head = 0; head < g_heads; ++head) {
+                    for (int slot = 0; slot < pad; ++slot) {
+                        const bool exp_w = written[lane].contains(slot);
+                        const std::int64_t row =
+                            (static_cast<std::int64_t>(lane) * g_heads + head) * pad + slot;
+                        const std::uint8_t f = flags[static_cast<std::size_t>(row)];
+                        const bool ok = exp_w ? ((f & kRingKeyAll) && (f & kRingValueAll))
+                                              : (!(f & kRingKeySome) && !(f & kRingValueSome));
+                        if (!ok) {
+                            std::cerr << label << " hybrid layer=" << l << " lane=" << lane
+                                      << " head=" << head << " slot=" << slot
+                                      << ": footprint mismatch (expected written=" << exp_w << ")\n";
+                            ++failures;
+                            lane = kLaneCapacity;
+                            break;
+                        }
+                    }
+                    if (lane >= kLaneCapacity) break;
+                }
+            }
+            std::vector<double> k_got, k_exp, v_got, v_exp;
+            for (int b = 0; b < batch; ++b) {
+                if (counts[b] == 0) continue;
+                for (int local : {0, counts[b] - 1}) {
+                    const int col  = b * width + local;
+                    const int pos  = positions[col];
+                    const int slot = cyclic ? (pos & (cap - 1)) : pos;
+                    const float* x = context.data() + static_cast<std::size_t>(col) * g_hidden;
+                    for (int head : {0, 3, 7}) {
+                        const std::int64_t row =
+                            (static_cast<std::int64_t>(slots[b]) * g_heads + head) * pad + slot;
+                        const auto kb = ring_rows(s.cache_k.data(), kHeadDim, {row});
+                        const auto vb = ring_rows(s.cache_v.data(), kHeadDim, {row});
+                        std::array<double, kHeadDim> raw{};
+                        double sq = 0.0;
+                        for (int d = 0; d < kHeadDim; ++d) {
+                            raw[d] = logical_dot(s.key_logical, head * kHeadDim + d, x);
+                            sq += raw[d] * raw[d];
+                        }
+                        const double inv = 1.0 / std::sqrt(sq / kHeadDim + kEpsilon);
+                        if (rope) {
+                            for (int pair = 0; pair < kHeadDim / 2; ++pair) {
+                                const double f0 = raw[pair] * inv * s.norm_host[pair];
+                                const double f1 = raw[pair + kHeadDim / 2] * inv *
+                                                  s.norm_host[pair + kHeadDim / 2];
+                                const double ang = static_cast<double>(pos) *
+                                                   std::pow(g_theta, -2.0 * pair / kHeadDim);
+                                const double c = std::cos(ang), sn = std::sin(ang);
+                                k_exp.push_back(f0 * c - f1 * sn);
+                                k_got.push_back(bf16_to_f32(kb[pair]));
+                                k_exp.push_back(f1 * c + f0 * sn);
+                                k_got.push_back(bf16_to_f32(kb[pair + kHeadDim / 2]));
+                            }
+                        } else {
+                            for (int d = 0; d < kHeadDim; ++d) {
+                                k_exp.push_back(raw[d] * inv * s.norm_host[d]);
+                                k_got.push_back(bf16_to_f32(kb[d]));
+                            }
+                        }
+                        for (int d : {0, 63, 127}) {
+                            const float rep = represented_projection(s.value_logical, head * kHeadDim + d, x);
+                            v_exp.push_back(quantized_weight::detail::f16_to_f32(
+                                quantized_weight::detail::f32_to_f16(rep)));
+                            v_got.push_back(quantized_weight::detail::f16_to_f32(vb[d]));
+                        }
+                    }
+                }
+            }
+            failures += verify_reduction(label + " K layer=" + std::to_string(l), k_got, k_exp, kKeyCriterion);
+            failures += verify_reduction(label + " V layer=" + std::to_string(l), v_got, v_exp, kValueCriterion);
+            failures += s.cache_k.verify_guards(label + " K guard") +
+                        s.cache_v.verify_guards(label + " V guard");
+        }
+        return failures;
+    };
+
+    int failures = 0;
+    // Case 1: Batched decode crossing cyclic 4096 wraparound + linear >4096 on layer 4, eager + graph replay.
+    {
+        const int width = 16, batch = 4;
+        std::vector<int> counts{16, 7, 0, 12};
+        std::vector<int> slots{2, 5, -1, 0};
+        std::vector<int> positions(width * batch, -1);
+        for (int b = 0; b < batch; ++b)
+            for (int i = 0; i < counts[b]; ++i) positions[b * width + i] = 4090 + b * 17 + i;
+        const auto context = make_context(width * batch, 0x951U);
+        auto d_ctx = to_device_bf16(context), d_pos = to_device_i32(positions),
+             d_cnt = to_device_i32(counts), d_sl = to_device_i32(slots);
+        const auto ws_bytes = ops::context_kv_materialize_workspace_capacity_bytes(5, batch, width, width);
+        GuardedDeviceBuffer scratch(std::max<std::size_t>(ws_bytes, 1));
+        WorkspaceArena ws(DeviceSpan{scratch.data(), scratch.bytes()});
+        Tensor t_ctx(d_ctx.p, DType::BF16, {g_hidden, width, batch}),
+            t_pos(d_pos.p, DType::I32, {width, batch}), t_cnt(d_cnt.p, DType::I32, {batch}),
+            t_sl(d_sl.p, DType::I32, {batch});
+        const ops::ContextKVMaterializeExecutionEnvelope env{0U, static_cast<std::uint32_t>(width)};
+        auto reset_all = [&] {
+            for (auto& s : storage) {
+                s.cache_k.fill(0xa5);
+                s.cache_v.fill(0xa5);
+            }
+            cuda_synchronize();
+        };
+        auto launch = [&](cudaStream_t stream) {
+            ops::context_kv_materialize(t_ctx, t_pos, t_cnt, t_sl, views, static_cast<float>(g_theta),
+                                        env, ws, stream);
+        };
+        reset_all();
+        launch(nullptr);
+        cuda_synchronize();
+        failures += verify_run("nemochonk hybrid decode eager", width, batch, counts, slots, positions, context);
+        cudaStream_t stream = nullptr;
+        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "hybrid stream");
+        {
+            DecodeGraphDefinition def;
+            DecodeGraphExecutable exec;
+            def.capture(stream, [&] { launch(stream); });
+            exec.instantiate(def);
+            std::vector<int> next_counts{9, 16, 3, 0}, next_slots{7, 1, 4, -1},
+                next_pos(width * batch, -1);
+            for (int b = 0; b < batch; ++b)
+                for (int i = 0; i < next_counts[b]; ++i) next_pos[b * width + i] = 4970 + b * 5 + i;
+            reset_all();
+            d_cnt.copy_from_host(next_counts.data(), batch * 4);
+            d_sl.copy_from_host(next_slots.data(), batch * 4);
+            d_pos.copy_from_host(next_pos.data(), width * batch * 4);
+            exec.launch(stream);
+            cuda_synchronize(stream);
+            failures += verify_run("nemochonk hybrid decode graph", width, batch, next_counts,
+                                   next_slots, next_pos, context);
+        }
+        cuda_check(cudaStreamDestroy(stream), "destroy hybrid stream");
+    }
+    // Case 2: Prefill W=128, B=1 crossing 4096 (linear 4050..4177 on layer 4).
+    {
+        const int width = 128, batch = 1;
+        std::vector<int> counts{width}, slots{3}, positions(width);
+        for (int i = 0; i < width; ++i) positions[i] = 4050 + i;
+        const auto context = make_context(width, 0x952U);
+        auto d_ctx = to_device_bf16(context), d_pos = to_device_i32(positions),
+             d_cnt = to_device_i32(counts), d_sl = to_device_i32(slots);
+        const auto ws_bytes = ops::context_kv_materialize_workspace_capacity_bytes(5, 1, width, width);
+        GuardedDeviceBuffer scratch(std::max<std::size_t>(ws_bytes, 1));
+        WorkspaceArena ws(DeviceSpan{scratch.data(), scratch.bytes()});
+        Tensor t_ctx(d_ctx.p, DType::BF16, {g_hidden, width, 1}),
+            t_pos(d_pos.p, DType::I32, {width, 1}), t_cnt(d_cnt.p, DType::I32, {1}),
+            t_sl(d_sl.p, DType::I32, {1});
+        for (auto& s : storage) {
+            s.cache_k.fill(0xa5);
+            s.cache_v.fill(0xa5);
+        }
+        cuda_synchronize();
+        ops::context_kv_materialize(t_ctx, t_pos, t_cnt, t_sl, views, static_cast<float>(g_theta),
+                                    {0U, static_cast<std::uint32_t>(width)}, ws, nullptr);
+        cuda_synchronize();
+        failures += verify_run("nemochonk hybrid prefill", width, 1, counts, slots, positions, context);
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(context_kv_materialize) {
@@ -597,10 +845,11 @@ INFERNIX_OP_TEST(context_kv_materialize) {
             return 77;
         }
         // Qwen3.8-27B's drafter (5 layers, H 5120, theta 1e7), Qwen3.8-Flash-Next's (5, H 2560,
-        // theta 1e4), Qwen3.5-122B-A10B's (6, H 3072, theta 1e7) and Qwen4-35B-A3B's (5, H 2048,
-        // theta 1e7, 2 KV heads).
+        // theta 1e4), Qwen3.5-122B-A10B's (6, H 3072, theta 1e7), Qwen4-35B-A3B's (5, H 2048,
+        // theta 1e7, 2 KV heads), and NemoChonk Nano's hybrid cyclic+RoPE / linear+NoPE drafter.
         const int failures = run_geometry(5, 5120, 1.0e7) + run_geometry(5, 2560, 1.0e4) +
-                             run_geometry(6, 3072, 1.0e7) + run_geometry(5, 2048, 1.0e7, 2);
+                             run_geometry(6, 3072, 1.0e7) + run_geometry(5, 2048, 1.0e7, 2) +
+                             run_nemochonk_hybrid();
         if (failures != 0) {
             std::cerr << "context_kv_materialize failures=" << failures << '\n';
             return 1;

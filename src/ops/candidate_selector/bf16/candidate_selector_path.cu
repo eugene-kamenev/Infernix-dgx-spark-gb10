@@ -36,6 +36,9 @@ struct alignas(16) SelectorShared {
     float edge[kCandidates];
     int predecessor, base_position;
     float temperature;
+    int top_k;
+    float top_p;
+    float min_p;
     unsigned long long seed;
     int couple;
 };
@@ -88,14 +91,62 @@ __device__ __forceinline__ int coupled_full_rank(float edge, float temperature, 
     return winners == 0 ? -1 : __ffs(winners) - 1;
 }
 
+// Warp-wide filtered proposal law over the 16 candidates for a positive-temperature row: computes
+// softmax(edge / temperature) and applies top_k, min_p, and top_p truncation matching sample() and
+// speculative_sample_sparse_drafts (ties broken by lower candidate slot; rank 0 always kept).
+__device__ __forceinline__ float filtered_law(float edge, float temperature, int top_k, float top_p,
+                                              float min_p) {
+    const int lane       = threadIdx.x & 31;
+    const float maximum  = warp_max(edge);
+    const float w        = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
+    const bool has_top_k = (top_k > 0 && top_k < kCandidates);
+    const bool has_top_p = (top_p < 1.0F);
+    const bool has_min_p = (min_p > 0.0F);
+    if (!has_top_k && !has_top_p && !has_min_p) {
+        const float total = warp_sum(w);
+        return lane < kCandidates ? (w / total) : 0.0F;
+    }
+    if (!has_top_k && !has_top_p) {
+        // min_p alone is order-independent because w == 1.0F at the maximum. Always keep the
+        // lowest-slot argmax even when min_p > 1.0F.
+        const unsigned argmax_mask = __ballot_sync(kFullWarpMask, lane < kCandidates && edge == maximum);
+        const int argmax_lane      = argmax_mask ? (__ffs(argmax_mask) - 1) : 0;
+        const bool kept            = (lane < kCandidates) && (lane == argmax_lane || w >= min_p);
+        const float kw             = kept ? w : 0.0F;
+        const float total          = warp_sum(kw);
+        return kept ? (kw / total) : 0.0F;
+    }
+    int rank          = 0;
+    float mass_before = 0.0F;
+#pragma unroll
+    for (int j = 0; j < kCandidates; ++j) {
+        const float ej = __shfl_sync(kFullWarpMask, edge, j);
+        const float wj = __shfl_sync(kFullWarpMask, w, j);
+        if ((ej > edge) || (ej == edge && j < lane)) {
+            ++rank;
+            mass_before += wj;
+        }
+    }
+    const int eff_top_k    = has_top_k ? top_k : kCandidates;
+    const bool in_topk     = (lane < kCandidates) && (rank < eff_top_k);
+    const float topk_total = warp_sum(in_topk ? w : 0.0F);
+    const float target     = top_p * topk_total;
+    const bool kept        = in_topk &&
+                             (rank == 0 || ((!has_min_p || w >= min_p) && (!has_top_p || mass_before < target)));
+    const float kw         = kept ? w : 0.0F;
+    const float total      = warp_sum(kw);
+    return kept ? (kw / total) : 0.0F;
+}
+
 // The probabilities written here are the same FP32 values consumed by the draw. Draft `step` of a
 // round at base position `base` draws with (seed, base + step, DFlash2Proposal, step): the step keeps
 // a later round, whose drafts at the same position have smaller steps, from meeting the uniform again
 // (block verification reads every draft of its round), as sampled MTP drafts' `draw` does. A coupled
 // row's draw (`couple`, couple_mode) is coupled_rank's or coupled_full_rank's at base + step + 1 over the
 // lanes' `token`s.
-__device__ int draw_rank(float edge, float temperature, unsigned long long seed, int base, int step,
-                         float* q, int couple = kUncoupled, int token = 0) {
+__device__ int draw_rank(float edge, float temperature, int top_k, float top_p, float min_p,
+                         unsigned long long seed, int base, int step, float* q,
+                         int couple = kUncoupled, int token = 0) {
     const int position = base + step;
     const int lane      = threadIdx.x & 31;
     const float maximum = warp_max(edge);
@@ -106,8 +157,10 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
         if (lane < kCandidates) q[lane] = lane == selected ? 1.0F : 0.0F;
         return selected;
     }
-    const float weight      = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
-    const float probability = weight / warp_sum(weight);
+    const float probability =
+        (couple == kCoupledFull)
+            ? filtered_law(edge, temperature, 0, 1.0F, 0.0F)
+            : filtered_law(edge, temperature, top_k, top_p, min_p);
     if (lane < kCandidates) q[lane] = probability;
     if (couple == kCoupledFull) {
         const int selected = coupled_full_rank(edge, temperature, lane < kCandidates, token, seed, position + 1);
@@ -127,8 +180,11 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
         const float previous = __shfl_up_sync(kFullWarpMask, cumulative, offset);
         if (lane >= offset) cumulative += previous;
     }
-    const unsigned hits = __ballot_sync(kFullWarpMask, lane < kCandidates && uniform < cumulative);
-    return hits ? __ffs(hits) - 1 : kCandidates - 1;
+    const unsigned open = __ballot_sync(kFullWarpMask, lane < kCandidates && probability > 0.0F);
+    const unsigned hits =
+        __ballot_sync(kFullWarpMask, lane < kCandidates && probability > 0.0F && uniform < cumulative);
+    if (hits) return __ffs(hits) - 1;
+    return open ? 31 - __clz(open) : 0;
 }
 
 // Lane 0 writes the temperature-1 softmax over the 16 edges at `selected` (a warp-wide call).
@@ -182,6 +238,9 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         shared.seed          = a.configs[batch].seed;
         shared.couple        = couple_mode(a.configs[batch], a.couple_draws);
         shared.temperature   = proposal_temperature(a.configs[batch].temperature, a.draft_temp_cap, shared.couple);
+        shared.top_k         = a.configs[batch].top_k;
+        shared.top_p         = a.configs[batch].top_p;
+        shared.min_p         = a.configs[batch].min_p;
     }
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
@@ -190,8 +249,9 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         if (warp == 0) {
             const float edge   = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
             const int token    = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
-            const int selected = draw_rank(edge, shared.temperature, shared.seed, shared.base_position, step,
-                                           a.q + column * kCandidates, shared.couple, token);
+            const int selected = draw_rank(edge, shared.temperature, shared.top_k, shared.top_p, shared.min_p,
+                                           shared.seed, shared.base_position, step, a.q + column * kCandidates,
+                                           shared.couple, token);
             if (a.confidence != nullptr) { write_confidence(edge, selected, a.confidence + column); }
             if (lane == 0) {
                 shared.predecessor = a.ids[column * kCandidates + selected];
@@ -222,6 +282,9 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
     const auto seed         = a.configs[batch].seed;
     const int couple        = couple_mode(a.configs[batch], a.couple_draws);
     const float temperature = proposal_temperature(a.configs[batch].temperature, a.draft_temp_cap, couple);
+    const int top_k         = a.configs[batch].top_k;
+    const float top_p       = a.configs[batch].top_p;
+    const float min_p       = a.configs[batch].min_p;
     const int position      = a.positions[batch];
     int predecessor_rank    = 0;
 #pragma unroll 1
@@ -234,7 +297,8 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
                         lane]
                 : -CUDART_INF_F;
         const int token = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
-        int selected = draw_rank(edge, temperature, seed, position, step, a.q + column * kCandidates, couple, token);
+        int selected = draw_rank(edge, temperature, top_k, top_p, min_p, seed, position, step,
+                                 a.q + column * kCandidates, couple, token);
         if (a.confidence != nullptr) { write_confidence(edge, selected, a.confidence + column); }
         predecessor_rank = selected;
         if (lane == 0) a.drafts[column] = a.ids[column * kCandidates + selected];
@@ -265,26 +329,27 @@ __device__ void publish_tree_row(const TreeArgs& a, int row, int nodes, bool tre
                                  std::uint32_t sampled = 0U);
 
 // The law a node's children are drawn from and scored by, one candidate rank per lane: the
-// proposal q at the row's temperature (bit-identical to draw_rank's) for sampled rows, and the
-// temperature-1 softmax of the edges for greedy rows, which only use it to rank branches.
-__device__ __forceinline__ float child_law(float edge, float temperature) {
-    const int lane          = threadIdx.x & 31;
-    const float scale       = temperature > 0.0F ? temperature : 1.0F;
-    const float maximum     = warp_max(edge);
-    const float weight      = lane < kCandidates ? __expf((edge - maximum) / scale) : 0.0F;
-    const float probability = weight / warp_sum(weight);
-    return lane < kCandidates ? probability : 0.0F;
+// filtered proposal q at the row's temperature/top_k/top_p/min_p (bit-identical to draw_rank's)
+// for sampled rows, and the unfiltered temperature-1 softmax of the edges for greedy rows, which
+// only use it to rank branches.
+__device__ __forceinline__ float child_law(float edge, float temperature, int top_k = 0,
+                                           float top_p = 1.0F, float min_p = 0.0F) {
+    if (temperature > 0.0F) { return filtered_law(edge, temperature, top_k, top_p, min_p); }
+    return filtered_law(edge, 1.0F, 0, 1.0F, 0.0F);
 }
 
 // Expected law value of a node's next child given the ranks its earlier children took: the
-// next draw is the best untaken rank for greedy rows and a without-replacement draw from the
-// untaken law for sampled rows. The expectation depends only on earlier draws, so choosing to
-// add that child never depends on the child itself.
-__device__ __forceinline__ float next_child_expectation(float law, unsigned taken, bool greedy) {
+// next draw is the best untaken rank for greedy/transport rows (requiring positive law mass for
+// sampled transport rows so pruned zero-probability candidates are never expanded) and a
+// without-replacement draw from the untaken law for sampled rows. The expectation depends only
+// on earlier draws, so choosing to add that child never depends on the child itself.
+__device__ __forceinline__ float next_child_expectation(float law, unsigned taken, bool greedy,
+                                                        bool allow_zero = true) {
     const int lane       = threadIdx.x & 31;
     const bool available = lane < kCandidates && ((taken >> lane) & 1U) == 0U;
     if (greedy) {
         const float best = warp_max(available ? law : -CUDART_INF_F);
+        if (!allow_zero && !(best > 0.0F)) return -CUDART_INF_F;
         return best > -CUDART_INF_F ? best : -CUDART_INF_F;
     }
     const float mass = warp_sum(available ? law : 0.0F);
@@ -387,6 +452,9 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
     const auto seed           = a.configs[row].seed;
     const float req_temp      = a.configs[row].temperature;
     const bool greedy         = !(req_temp > 0.0F);
+    const int top_k           = a.configs[row].top_k;
+    const float top_p         = a.configs[row].top_p;
+    const float min_p         = a.configs[row].min_p;
     const int position        = a.positions[row];
     const bool tree_row       = a.extents[row] == drafts;
     // A coupled row (gumbel_max) is verified by equality with the target's own draw, so it builds no
@@ -422,14 +490,15 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
     for (int step = 0; step < k; ++step) {
         const int column = step + 1, from = step;
         const float edge = lattice_edge(step, rank[from]);
-        const float p    = child_law(edge, temperature);
+        const float p    = child_law(edge, temperature, top_k, top_p, min_p);
         if (lane < kCandidates) law[from][lane] = p;
         int selected = 0;
         if (transport) {
             selected = draw_untaken(edge, p, 0U, true, seed, position + step, 0U); // published below
         } else {
             const int token = lane < kCandidates ? a.ids[(row * k + step) * kCandidates + lane] : 0;
-            selected = draw_rank(edge, temperature, seed, position, step, a.q + (q_base + column - 1) * kCandidates,
+            selected = draw_rank(edge, temperature, top_k, top_p, min_p, seed, position, step,
+                                 a.q + (q_base + column - 1) * kCandidates,
                                  couple ? kCoupledGumbel : kUncoupled, token);
             publish_column(column, step, selected, nullptr);
         }
@@ -454,7 +523,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
 #pragma unroll 1
         for (int v = 0; v < k; ++v) {
             const float e = next_child_expectation(lane < kCandidates ? law[v][lane] : 0.0F, taken[v],
-                                                   shape_greedy);
+                                                   shape_greedy, greedy);
             if (lane == v) priority = e > -CUDART_INF_F ? score[v] * e : -CUDART_INF_F;
         }
         int leaves = 1;
@@ -502,15 +571,15 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
             __syncwarp();
             leaves = __shfl_sync(kFullWarpMask, leaves, 0);
             // The parent's next child, then the new column's first child.
-            const float again = next_child_expectation(p, taken[from], shape_greedy);
+            const float again = next_child_expectation(p, taken[from], shape_greedy, greedy);
             if (lane == from)
                 priority = again > -CUDART_INF_F ? score[from] * again : -CUDART_INF_F;
             float first = -CUDART_INF_F;
             if (depth[column] < k) {
                 const float child_edge = lattice_edge(depth[column], selected);
-                const float c          = child_law(child_edge, temperature);
+                const float c          = child_law(child_edge, temperature, top_k, top_p, min_p);
                 if (lane < kCandidates) law[column][lane] = c;
-                const float e = next_child_expectation(c, 0U, shape_greedy);
+                const float e = next_child_expectation(c, 0U, shape_greedy, greedy);
                 first         = e > -CUDART_INF_F ? score[column] * e : -CUDART_INF_F;
             }
             if (lane == column) priority = first;
@@ -530,7 +599,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
             if (children[v] == 0) continue; // uniform: shared
             const int step   = depth[v];
             const float edge = lattice_edge(step, rank[v]);
-            const float p    = child_law(edge, temperature);
+            const float p    = child_law(edge, temperature, top_k, top_p, min_p);
             if (lane < kCandidates) law[v][lane] = p;
             __syncwarp();
             unsigned used = 0U;

@@ -26,6 +26,8 @@ struct ContextKVMaterializeLayerView {
     Weight value_weight;
     Tensor key_norm_weight;
     CyclicKVCacheLayerView cache;
+    bool apply_rope = true;
+    bool cyclic     = true;
 };
 
 /**
@@ -63,18 +65,20 @@ struct ContextKVMaterializeExecutionEnvelope {
  *   k[j+64]  = n[j+64] * cos(angle(j)) + n[j]    * sin(angle(j))
  *
  * K is stored as BF16 and V as FP16_RNE from represented BF16 v_raw at absolute position
- * positions[i,b] modulo 2048 in lane state_slots[b]. Columns i>=counts[b] have no state effect.
- * Existing cache values outside the addressed rows and all read-only inputs are unchanged. The Op
- * emits no raw K/V and owns no logical frontier, commit, rollback, request identity, or persistent
- * allocation.
+ * positions[i,b] modulo cache.capacity when layer.cyclic is true, or directly at slot
+ * positions[i,b] when layer.cyclic is false, in lane state_slots[b]. Columns i>=counts[b] have no
+ * state effect. Existing cache values outside the addressed rows and all read-only inputs are
+ * unchanged. The Op emits no raw K/V and owns no logical frontier, commit, rollback, request
+ * identity, or persistent allocation.
  *
  * The caller guarantees min_count <= counts[b] <= max_count <= W, sequential nonnegative live
- * positions, in-range state slots for live rows, and disjoint live destinations. Each selected
- * lane's old live interval ends immediately before positions[0,b], and advancing it by counts[b]
- * makes every overwritten ring slot dead. Inputs, weights, live workspace, and all cache planes are
- * mutually non-overlapping. Raw K has no semantic storage cast. Reduction association, projection
- * staging precision, and intermediate arithmetic are implementation details. The Op is safe for
- * CUDA Graph capture and replay over the complete envelope.
+ * positions (with positions[i,b] < cache.capacity for every layer where layer.cyclic is false),
+ * in-range state slots for live rows, and disjoint live destinations. Each selected lane's old
+ * live interval ends immediately before positions[0,b], and for cyclic layers advancing it by
+ * counts[b] makes every overwritten ring slot dead. Inputs, weights, live workspace, and all cache
+ * planes are mutually non-overlapping. Raw K has no semantic storage cast. Reduction association,
+ * projection staging precision, and intermediate arithmetic are implementation details. The Op is
+ * safe for CUDA Graph capture and replay over the complete envelope.
  */
 void context_kv_materialize(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,

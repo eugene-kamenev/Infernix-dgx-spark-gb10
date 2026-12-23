@@ -774,3 +774,45 @@ def build_model(
             )
         )
     return model
+
+
+DFLASH2_TARGET_FIELDS = ("architectures", "hidden_size", "vocab_size", "num_hidden_layers")
+
+
+def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -> Model:
+    """A companion artifact holding only a DFlash2 drafter of a NemoChonk model, loaded beside
+    any artifact of that model (``--draft-model``). ``base`` supplies the target's ``params.json``
+    and Tekken tokenizer (no weights are read from it); the drafter reuses the target's token
+    embedding and output head, so the companion declares its Use of ``text/output_head`` and
+    records the target identity the loader checks (``target_config``)."""
+    from .nemochonk_tokenizer import tokenizer_resources
+    from .qwen3_5 import _Builder, draft_config
+    from .resources import token_domain
+
+    params = load_params(base.root)
+    target = text_config(params)
+    config = draft_config(draft.config, target, "dflash2")
+    config["target_config"] = {key: target[key] for key in DFLASH2_TARGET_FIELDS}
+    tokenizer_files = tokenizer_resources(base.root)
+    token_count, special_token_ids = token_domain(
+        json.loads(tokenizer_files["tokenizer.json"]),
+        json.loads(tokenizer_files["tokenizer_config.json"]),
+        int(target["vocab_size"]),
+    )
+    if config["dflash_config"]["selector_top_k"] > token_count:
+        raise ValueError("DFlash2 selector_top_k exceeds public token domain")
+    model = Model(
+        {"dflash2": {"config": config, "target": "text"}},
+        token_count=token_count,
+        special_token_ids=special_token_ids,
+        target=target,
+        external_uses=(("text/output_head", "dflash2/final_hidden"),),
+    )
+
+    class _NemoChonkDraftBuilder(_Builder):
+        def validate_source(self, selected, original, name):
+            if selected is not original:
+                raise ValueError(f"{name}: NemoChonk DFlash2 converts from its single draft source")
+
+    _NemoChonkDraftBuilder(model).draft(draft, config, target, "dflash2")
+    return model

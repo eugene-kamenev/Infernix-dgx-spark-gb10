@@ -24,6 +24,8 @@ void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
     // so pdl::enter() triggers recurrent_batch_update_kernel immediately, with exact Preload=8 (no wasted regs).
     if (weight.n <= 96 && weight.k <= 8 * 32 * 8) {
         launch_bf16_skinny_gemv<Tokens, 4, 1, 8>(x, weight, out, stream);
+    } else if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * 12) {
+        launch_bf16_skinny_gemv<Tokens, 2, 1, 12>(x, weight, out, stream);
     } else if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreload) {
         launch_bf16_skinny_gemv<Tokens, 2, 1, kSkinnySmallNPreload>(x, weight, out, stream);
     } else {
@@ -51,6 +53,22 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
     const std::int32_t N = weight.n;
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
+    // Fast multi-chunk skinny GEMV for small-N unaligned projections (e.g., NemoChonk GDP control
+    // [24, 3072], [72, 3072] and indexer [16, 3072] at T = 9..64) that cannot hit N%32==0 MMA and
+    // would otherwise stall on 1-3 CTAs of bf16_general_tc_gemm_kernel.
+    if (N > 0 && N <= kSkinnySmallNRows && T <= 64 && K > 0 && (K % 8) == 0 &&
+        ((N % 32) != 0 || (K % 128) != 0) &&
+        reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
+        reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) {
+        if (N <= 96 && K <= 8 * 32 * 8) {
+            launch_bf16_skinny_gemv_tiled<4, 1, 8>(x, weight, out, stream);
+        } else if (K <= 8 * 32 * 12) {
+            launch_bf16_skinny_gemv_tiled<2, 1, 12>(x, weight, out, stream);
+        } else {
+            launch_bf16_skinny_gemv_tiled<4, 1, 0>(x, weight, out, stream);
+        }
+        return;
+    }
     // Route aligned BF16 and FP32 runtime shapes onto Tensor Core MMA instead of the SIMT fallback.
     // Sharing the same MMA kernel for BF16 and FP32 outputs guarantees bit-exact rounding parity
     // (f32_to_bf16(fp32_out) == bf16_out) for vocabulary heads at T > 8.

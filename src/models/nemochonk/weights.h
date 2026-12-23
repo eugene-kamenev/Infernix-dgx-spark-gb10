@@ -118,11 +118,31 @@ struct VisionWeights {
     WeightId adapter_out; // [hidden, hidden]
 };
 
+struct DFlash2LayerWeights {
+    WeightId input_norm, post_attention_norm;
+    WeightId query, key, value;
+    WeightId context_key, context_value;
+    WeightId query_norm, key_norm;
+    WeightId output;
+    WeightId gate, up, down;
+    WeightId attention_base, attention_projection;
+    WeightId mlp_base, mlp_projection;
+};
+
+struct DFlash2Weights {
+    WeightId feature_projection;
+    WeightId context_norm, final_norm;
+    std::vector<DFlash2LayerWeights> layers;
+    WeightId selector_hidden;
+    WeightId predecessor_codebook, successor_codebook;
+};
+
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm, wide_residual_readout;
     std::vector<BlockWeights> layers;
     std::optional<MtpWeights> mtp;
     std::optional<VisionWeights> vision;
+    std::optional<DFlash2Weights> dflash2;
 };
 
 } // namespace infernix::models::nemochonk

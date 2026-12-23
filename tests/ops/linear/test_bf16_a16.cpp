@@ -631,14 +631,15 @@ int run_new_bf16_geometry(const Geometry& shape) {
 }
 
 // NemoChonk non-32-aligned BF16 projections (w_decay N=24, w_beta N=72, weights_proj N=4; K=3072)
-// routed onto bf16_general_tc_gemm_kernel at T > 8, checked against FP64 for both BF16 & FP32 out.
+// routed onto bf16_skinny_gemv_tiled_kernel (T=9..64) and bf16_general_tc_gemm_kernel (T>64),
+// checked against FP64 for both BF16 & FP32 out.
 int run_bf16_general_tc_non32() {
     int failures = 0;
     constexpr std::int32_t kK = 3072;
-    for (const std::int32_t n : {4, 24, 72}) {
+    for (const std::int32_t n : {4, 16, 24, 72}) {
         DeviceWeight dw(make_patterned(n, kK, static_cast<std::uint32_t>(700 + n)));
         const HostWeight& host = dw.host;
-        for (const std::int32_t tokens : {64, 131}) {
+        for (const std::int32_t tokens : {9, 12, 16, 64, 131}) {
             std::vector<std::uint16_t> act_bits = make_activation_bits(kK, tokens);
             std::vector<float> act              = materialize(act_bits);
             DeviceBuffer d_x                    = to_device(act_bits);

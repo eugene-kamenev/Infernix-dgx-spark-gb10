@@ -12,7 +12,14 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
                           std::int32_t start_position, Tensor& out, float scale,
                           cudaStream_t stream, WorkspaceArena* workspace,
                           const Tensor* k_scales = nullptr, const Tensor* v_scales = nullptr,
-                          bool batch_split_attention = false);
+                          bool batch_split_attention = false,
+                          const std::int32_t* tree_masks = nullptr);
+void dsa_mask_indexer_scores_tree_launch(Tensor& scores, const std::int32_t* tree_masks,
+                                         std::int32_t start_position, cudaStream_t stream);
+void dsa_compact_tree_kv_launch(std::int32_t layers, const DsaCompactTreeTargets& targets,
+                                std::int32_t start_position, std::int32_t kd, std::int32_t id,
+                                bool fp8_kv, bool fp8_ik, const std::int32_t* accepted_path,
+                                std::int32_t kept, cudaStream_t stream);
 void dsa_quantize_fp8_rows_launch(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,
                                   cudaStream_t stream);
 void dsa_append_kvi_fused_launch(const Tensor& k_bf16, const Tensor& v_bf16,

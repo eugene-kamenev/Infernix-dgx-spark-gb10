@@ -2,6 +2,7 @@
 
 // infernix::ops - Native V=64, K=128 Gated DeltaProduct (GDP) kernels.
 
+#include "infernix/ops/speculative_tree.h"
 #include "ops/common/mma.cuh"
 
 #include <cuda_bf16.h>
@@ -281,6 +282,158 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+// Batched multi-lane (`blockIdx.z = b`) form of gdp_commit_multilayer_kernel.
+template <int kH, typename StateT = float>
+__global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
+    gdp_commit_multilayer_batch_kernel(GdpSsmCommitBatchDesc desc, std::int32_t heads,
+                                       std::int32_t v_dim, std::int32_t window_stride) {
+    const std::int32_t b    = static_cast<std::int32_t>(blockIdx.z);
+    const std::int32_t kept = desc.kept[b];
+    if (kept <= 0) return;
+    const std::int32_t layer     = static_cast<std::int32_t>(blockIdx.y);
+    StateT* ssm                  = reinterpret_cast<StateT*>(desc.ssm_ptrs[b][layer]);
+    const std::int64_t layer_t   = static_cast<std::int64_t>(layer) * window_stride;
+    const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
+    const auto* k_norm_rec       = static_cast<const float*>(desc.k_norm_rec[b]);
+    const auto* v_rec            = static_cast<const __nv_bfloat16*>(desc.v_rec[b]);
+    const auto* decay_rec        = static_cast<const float*>(desc.decay_rec[b]);
+    const auto* beta_rec         = static_cast<const float*>(desc.beta_rec[b]);
+    gdp_scan_warp<kH, StateT>(nullptr,
+                              k_norm_rec + layer_t * kh_stride * gdp_scan_detail::kKeyDim,
+                              v_rec + layer_t * kh_stride * v_dim,
+                              decay_rec + layer_t * heads,
+                              beta_rec + layer_t * kh_stride,
+                              ssm, ssm, nullptr, heads, v_dim, kept, 0.0F);
+}
+
+// Batched multi-lane (`blockIdx.z = b`) form of gdp_conv_commit_multilayer_kernel.
+__global__ void __launch_bounds__(256)
+    gdp_conv_commit_multilayer_batch_kernel(GdpConvCommitBatchDesc desc, std::int32_t width,
+                                            std::int32_t taps, std::int32_t window_stride) {
+    const std::int32_t b    = static_cast<std::int32_t>(blockIdx.z);
+    const std::int32_t kept = desc.kept[b];
+    if (kept <= 0) return;
+    const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= width) return;
+    const std::int32_t layer = static_cast<std::int32_t>(blockIdx.y);
+    __nv_bfloat16* st        = reinterpret_cast<__nv_bfloat16*>(desc.state_ptrs[b][layer]);
+    const __nv_bfloat16* src = static_cast<const __nv_bfloat16*>(desc.in_rec[b]) +
+                               static_cast<std::int64_t>(layer) * window_stride * width;
+    const std::int32_t n = taps - 1;
+    for (std::int32_t i = 0; i < n; ++i) {
+        const std::int32_t t = kept - n + i;
+        st[static_cast<std::int64_t>(i) * width + c] =
+            t >= 0 ? src[static_cast<std::int64_t>(t) * width + c]
+                   : st[static_cast<std::int64_t>(n + t) * width + c];
+    }
+}
+
+// Commit 3-tap conv state along an accepted tree path `path[0 .. kept-1]` across `layers` layers.
+__global__ void __launch_bounds__(256)
+    gdp_conv_commit_multilayer_path_kernel(const __nv_bfloat16* __restrict__ in_rec,
+                                           const std::uint64_t* __restrict__ state_ptrs,
+                                           const std::int32_t* __restrict__ path,
+                                           std::int32_t width, std::int32_t taps, std::int32_t kept,
+                                           std::int32_t window_stride) {
+    const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= width) return;
+    const std::int32_t layer = static_cast<std::int32_t>(blockIdx.y);
+    __nv_bfloat16* st        = reinterpret_cast<__nv_bfloat16*>(state_ptrs[layer]);
+    const __nv_bfloat16* src = in_rec + static_cast<std::int64_t>(layer) * window_stride * width;
+    const std::int32_t n     = taps - 1;
+    // Fast register-staged path for NemoChonk's 4-tap conv (n == 3).
+    if (n == 3) {
+        const __nv_bfloat16 old0 = st[c];
+        const __nv_bfloat16 old1 = st[static_cast<std::int64_t>(width) + c];
+        const __nv_bfloat16 old2 = st[static_cast<std::int64_t>(2) * width + c];
+        __nv_bfloat16 out_s[3];
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const std::int32_t step = kept - 3 + i;
+            if (step >= 0) {
+                const std::int32_t col = path[step];
+                out_s[i]               = src[static_cast<std::int64_t>(col) * width + c];
+            } else {
+                const int oi = 3 + step;
+                out_s[i]     = (oi == 0) ? old0 : ((oi == 1) ? old1 : old2);
+            }
+        }
+        st[c]                                   = out_s[0];
+        st[static_cast<std::int64_t>(width) + c]     = out_s[1];
+        st[static_cast<std::int64_t>(2) * width + c] = out_s[2];
+        return;
+    }
+    for (std::int32_t i = 0; i < n; ++i) {
+        const std::int32_t step = kept - n + i;
+        if (step >= 0) {
+            const std::int32_t col = path[step];
+            st[static_cast<std::int64_t>(i) * width + c] =
+                src[static_cast<std::int64_t>(col) * width + c];
+        } else {
+            st[static_cast<std::int64_t>(i) * width + c] =
+                st[static_cast<std::int64_t>(n + step) * width + c];
+        }
+    }
+}
+
+// Replay accepted tree path `path[0 .. kept-1]` across all GDP layers (`blockIdx.y`) in ONE launch.
+template <int kH, typename StateT = float>
+__global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
+    gdp_commit_multilayer_path_kernel(const float* __restrict__ k_norm_rec,
+                                      const __nv_bfloat16* __restrict__ v_rec,
+                                      const float* __restrict__ decay_rec,
+                                      const float* __restrict__ beta_rec,
+                                      const std::uint64_t* __restrict__ ssm_ptrs,
+                                      const std::int32_t* __restrict__ path, std::int32_t heads,
+                                      std::int32_t v_dim, std::int32_t kept,
+                                      std::int32_t window_stride) {
+    const std::int32_t warp = static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
+    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * gdp_scan_detail::kScanWarps + warp;
+    if (row >= heads * v_dim) return;
+    const std::int32_t h     = row / v_dim;
+    const std::int32_t v_row = row % v_dim;
+    const std::int32_t layer = static_cast<std::int32_t>(blockIdx.y);
+
+    StateT* ssm = reinterpret_cast<StateT*>(ssm_ptrs[layer]);
+    const std::int64_t s_off = static_cast<std::int64_t>(row) * gdp_scan_detail::kKeyDim + lane * 4;
+    const float4 sv          = gdp_scan_detail::load_state4(ssm + s_off);
+    float s0 = sv.x, s1 = sv.y, s2 = sv.z, s3 = sv.w;
+
+    const std::int64_t layer_t   = static_cast<std::int64_t>(layer) * window_stride;
+    const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
+    const float* k_base          = k_norm_rec + layer_t * kh_stride * gdp_scan_detail::kKeyDim;
+    const __nv_bfloat16* v_base  = v_rec + layer_t * kh_stride * v_dim;
+    const float* d_base          = decay_rec + layer_t * heads;
+    const float* b_base          = beta_rec + layer_t * kh_stride;
+
+    for (std::int32_t step = 0; step < kept; ++step) {
+        const std::int32_t t = path[step];
+        if (t < 0 || t >= window_stride) break;
+        const float d = d_base[static_cast<std::int64_t>(t) * heads + h];
+        s0 *= d;
+        s1 *= d;
+        s2 *= d;
+        s3 *= d;
+#pragma unroll
+        for (int j = 0; j < kH; ++j) {
+            const std::int64_t hv = static_cast<std::int64_t>(t) * kh_stride + h * kH + j;
+            const float4 kv       = *reinterpret_cast<const float4*>(
+                k_base + hv * gdp_scan_detail::kKeyDim + lane * 4);
+            const float bt    = b_base[hv];
+            const float vt    = __bfloat162float(v_base[hv * v_dim + v_row]);
+            float dot         = fmaf(s0, kv.x, fmaf(s1, kv.y, fmaf(s2, kv.z, s3 * kv.w)));
+            dot               = gdp_scan_detail::warp_sum(dot);
+            const float delta = bt * (vt - dot);
+            s0                = fmaf(delta, kv.x, s0);
+            s1                = fmaf(delta, kv.y, s1);
+            s2                = fmaf(delta, kv.z, s2);
+            s3                = fmaf(delta, kv.w, s3);
+        }
+    }
+    gdp_scan_detail::store_state4(ssm + s_off, make_float4(s0, s1, s2, s3));
+}
+
 // SMEM-chunked 2-v_row/warp GDP prefill scan for V_dim % 16 == 0.
 // Stages C=8 tokens of q_norm/k_norm/v/decay/beta in SMEM (~17 KiB), cutting global q/k reads
 // by 16x vs gdp_scan_native_kernel while keeping exact FP32 recurrence state.
@@ -437,6 +590,132 @@ __global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
                               ssm_in, ssm_out,
                               out != nullptr ? (out + t_base * heads * v_dim) : nullptr,
                               heads, v_dim, tokens_per_lane, q_scale);
+}
+
+// Tree-structured batched multi-lane GDP scan (`tokens_per_lane <= 16`, 4 warps/CTA = 128 threads).
+// Assigns compact SMEM checkpoint slots ONLY to nodes whose state will be reloaded later by a
+// non-contiguous child (`p != t - 1`), skipping all leaf & chain-only stores. For `nodes <= 8`,
+// `kTreeWarps=8, kMaxCkpts=6` uses 24 KiB SMEM (4 CTAs/SM = 32 warps/SM = 67% occ on GB10, 2x
+// higher occupancy than the 16-node `<4, 12>` path).
+template <int kH, typename StateT = float, int kTreeWarps = 4, int kMaxCkpts = 12>
+__global__ void __launch_bounds__(kTreeWarps * 32, (kMaxCkpts <= 5) ? 4 : 3)
+    gdp_scan_batched_lanes_tree_kernel(const float* __restrict__ q_norm,
+                                       const float* __restrict__ k_norm,
+                                       const __nv_bfloat16* __restrict__ v,
+                                       const float* __restrict__ decay,
+                                       const float* __restrict__ beta,
+                                       const std::uint64_t* __restrict__ ssm_in_ptrs,
+                                       __nv_bfloat16* __restrict__ out,
+                                       const SpeculativeTreeRow* __restrict__ tree_rows,
+                                       std::int32_t heads, std::int32_t v_dim,
+                                       std::int32_t tokens_per_lane, float q_scale) {
+    __shared__ float4 s_ckpt[kMaxCkpts][kTreeWarps][32];
+    __shared__ std::int8_t s_parent[16];
+    __shared__ std::int8_t s_slot[16];
+    __shared__ std::int8_t s_last_use[16];
+
+    const std::int32_t tid      = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp     = tid >> 5;
+    const std::int32_t lane     = tid & 31;
+    const std::int32_t row      = static_cast<std::int32_t>(blockIdx.x) * kTreeWarps + warp;
+    const std::int32_t lane_idx = static_cast<std::int32_t>(blockIdx.y);
+    const SpeculativeTreeRow& tr = tree_rows[lane_idx];
+    const std::int32_t nodes     = min(tokens_per_lane, max(1, tr.nodes));
+
+    if (tid == 0) {
+        for (int t = 0; t < 16; ++t) {
+            s_parent[t]   = (t == 0) ? static_cast<std::int8_t>(-1)
+                                     : (t < nodes ? tr.parent[t] : static_cast<std::int8_t>(-1));
+            s_slot[t]     = static_cast<std::int8_t>(-1);
+            s_last_use[t] = static_cast<std::int8_t>(-1);
+        }
+        for (int t = 1; t < nodes; ++t) {
+            const int p = static_cast<int>(s_parent[t]);
+            if (p >= 0 && p != t - 1) { s_last_use[p] = static_cast<std::int8_t>(t); }
+        }
+        // Liveness-based slot reuse: any rooted tree of N nodes in any topological order (DFS,
+        // BFS, or arbitrary) has at most floor(N / 2) simultaneously live parents, since each
+        // live parent < t has at least one distinct child >= t.
+        unsigned free_mask = (1U << kMaxCkpts) - 1U;
+        for (int t = 0; t < nodes; ++t) {
+            const int p = static_cast<int>(s_parent[t]);
+            if (p >= 0 && static_cast<int>(s_last_use[p]) == t && s_slot[p] >= 0) {
+                free_mask |= (1U << s_slot[p]);
+            }
+            if (s_last_use[t] >= 0) {
+                const int sl = __ffs(static_cast<int>(free_mask)) - 1;
+                if (sl >= 0 && sl < kMaxCkpts) {
+                    s_slot[t] = static_cast<std::int8_t>(sl);
+                    free_mask &= ~(1U << sl);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (row >= heads * v_dim) return;
+
+    const std::int32_t h         = row / v_dim;
+    const std::int32_t v_row     = row % v_dim;
+    const std::int64_t t_base    = static_cast<std::int64_t>(lane_idx) * tokens_per_lane;
+    const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
+
+    const StateT* ssm_in     = reinterpret_cast<const StateT*>(ssm_in_ptrs[lane_idx]);
+    const std::int64_t s_off = static_cast<std::int64_t>(row) * gdp_scan_detail::kKeyDim + lane * 4;
+    const float4 sv_init     = gdp_scan_detail::load_state4(ssm_in + s_off);
+    float s0 = sv_init.x, s1 = sv_init.y, s2 = sv_init.z, s3 = sv_init.w;
+    std::int32_t prev_node = -1;
+
+    const float* q_base         = q_norm + t_base * heads * gdp_scan_detail::kKeyDim;
+    const float* k_base         = k_norm + t_base * kh_stride * gdp_scan_detail::kKeyDim;
+    const __nv_bfloat16* v_base = v + t_base * kh_stride * v_dim;
+    const float* d_base         = decay + t_base * heads;
+    const float* b_base         = beta + t_base * kh_stride;
+    __nv_bfloat16* o_base       = out != nullptr ? (out + t_base * heads * v_dim) : nullptr;
+
+    for (std::int32_t t = 0; t < nodes; ++t) {
+        const std::int32_t p = static_cast<std::int32_t>(s_parent[t]);
+        if (p != prev_node) {
+            const int sl    = (p >= 0) ? static_cast<int>(s_slot[p]) : -1;
+            const float4 sv = (sl >= 0) ? s_ckpt[sl][warp][lane] : sv_init;
+            s0              = sv.x;
+            s1              = sv.y;
+            s2              = sv.z;
+            s3              = sv.w;
+        }
+        const float d = d_base[static_cast<std::int64_t>(t) * heads + h];
+        s0 *= d;
+        s1 *= d;
+        s2 *= d;
+        s3 *= d;
+#pragma unroll
+        for (int j = 0; j < kH; ++j) {
+            const std::int64_t hv = static_cast<std::int64_t>(t) * kh_stride + h * kH + j;
+            const float4 kv       = *reinterpret_cast<const float4*>(
+                k_base + hv * gdp_scan_detail::kKeyDim + lane * 4);
+            const float bt    = b_base[hv];
+            const float vt    = __bfloat162float(v_base[hv * v_dim + v_row]);
+            float dot         = fmaf(s0, kv.x, fmaf(s1, kv.y, fmaf(s2, kv.z, s3 * kv.w)));
+            dot               = gdp_scan_detail::warp_sum(dot);
+            const float delta = bt * (vt - dot);
+            s0                = fmaf(delta, kv.x, s0);
+            s1                = fmaf(delta, kv.y, s1);
+            s2                = fmaf(delta, kv.z, s2);
+            s3                = fmaf(delta, kv.w, s3);
+        }
+        if (o_base != nullptr) {
+            const std::int64_t qh = static_cast<std::int64_t>(t) * heads + h;
+            const float4 qv       = *reinterpret_cast<const float4*>(
+                q_base + qh * gdp_scan_detail::kKeyDim + lane * 4);
+            float od = fmaf(s0, qv.x, fmaf(s1, qv.y, fmaf(s2, qv.z, s3 * qv.w)));
+            od       = gdp_scan_detail::warp_sum(od);
+            if (lane == 0) {
+                o_base[qh * v_dim + v_row] = __float2bfloat16_rn(od * q_scale);
+            }
+        }
+        const int my_sl = static_cast<int>(s_slot[t]);
+        if (my_sl >= 0) { s_ckpt[my_sl][warp][lane] = make_float4(s0, s1, s2, s3); }
+        prev_node = t;
+    }
 }
 
 // Batched multi-lane 4-tap depthwise causal conv1d + SiLU (`weight` [width, 4], `state` [width, 3]).
@@ -670,6 +949,159 @@ __global__ void __launch_bounds__(256)
         *reinterpret_cast<uint2*>(st + ch)         = s0;
         *reinterpret_cast<uint2*>(st + W + ch)     = s1;
         *reinterpret_cast<uint2*>(st + 2 * W + ch) = s2;
+    }
+}
+
+// Tree-structured form of gdp_conv_prepare_batched_lanes_kernel: chases 3 parent hops via
+// `tree_rows[b].parent` into `raw` / committed `st[0..2]` (exact for depth 0, 1, 2, >= 3).
+// 2 warps/CTA (64 threads, 66 CTAs for NemoChonk across all 48 GB10 SMs) with 8 KiB SMEM
+// caching all 16 tree positions without DRAM fallback.
+__global__ void __launch_bounds__(64, 8)
+    gdp_conv_prepare_batched_lanes_tree_kernel(
+        const __nv_bfloat16* __restrict__ q_raw, const __nv_bfloat16* __restrict__ k_raw,
+        const __nv_bfloat16* __restrict__ v_raw, const __nv_bfloat16* __restrict__ q_conv_w,
+        const __nv_bfloat16* __restrict__ k_conv_w, const __nv_bfloat16* __restrict__ v_conv_w,
+        const std::uint64_t* __restrict__ qc_ptrs, const std::uint64_t* __restrict__ kc_ptrs,
+        const std::uint64_t* __restrict__ vc_ptrs, const std::uint64_t* __restrict__ qrec_ptrs,
+        const std::uint64_t* __restrict__ krec_ptrs, const std::uint64_t* __restrict__ vrec_ptrs,
+        const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ beta_logits,
+        const __nv_bfloat16* __restrict__ a_log, const __nv_bfloat16* __restrict__ dt_bias,
+        float* __restrict__ q_norm, float* __restrict__ k_norm, __nv_bfloat16* __restrict__ vc,
+        float* __restrict__ decay, float* __restrict__ beta,
+        const SpeculativeTreeRow* __restrict__ tree_rows, std::int32_t heads,
+        std::int32_t h_steps, std::int32_t v_w, std::int32_t tokens_per_lane, float lower_bound,
+        bool has_lower_bound) {
+    const std::int32_t tid    = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp   = tid >> 5;
+    const std::int32_t lane   = tid & 31;
+    const std::int32_t w_idx  = static_cast<std::int32_t>(blockIdx.x) * 2 + warp;
+    const std::int32_t b      = static_cast<std::int32_t>(blockIdx.y);
+    const std::int64_t tok0   = static_cast<std::int64_t>(b) * tokens_per_lane;
+    const std::int32_t n_qk   = heads * (1 + h_steps);
+    const std::int32_t v_vecs = (v_w + 127) >> 7;
+
+    __shared__ uint2 s_hist[16][2][32];
+    __shared__ std::int8_t s_par[16];
+    const SpeculativeTreeRow& tr = tree_rows[b];
+    const std::int32_t nodes     = min(tokens_per_lane, max(1, tr.nodes));
+    if (tid < 16) {
+        s_par[tid] = (tid > 0 && tid < nodes) ? tr.parent[tid] : static_cast<std::int8_t>(-1);
+    }
+    __syncthreads();
+    if (w_idx >= n_qk + v_vecs) return;
+
+    if (w_idx < n_qk) {
+        const bool is_q          = (w_idx < heads);
+        const std::int32_t vec   = is_q ? w_idx : (w_idx - heads);
+        const std::int64_t W     = static_cast<std::int64_t>(is_q ? heads : (heads * h_steps)) * 128;
+        const std::int64_t ch    = static_cast<std::int64_t>(vec) * 128 + lane * 4;
+        const __nv_bfloat16* raw = is_q ? q_raw : k_raw;
+        const __nv_bfloat16* cw  = is_q ? q_conv_w : k_conv_w;
+        const __nv_bfloat16* st  = reinterpret_cast<const __nv_bfloat16*>(is_q ? qc_ptrs[b] : kc_ptrs[b]);
+        const std::uint64_t* rps = is_q ? qrec_ptrs : krec_ptrs;
+        __nv_bfloat16* rec       = rps != nullptr ? reinterpret_cast<__nv_bfloat16*>(rps[b]) : nullptr;
+        float* dst_norm          = is_q ? q_norm : k_norm;
+
+        const uint2 w0  = *reinterpret_cast<const uint2*>(cw + ch);
+        const uint2 w1  = *reinterpret_cast<const uint2*>(cw + W + ch);
+        const uint2 w2  = *reinterpret_cast<const uint2*>(cw + 2 * W + ch);
+        const uint2 w3  = *reinterpret_cast<const uint2*>(cw + 3 * W + ch);
+        const uint2 st0 = *reinterpret_cast<const uint2*>(st + ch);
+        const uint2 st1 = *reinterpret_cast<const uint2*>(st + W + ch);
+        const uint2 st2 = *reinterpret_cast<const uint2*>(st + 2 * W + ch);
+
+        const auto fetch = [&](int p) -> uint2 {
+            if (p >= 0) {
+                return (p < 16) ? s_hist[p][warp][lane]
+                                : *reinterpret_cast<const uint2*>(raw + (tok0 + p) * W + ch);
+            }
+            if (p == -1) return st2;
+            if (p == -2) return st1;
+            return st0;
+        };
+
+        for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+            const std::int64_t row = (tok0 + t) * W + ch;
+            const uint2 xt         = *reinterpret_cast<const uint2*>(raw + row);
+            if (t < 16) { s_hist[t][warp][lane] = xt; }
+            if (rec != nullptr) {
+                *reinterpret_cast<uint2*>(rec + static_cast<std::int64_t>(t) * W + ch) = xt;
+            }
+            const int p1 = (t > 0 && t < nodes) ? static_cast<int>(s_par[t]) : -1;
+            const int p2 = (p1 >= 0) ? static_cast<int>(s_par[p1]) : (p1 - 1);
+            const int p3 = (p2 >= 0) ? static_cast<int>(s_par[p2]) : (p2 - 1);
+            const uint2 y_raw = gdp_conv_detail::silu_conv4_bf16x4(
+                fetch(p3), fetch(p2), fetch(p1), xt, w0, w1, w2, w3);
+            const auto* yb  = reinterpret_cast<const __nv_bfloat162*>(&y_raw);
+            const float2 f0 = __bfloat1622float2(yb[0]);
+            const float2 f1 = __bfloat1622float2(yb[1]);
+            const float ss =
+                gdp_scan_detail::warp_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+            const float inv = rsqrtf(ss + gdp_scan_detail::kL2Eps);
+            *reinterpret_cast<float4*>(dst_norm + row) =
+                make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+        }
+        if (w_idx == 0) {
+            for (std::int32_t i = lane; i < heads; i += 32) {
+                const float neg_exp_a = -expf(__bfloat162float(a_log[i]));
+                const float dtb       = __bfloat162float(dt_bias[i]);
+                for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+                    const std::int64_t idx = (tok0 + t) * heads + i;
+                    const float x          = __bfloat162float(a[idx]) + dtb;
+                    float g                = neg_exp_a * gdp_scan_detail::softplusf(x);
+                    if (has_lower_bound && g < lower_bound) { g = lower_bound; }
+                    decay[idx] = expf(g);
+                }
+            }
+        } else if (w_idx == 1) {
+            const std::int32_t n_beta = heads * h_steps;
+            for (std::int32_t i = lane; i < n_beta; i += 32) {
+                for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+                    const std::int64_t idx = (tok0 + t) * n_beta + i;
+                    const float x          = __bfloat162float(beta_logits[idx]);
+                    beta[idx]              = 1.0F / (1.0F + expf(-x));
+                }
+            }
+        }
+        return;
+    }
+
+    // V conv1d + SiLU -> vc.
+    const std::int64_t W  = static_cast<std::int64_t>(v_w);
+    const std::int64_t ch = static_cast<std::int64_t>(w_idx - n_qk) * 128 + lane * 4;
+    if (ch >= W) return;
+    const __nv_bfloat16* st = reinterpret_cast<const __nv_bfloat16*>(vc_ptrs[b]);
+    __nv_bfloat16* rec      = vrec_ptrs != nullptr ? reinterpret_cast<__nv_bfloat16*>(vrec_ptrs[b]) : nullptr;
+    const uint2 w0          = *reinterpret_cast<const uint2*>(v_conv_w + ch);
+    const uint2 w1          = *reinterpret_cast<const uint2*>(v_conv_w + W + ch);
+    const uint2 w2          = *reinterpret_cast<const uint2*>(v_conv_w + 2 * W + ch);
+    const uint2 w3          = *reinterpret_cast<const uint2*>(v_conv_w + 3 * W + ch);
+    const uint2 st0         = *reinterpret_cast<const uint2*>(st + ch);
+    const uint2 st1         = *reinterpret_cast<const uint2*>(st + W + ch);
+    const uint2 st2         = *reinterpret_cast<const uint2*>(st + 2 * W + ch);
+
+    const auto fetch = [&](int p) -> uint2 {
+        if (p >= 0) {
+            return (p < 16) ? s_hist[p][warp][lane]
+                            : *reinterpret_cast<const uint2*>(v_raw + (tok0 + p) * W + ch);
+        }
+        if (p == -1) return st2;
+        if (p == -2) return st1;
+        return st0;
+    };
+
+    for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+        const std::int64_t row = (tok0 + t) * W + ch;
+        const uint2 xt         = *reinterpret_cast<const uint2*>(v_raw + row);
+        if (t < 16) { s_hist[t][warp][lane] = xt; }
+        if (rec != nullptr) {
+            *reinterpret_cast<uint2*>(rec + static_cast<std::int64_t>(t) * W + ch) = xt;
+        }
+        const int p1 = (t > 0 && t < nodes) ? static_cast<int>(s_par[t]) : -1;
+        const int p2 = (p1 >= 0) ? static_cast<int>(s_par[p1]) : (p1 - 1);
+        const int p3 = (p2 >= 0) ? static_cast<int>(s_par[p2]) : (p2 - 1);
+        *reinterpret_cast<uint2*>(vc + row) = gdp_conv_detail::silu_conv4_bf16x4(
+            fetch(p3), fetch(p2), fetch(p1), xt, w0, w1, w2, w3);
     }
 }
 

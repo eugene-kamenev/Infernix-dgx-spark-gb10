@@ -1374,6 +1374,8 @@ infernix::EngineOptions to_engine_options(const ServeOptions& options) {
     engine_options.w4_weights                   = options.w4_weights;
     engine_options.embedding_host               = options.embedding_host;
     engine_options.max_concurrency              = options.max_concurrency;
+    engine_options.decode_share                 = options.decode_share.value_or(0.0);
+    engine_options.prefill_layer_steps          = options.prefill_layer_steps.value_or(0U);
     engine_options.max_pending_requests         = options.max_pending_requests;
     engine_options.pending_timeout_ms           = options.pending_timeout_ms;
     engine_options.prefill_chunk                = options.prefill_chunk;

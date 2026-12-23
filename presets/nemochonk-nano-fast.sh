@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fast GB10 serving launcher for NemoChonk-Nano-95B-A7B-Preview NVFP4 (recipes/nemochonk-nano-fastest.toml):
-# 8 lanes at 262,144 max context (512K shared block-paged prefix KV pool), 16,384-token prefill chunks,
+# 8 lanes at 262,144 max context (512K shared block-paged prefix KV pool), 20,480-token prefill chunks,
 # Pixtral + Mistral3 patch_merge vision (--vision), 1-term NVFP4 TMA A4 + MoE A4 OMMA, FP8 KV + indexer,
-# FP16 GDP, INT8 wide residual, adaptive MTP + n-gram.
+# FP16 GDP, INT8 wide residual, DFlash2 companion drafter (with automatic MTP fallback when absent).
 set -euo pipefail
 
 _presets_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,14 +11,19 @@ REPO_ROOT="$(cd "${_presets_dir}/.." && pwd)"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/models}"
 MODEL_DIR="${MODEL_DIR:-${MODELS_DIR}/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix}"
 MODEL="${MODEL:-${MODEL_DIR}/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix}"
+DRAFT_MODEL="${DRAFT_MODEL:-${MODELS_DIR}/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix}"
 BINARY="${BINARY:-${REPO_ROOT}/build-native/apps/infernix-serve}"
-RECIPE="${RECIPE:-${REPO_ROOT}/recipes/nemochonk-nano-fastest.toml}"
+DFLASH2_RECIPE="${REPO_ROOT}/recipes/nemochonk-nano-fastest.toml"
+MTP_RECIPE="${REPO_ROOT}/recipes/nemochonk-nano-mtp.toml"
+_recipe_explicit="${RECIPE:+1}"
 
 # Tuned GB10 fast-path env defaults (all env-overridable):
 export INFERNIX_PREFILL_NVFP4_A4_TERMS="${INFERNIX_PREFILL_NVFP4_A4_TERMS:-1}"
 export INFERNIX_PREFILL_MOE_MASS_CAP="${INFERNIX_PREFILL_MOE_MASS_CAP:-0.20}"
 export INFERNIX_DECODE_MOE_MASS_CAP="${INFERNIX_DECODE_MOE_MASS_CAP:-0.20}"
 export INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.15}"
+export INFERNIX_DRAFT_EXPERT_BUDGET="${INFERNIX_DRAFT_EXPERT_BUDGET:-}"
+export INFERNIX_TIERED_LM_HEAD="${INFERNIX_TIERED_LM_HEAD:-1}"
 
 if [[ ! -x "${BINARY}" ]]; then
     echo "presets: missing executable ${BINARY}" >&2
@@ -33,16 +38,47 @@ if [[ ! -f "${MODEL}" ]]; then
     echo "presets: ./tools/download_models.sh --nemochonk-nano (or set MODEL=/path/to/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix)" >&2
     exit 1
 fi
+
+_spec_arg=""
+_has_draft_arg=0
+_expect_spec_val=0
+for _arg in "$@"; do
+    if [[ "${_expect_spec_val}" -eq 1 ]]; then
+        _spec_arg="${_arg}"
+        _expect_spec_val=0
+        continue
+    fi
+    case "${_arg}" in
+        --spec)          _expect_spec_val=1 ;;
+        --spec=*)        _spec_arg="${_arg#--spec=}" ;;
+        --draft-model|--draft-model=*) _has_draft_arg=1 ;;
+    esac
+done
+
+args=()
+if [[ -n "${HOST:-}" ]]; then args+=(--host "${HOST}"); fi
+if [[ -n "${PORT:-}" ]]; then args+=(--port "${PORT}"); fi
+
+if [[ -z "${_recipe_explicit}" ]]; then
+    if [[ "${_spec_arg}" == "mtp" || "${_spec_arg}" == "off" ]]; then
+        RECIPE="${MTP_RECIPE}"
+    elif [[ "${_has_draft_arg}" -eq 1 || -f "${DRAFT_MODEL}" ]]; then
+        RECIPE="${DFLASH2_RECIPE}"
+        if [[ "${_has_draft_arg}" -eq 0 ]]; then
+            args+=(--spec dflash2 --draft-model "${DRAFT_MODEL}")
+        fi
+    else
+        RECIPE="${MTP_RECIPE}"
+        echo "presets: DFlash2 drafter not found at ${DRAFT_MODEL}; falling back to MTP (${RECIPE})" >&2
+    fi
+fi
+
 if [[ ! -f "${RECIPE}" ]]; then
     echo "presets: missing recipe ${RECIPE}" >&2
     exit 1
 fi
 
 cd "${REPO_ROOT}"
-
-args=()
-if [[ -n "${HOST:-}" ]]; then args+=(--host "${HOST}"); fi
-if [[ -n "${PORT:-}" ]]; then args+=(--port "${PORT}"); fi
 
 exec "${BINARY}" "${MODEL}" \
     --config "${RECIPE}" \

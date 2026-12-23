@@ -1,0 +1,28 @@
+# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 GB10 MTP-only serving recipe:
+# 8 lanes at 262,144 max context (2,097,152 per-lane FP8 KV tokens + 524,288 shared block-paged
+# prefix KV cache pool), 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
+# Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
+# (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), lossless adaptive MTP + SuffixAutomaton n-gram.
+reasoning-effort = "high"
+reasoning-loop = "off"
+no-thinking-answer-room = true
+restore-tool-reasoning = true
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 1.0
+top-k = 0
+min-p = 0.005
+max-context = 262144
+max-concurrency = 8
+max-pending-requests = 7
+pending-timeout-ms = 60000
+kv-capacity = 524288
+kv-dtype = "fp8"
+prefill-chunk = 20480
+default-max-tokens = 65536
+decode-share = 0.0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = "auto"
+vision = true
+model-id = "nemochonk-nano"

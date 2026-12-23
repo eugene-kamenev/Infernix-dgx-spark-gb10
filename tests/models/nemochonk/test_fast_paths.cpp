@@ -118,6 +118,7 @@ int main() {
         const auto sel                     = select_fast_paths(nvfp4_screen, opts);
         check(sel.selected(FastPath::SampledMtpDrafts), "MTP selects SampledMtpDrafts");
         check(sel.selected(FastPath::BlockVerification), "MTP selects BlockVerification");
+        check(!sel.selected(FastPath::UniverTrees), "MTP does not select UniverTrees");
         check(sel.selected(FastPath::AdaptiveMtp), "MTP auto selects AdaptiveMtp");
         check(!sel.selected(FastPath::MtpRows), "MTP c=4 keeps MtpRows opt-in");
         const auto fwd = sel.forward();
@@ -140,6 +141,21 @@ int main() {
         opts.fast_path_candidates = {FastPath::MtpRows};
         const auto sel            = select_fast_paths(nvfp4_screen, opts);
         check(sel.selected(FastPath::MtpRows) && sel.forward().mtp_rows, "MtpRows opt-in candidate");
+    }
+    {
+        EngineOptions opts;
+        opts.fast_paths          = true;
+        opts.speculative.backend = SpeculativeBackend::DFlash2;
+        const auto sel           = select_fast_paths(nvfp4_screen, opts);
+        check(sel.selected(FastPath::BlockVerification) && sel.forward().block_verification,
+              "DFlash2 selects BlockVerification");
+        check(!sel.selected(FastPath::UniverTrees) && !sel.forward().univer_trees,
+              "DFlash2 keeps UniverTrees opt-in");
+        check(!sel.selected(FastPath::SampledMtpDrafts), "DFlash2 omits SampledMtpDrafts");
+        opts.fast_path_candidates = {FastPath::UniverTrees};
+        const auto opt_in = select_fast_paths(nvfp4_screen, opts);
+        check(opt_in.selected(FastPath::UniverTrees) && opt_in.forward().univer_trees,
+              "DFlash2 UniverTrees opt-in candidate");
     }
 
     // 3. BF16 artifact without screen skips Nvfp4A4Pair and ScreenedLmHead.

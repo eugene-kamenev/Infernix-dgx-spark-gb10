@@ -44,13 +44,14 @@ struct PendingWeight {
 
 class Bindings {
 public:
-    explicit Bindings(artifact::Binder& binder) : binder_(binder) {}
+    explicit Bindings(artifact::Binder& binder, std::size_t base_index = 0)
+        : binder_(binder), base_index_(base_index) {}
 
     WeightId parameter(std::string name, Shape shape, std::optional<QType> exact_format = {}) {
         if (ids_.contains(name)) { throw ArtifactError(name + ": duplicate parameter declaration"); }
         PendingWeight pending;
         pending.reference = binder_.parameter(name, shape, Residency::Device, exact_format);
-        const WeightId id{weights.size()};
+        const WeightId id{base_index_ + weights.size()};
         ids_.emplace(name, id);
         weights.push_back(std::move(pending));
         return id;
@@ -61,7 +62,7 @@ public:
         return parameter(std::move(name), std::move(shape), format);
     }
 
-    // A linear projection matrix: accepts BF16 or row-scaled FP8 (format comes from the artifact).
+    // A linear projection matrix: accepts BF16, FP8, Q8 or NVFP4 (format comes from the artifact).
     WeightId linear(std::string name, Shape shape) {
         return parameter(std::move(name), std::move(shape));
     }
@@ -81,6 +82,7 @@ public:
 
 private:
     artifact::Binder& binder_;
+    std::size_t base_index_ = 0;
     std::map<std::string, WeightId, std::less<>> ids_;
 };
 
@@ -262,12 +264,57 @@ TextWeights bind_text(Bindings& b, const Config& c, bool load_vision) {
     return out;
 }
 
+DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfig& t) {
+    const std::uint64_t h      = t.hidden_size;
+    const std::uint64_t q      = d.attention.query_width();
+    const std::uint64_t kv     = d.attention.key_width();
+    const std::uint64_t head   = d.attention.head_dim;
+    const std::uint64_t inter  = d.intermediate;
+    const std::uint64_t taps   = d.conv_kernel;
+    const std::uint64_t groups = h / d.conv_group;
+    DFlash2Weights out;
+    out.feature_projection = b.linear("dflash2/feature_projection", {h, d.feature_width(t.hidden_size)});
+    out.context_norm       = b.direct("dflash2/context_norm", {h}, QType::BF16);
+    out.final_norm         = b.direct("dflash2/final_norm", {h}, QType::BF16);
+    out.layers.resize(d.layers);
+    for (std::uint32_t i = 0; i < d.layers; ++i) {
+        const std::string p = "dflash2/layers/" + std::to_string(i) + "/";
+        auto& l             = out.layers[i];
+        l.input_norm           = b.direct(p + "input_norm", {h}, QType::BF16);
+        l.post_attention_norm  = b.direct(p + "post_attention_norm", {h}, QType::BF16);
+        l.query                = b.linear(p + "attention/query", {q, h});
+        l.key                  = b.linear(p + "attention/key", {kv, h});
+        l.value                = b.linear(p + "attention/value", {kv, h});
+        l.context_key          = b.linear(p + "attention/context_key", {kv, h});
+        l.context_value        = b.linear(p + "attention/context_value", {kv, h});
+        l.query_norm           = b.direct(p + "attention/query_norm", {head}, QType::BF16);
+        l.key_norm             = b.direct(p + "attention/key_norm", {head}, QType::BF16);
+        l.output               = b.linear(p + "attention/output", {h, q});
+        l.gate                 = b.linear(p + "mlp/gate", {inter, h});
+        l.up                   = b.linear(p + "mlp/up", {inter, h});
+        l.down                 = b.linear(p + "mlp/down", {h, inter});
+        l.attention_base       = b.direct(p + "attention_conv/base_kernel", {2, taps, h}, QType::BF16);
+        l.attention_projection = b.linear(p + "attention_conv/kernel_projection", {2 * taps * groups, h});
+        l.mlp_base             = b.direct(p + "mlp_conv/base_kernel", {2, taps, h}, QType::BF16);
+        l.mlp_projection       = b.linear(p + "mlp_conv/kernel_projection", {2 * taps * groups, h});
+    }
+    out.selector_hidden      = b.direct("dflash2/candidate_selector/hidden_projection", {d.selector_rank, h}, QType::BF16);
+    out.predecessor_codebook = b.direct("dflash2/candidate_selector/predecessor_codebook",
+                                        {t.vocab_size, d.selector_rank}, QType::BF16);
+    out.successor_codebook   = b.direct("dflash2/candidate_selector/successor_codebook",
+                                        {t.vocab_size, d.selector_rank}, QType::BF16);
+    return out;
+}
+
 struct LoadPlan::Impl {
     Config config;
     LoadOptions options;
     TextWeights weights;
     FrontendResources resources;
     std::vector<PendingWeight> pending;
+    std::size_t draft_first = 0;
+    std::unique_ptr<artifact::Reader> draft_reader;
+    std::optional<artifact::MaterializationPlan> draft_materialization;
     artifact::MaterializationPlan materialization;
     InstanceInfo info;
 };
@@ -280,7 +327,10 @@ LoadPlan& LoadPlan::operator=(LoadPlan&&) noexcept = default;
 const Config& LoadPlan::config() const { return impl_->config; }
 const LoadOptions& LoadPlan::options() const { return impl_->options; }
 std::size_t LoadPlan::parameter_count() const { return impl_->pending.size(); }
-std::uint64_t LoadPlan::device_bytes() const { return impl_->materialization.device_capacity_bytes; }
+std::uint64_t LoadPlan::device_bytes() const {
+    return impl_->materialization.device_capacity_bytes +
+           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0U);
+}
 
 const FrontendResources& LoadPlan::resources() const { return impl_->resources; }
 
@@ -307,25 +357,44 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
+    if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
+        if (options.draft_model.empty()) {
+            throw ArtifactError("NemoChonk --spec dflash2 requires --draft-model FILE");
+        }
+        out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
+        out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
+    }
     artifact::Binder binder(reader);
     Bindings bindings(binder);
-    out->weights = bind_text(bindings, out->config, out->options.vision);
-    out->pending = std::move(bindings.weights);
+    out->weights   = bind_text(bindings, out->config, out->options.vision);
+    out->pending   = std::move(bindings.weights);
     out->resources = bind_resources(binder, out->config);
+    if (out->config.dflash2) {
+        artifact::Binder draft_binder(*out->draft_reader);
+        (void)draft_binder.use("text/output_head", "dflash2/final_hidden");
+        Bindings draft(draft_binder, out->pending.size());
+        out->draft_first     = out->pending.size();
+        out->weights.dflash2 = bind_dflash2(draft, *out->config.dflash2, out->config.text);
+        for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
+        out->draft_materialization = std::move(draft_binder).finish();
+    }
     out->materialization = std::move(binder).finish();
     out->info.name = reader.directory().metadata.value(
         "name", std::string(architecture_name(Architecture::NemoChonk)));
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
+    if (out->draft_reader) { out->info.draft_artifact_id = out->draft_reader->artifact_id(); }
     return LoadPlan(std::move(out));
 }
 
 Model::Model(Config config, LoadOptions options, TextWeights weights, FrontendResources resources,
-             std::vector<BoundWeight> bound, InstanceInfo info, artifact::MaterializedArtifact backing)
-    : backing_(std::move(backing)), config_(std::move(config)), options_(options),
-      weights_(std::move(weights)), resources_(std::move(resources)), bound_(std::move(bound)),
-      info_(std::move(info)) {}
+             std::vector<BoundWeight> bound, InstanceInfo info,
+             artifact::MaterializedArtifact backing,
+             std::optional<artifact::MaterializedArtifact> draft_backing)
+    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)),
+      config_(std::move(config)), options_(options), weights_(std::move(weights)),
+      resources_(std::move(resources)), bound_(std::move(bound)), info_(std::move(info)) {}
 Model::~Model() = default;
 
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
@@ -334,19 +403,35 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     auto data                      = std::move(plan.impl_);
     const artifact::Reader& reader = *data->materialization.source;
     auto backing = artifact::materialize(reader, std::move(data->materialization), device, observer);
+    std::optional<artifact::MaterializedArtifact> draft_backing;
+    if (data->draft_materialization) {
+        StartupObserver draft_observer;
+        if (observer != nullptr && observer->callback) {
+            draft_observer.callback = [observer](const StartupEvent& event) {
+                StartupEvent renamed = event;
+                if (renamed.phase == StartupPhase::WeightsMaterialize) {
+                    renamed.phase = StartupPhase::DraftWeightsMaterialize;
+                }
+                observer->callback(renamed);
+            };
+        }
+        draft_backing = artifact::materialize(
+            *data->draft_reader, std::move(*data->draft_materialization), device, &draft_observer);
+    }
     std::vector<BoundWeight> bound;
     bound.reserve(data->pending.size());
     for (std::size_t i = 0; i < data->pending.size(); ++i) {
         auto& item = data->pending[i];
         BoundWeight weight;
         weight.name = item.reference.name;
-        weight.view = artifact::bind_view(item.reference, backing);
+        weight.view = artifact::bind_view(
+            item.reference, (draft_backing && i >= data->draft_first) ? *draft_backing : backing);
         bound.push_back(std::move(weight));
     }
     return std::unique_ptr<Model>(new Model(std::move(data->config), std::move(data->options),
                                             std::move(data->weights), std::move(data->resources),
                                             std::move(bound), std::move(data->info),
-                                            std::move(backing)));
+                                            std::move(backing), std::move(draft_backing)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

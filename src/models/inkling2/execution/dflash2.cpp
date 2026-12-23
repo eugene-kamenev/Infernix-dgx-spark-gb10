@@ -389,6 +389,9 @@ void DFlash2Drafter::stage(std::span<const ik::DSparkRound> rounds, std::span<co
         draw.temperature = 0.0F;
         if (b < draws.size() && draws[b].temperature > 0.0F) {
             draw.temperature     = draws[b].temperature;
+            draw.top_k           = draws[b].top_k;
+            draw.top_p           = draws[b].top_p;
+            draw.min_p           = draws[b].min_p;
             draw.seed            = draws[b].seed;
             draw.full_vocabulary = draws[b].full_vocabulary;
         }

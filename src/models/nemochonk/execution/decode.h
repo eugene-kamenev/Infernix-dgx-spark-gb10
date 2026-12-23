@@ -94,9 +94,29 @@ struct DecodeGraph {
     DecodeGraph& operator=(const DecodeGraph&) = delete;
 };
 
-// Captured segmented CUDA Graph for batched multi-lane decode/verify (B * T_per_lane <= 16),
-// owning private graph workspace + GDP pointer tables + split-K DSA scratch so multiple cached
-// graphs never collide.
+// Shared device scratch owned once per Program and reused across all cached BatchDecodeGraph
+// slots (only one BatchDecodeGraph replays at a time on the execution stream).
+struct BatchGraphSharedScratch {
+    std::unique_ptr<DeviceArena> graph_arena;
+    std::unique_ptr<DeviceArena> dsa_arena;
+    std::uint64_t* d_gdp_ptrs = nullptr; // [7 * gdp_layers * kMaxLanes] U64
+    std::int32_t gdp_layers   = 0;
+    float* d_scores           = nullptr; // [capacity * lanes * tokens_per_lane] FP32
+    std::int32_t scores_cap   = 0;
+    std::int32_t* d_lens      = nullptr; // [max(16, lanes * tokens_per_lane)] I32
+    std::int32_t lens_cap     = 0;
+    std::int32_t* d_idx       = nullptr; // [top_k * lanes * tokens_per_lane] I32
+    std::int32_t idx_cap      = 0;
+
+    BatchGraphSharedScratch() = default;
+    ~BatchGraphSharedScratch() noexcept;
+    BatchGraphSharedScratch(const BatchGraphSharedScratch&)            = delete;
+    BatchGraphSharedScratch& operator=(const BatchGraphSharedScratch&) = delete;
+};
+
+// Captured segmented CUDA Graph for batched multi-lane decode/verify (B * T_per_lane <= 64).
+// Lane-agnostic: per-lane GDP pointers are refreshed in `d_gdp_ptrs` before replay and DSA
+// runs outside the captured segments, so cached graphs hit regardless of which lane IDs are active.
 struct BatchDecodeGraph {
     static constexpr std::int32_t kMaxLanes = 8;
 
@@ -110,23 +130,31 @@ struct BatchDecodeGraph {
     std::int32_t tokens_per_lane  = 0;
     bool recording                = false;
     bool allow_draft_prune        = false;
-    std::uint32_t base_token_mask = 0;
+    std::uint64_t base_token_mask = 0;
+    std::uint64_t lead_token_mask = 0;
     bool use_moe_side             = false;
     void* ids_ptr                 = nullptr;
     void* hidden_ptr              = nullptr;
     void* logits_ptr              = nullptr;
     void* screened_ptr            = nullptr;
-    std::array<void*, kMaxLanes> state_keys{};
+    void* compact_ids_ptr         = nullptr;
+    void* compact_logits_ptr      = nullptr;
+    void* compact_counts_ptr      = nullptr;
+    void* feature_sink_ptr        = nullptr;
+    const void* tree_rows_ptr     = nullptr;
+    const void* tree_masks_ptr    = nullptr;
     std::array<void*, kMaxLanes> replay_keys{};
 
+    BatchGraphSharedScratch* shared = nullptr;
     std::unique_ptr<DeviceArena> graph_arena;
     std::unique_ptr<DeviceArena> dsa_arena;
     std::uint64_t* d_gdp_ptrs = nullptr; // [7 * gdp_layers * kMaxLanes] U64
     std::int32_t gdp_layers   = 0;
-    float* d_scores           = nullptr; // [capacity * tokens_per_lane] FP32
+    float* d_scores           = nullptr; // [capacity * lanes * tokens_per_lane] FP32
     std::int32_t scores_cap   = 0;
-    std::int32_t* d_lens      = nullptr; // [8] I32
-    std::int32_t* d_idx       = nullptr; // [top_k * 8] I32
+    std::int32_t* d_lens      = nullptr; // [max(16, lanes * tokens_per_lane)] I32
+    std::int32_t lens_cap     = 0;
+    std::int32_t* d_idx       = nullptr; // [top_k * lanes * tokens_per_lane] I32
     std::int32_t idx_cap      = 0;
     std::uint64_t lru_tick    = 0;
 
@@ -155,7 +183,6 @@ struct MtpStepGraph {
     void* screened_ptr         = nullptr;
     void* screened_top_rows    = nullptr;
     void* screened_top_lps     = nullptr;
-    std::array<void*, kMaxLanes> state_keys{};
 
     std::unique_ptr<DeviceArena> graph_arena;
     std::unique_ptr<DeviceArena> dsa_arena;

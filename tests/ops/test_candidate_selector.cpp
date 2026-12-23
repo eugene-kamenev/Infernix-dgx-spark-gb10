@@ -25,8 +25,8 @@ namespace {
 constexpr std::int32_t kCandidates   = 16;
 int kSteps                           = 7;
 constexpr std::int32_t kRank         = 256;
-constexpr std::int32_t kCodebookRows = 248320;
-constexpr std::int32_t kTokenDomain  = 248077;
+std::int32_t kCodebookRows           = 248320;
+std::int32_t kTokenDomain            = 248077;
 constexpr std::int32_t kMaxBatch     = 8;
 
 constexpr PointwiseCriterion kProbabilityCriterion{/*absolute=*/2.0e-6,
@@ -74,7 +74,8 @@ std::vector<std::int32_t> make_candidate_ids() {
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         for (std::int32_t step = 0; step < kSteps; ++step) {
             for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                const std::int32_t token = 1000 + batch * 20000 + step * 257 + candidate;
+                const std::int32_t base  = kTokenDomain > 250000 ? 15000 : 1000;
+                const std::int32_t token = base + batch * 20000 + step * 257 + candidate;
                 if (token >= kTokenDomain) { throw std::logic_error("candidate fixture overflow"); }
                 result[candidate_offset(batch, step, candidate)] = token;
             }
@@ -114,8 +115,9 @@ std::vector<std::uint16_t> make_projected_hidden() {
 
 std::vector<std::int32_t> make_anchors() {
     std::vector<std::int32_t> result(kMaxBatch);
+    const std::int32_t base = kTokenDomain > 250000 ? 255000 : 220000;
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
-        result[batch] = 220000 + batch * 101;
+        result[batch] = base + batch * 101;
     }
     return result;
 }
@@ -208,7 +210,8 @@ struct WalkResult {
 WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                        const std::vector<double>& lattice,
                        const std::vector<ops::SamplingConfig>& configs,
-                       const std::vector<std::int32_t>& base_positions) {
+                       const std::vector<std::int32_t>& base_positions,
+                       bool couple_draws = false) {
     WalkResult result;
     result.drafts.resize(static_cast<std::size_t>(kMaxBatch) * kSteps);
     result.probabilities.resize(static_cast<std::size_t>(kMaxBatch) * kSteps * kCandidates);
@@ -216,40 +219,71 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
     result.minimum_decision_margin.fill(std::numeric_limits<double>::infinity());
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         std::int32_t predecessor_rank = 0;
+        const auto& cfg               = configs[batch];
+        const bool coupled_full       = couple_draws && cfg.full_vocabulary && cfg.temperature > 0.0F;
         for (std::int32_t step = 0; step < kSteps; ++step) {
             const std::size_t edge_base = lattice_offset(batch, step, predecessor_rank, 0);
             std::int32_t selected       = 0;
-            if (configs[batch].temperature > 0.0F) {
+            if (cfg.temperature > 0.0F) {
                 double maximum = lattice[edge_base];
                 for (std::int32_t candidate = 1; candidate < kCandidates; ++candidate) {
                     maximum = std::max(maximum, lattice[edge_base + candidate]);
                 }
-                double sum = 0.0;
+                std::array<double, kCandidates> weights{};
+                std::array<std::int32_t, kCandidates> order{};
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                    const double probability = std::exp((lattice[edge_base + candidate] - maximum) /
-                                                        configs[batch].temperature);
-                    result.probabilities[candidate_offset(batch, step, candidate)] = probability;
-                    sum += probability;
+                    weights[candidate] =
+                        std::exp((lattice[edge_base + candidate] - maximum) / cfg.temperature);
+                    order[candidate] = candidate;
+                }
+                std::stable_sort(order.begin(), order.end(), [&](std::int32_t a, std::int32_t b) {
+                    return lattice[edge_base + a] > lattice[edge_base + b];
+                });
+                const std::int32_t eff_top_k =
+                    (!coupled_full && cfg.top_k > 0 && cfg.top_k < kCandidates) ? cfg.top_k : kCandidates;
+                const bool has_min_p = !coupled_full && cfg.min_p > 0.0F;
+                const bool has_top_p = !coupled_full && cfg.top_p < 1.0F;
+                double topk_total    = 0.0;
+                for (std::int32_t r = 0; r < eff_top_k; ++r) { topk_total += weights[order[r]]; }
+                const double target = static_cast<double>(cfg.top_p) * topk_total;
+                std::array<double, kCandidates> kept_weights{};
+                double mass_before = 0.0;
+                double sum         = 0.0;
+                for (std::int32_t r = 0; r < eff_top_k; ++r) {
+                    const std::int32_t c = order[r];
+                    const bool keep =
+                        r == 0 || ((!has_min_p || weights[c] >= static_cast<double>(cfg.min_p)) &&
+                                   (!has_top_p || mass_before < target));
+                    mass_before += weights[c];
+                    if (keep) {
+                        kept_weights[c] = weights[c];
+                        sum += weights[c];
+                    }
                 }
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                    result.probabilities[candidate_offset(batch, step, candidate)] /= sum;
+                    result.probabilities[candidate_offset(batch, step, candidate)] =
+                        kept_weights[candidate] / sum;
                 }
                 const double uniform =
-                    oracle_uniform(configs[batch].seed, base_positions[batch], step);
+                    oracle_uniform(cfg.seed, base_positions[batch], step);
                 double lower      = 0.0;
                 double cumulative = 0.0;
-                selected          = kCandidates - 1;
+                selected          = -1;
+                std::int32_t last_open = 0;
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                    cumulative += result.probabilities[candidate_offset(batch, step, candidate)];
-                    if (uniform < cumulative) {
+                    const double p = result.probabilities[candidate_offset(batch, step, candidate)];
+                    if (!(p > 0.0)) { continue; }
+                    last_open = candidate;
+                    cumulative += p;
+                    if (selected < 0 && uniform < cumulative) {
                         selected = candidate;
                         result.minimum_decision_margin[batch] =
                             std::min(result.minimum_decision_margin[batch],
                                      std::min(uniform - lower, cumulative - uniform));
-                        break;
                     }
                     lower = cumulative;
                 }
+                if (selected < 0) { selected = last_open; }
             } else {
                 double best   = lattice[edge_base];
                 double second = -std::numeric_limits<double>::infinity();
@@ -339,15 +373,19 @@ int verify_draws(const std::string& label, int batch, const std::vector<int>& id
             const float uniform = configs[b].temperature > 0
                                       ? oracle_uniform(configs[b].seed, positions[b], i)
                                       : 0.0F;
-            float cumulative    = 0;
-            int selected        = kCandidates - 1;
+            float cumulative = 0;
+            int selected     = -1;
+            int last_open    = 0;
             for (int c = 0; c < kCandidates; ++c) {
+                if (!(q[base + c] > 0.0F)) { continue; }
+                last_open = c;
                 cumulative += q[base + c];
-                if (uniform < cumulative) {
+                if (selected < 0 && uniform < cumulative) {
                     selected = c;
                     break;
                 }
             }
+            if (selected < 0) { selected = last_open; }
             if (drafts[b * kSteps + i] != ids[base + selected]) ++failures;
         }
     if (failures) std::cerr << label << " output q does not describe the actual draw\n";
@@ -426,9 +464,6 @@ int run(bool ties = false, bool dependent = false) {
     std::vector<int> host_counts(kTokenDomain, 7);
     DeviceBuffer counts = to_device(host_counts);
     for (auto& config : configs) {
-        config.top_k             = 1;
-        config.top_p             = 0.01F;
-        config.min_p             = 0.9F;
         config.presence_penalty  = 2.0F;
         config.frequency_penalty = 3.0F;
         config.token_counts      = static_cast<int*>(counts.p);
@@ -703,6 +738,137 @@ int run_draft_temp_cap() {
     return failures;
 }
 
+int run_sampling_filters() {
+    int failures = 0;
+    for (const int steps : {3, 7}) { // Direct (K=3) and Lattice (K=7)
+        kSteps = steps;
+        const auto candidate_ids    = make_candidate_ids();
+        auto unary_scores           = make_unary_scores(113U);
+        const auto projected_hidden = make_projected_hidden();
+        const auto anchors          = make_anchors();
+        const auto base_positions   = make_base_positions();
+        // Spread unary scores so min_p / top_p / top_k produce crisp non-degenerate cutoffs.
+        for (int b = 0; b < kMaxBatch; ++b) {
+            for (int s = 0; s < kSteps; ++s) {
+                for (int c = 0; c < kCandidates; ++c) {
+                    unary_scores[candidate_offset(b, s, c)] =
+                        unary_scores[candidate_offset(b, s, c)] * 4.0F +
+                        static_cast<float>(kCandidates - c) * 0.45F;
+                }
+            }
+        }
+        const auto lattice = build_lattice(candidate_ids, unary_scores, projected_hidden, anchors);
+
+        std::vector<ops::SamplingConfig> configs(kMaxBatch);
+        // Row 0: min_p only (NemoChonk recipe min_p=0.005 -> tight variant 0.15 for strong pruning)
+        configs[0].temperature = 1.0F;
+        configs[0].top_k       = 0;
+        configs[0].top_p       = 1.0F;
+        configs[0].min_p       = 0.15F;
+        // Row 1: greedy unaffected by min_p/top_p/top_k
+        configs[1].temperature = 0.0F;
+        configs[1].top_k       = 2;
+        configs[1].top_p       = 0.1F;
+        configs[1].min_p       = 0.9F;
+        // Row 2: top_k=4 only
+        configs[2].temperature = 1.0F;
+        configs[2].top_k       = 4;
+        configs[2].top_p       = 1.0F;
+        configs[2].min_p       = 0.0F;
+        // Row 3: top_p=0.70 only
+        configs[3].temperature = 1.0F;
+        configs[3].top_k       = 20;
+        configs[3].top_p       = 0.70F;
+        configs[3].min_p       = 0.0F;
+        // Row 4: joint top_k=6 + top_p=0.85 + min_p=0.05
+        configs[4].temperature = 0.8F;
+        configs[4].top_k       = 6;
+        configs[4].top_p       = 0.85F;
+        configs[4].min_p       = 0.05F;
+        // Row 5: top_k=1 (argmax-only support)
+        configs[5].temperature = 1.0F;
+        configs[5].top_k       = 1;
+        configs[5].top_p       = 1.0F;
+        configs[5].min_p       = 0.0F;
+        // Row 6: extreme min_p=2.0 (keeps rank 0 only)
+        configs[6].temperature = 1.0F;
+        configs[6].top_k       = 0;
+        configs[6].top_p       = 1.0F;
+        configs[6].min_p       = 2.0F;
+        // Row 7: NemoChonk exact recipe (T=1.0, top_k=0, top_p=1.0, min_p=0.005)
+        configs[7].temperature = 1.0F;
+        configs[7].top_k       = 0;
+        configs[7].top_p       = 1.0F;
+        configs[7].min_p       = 0.005F;
+
+        for (int b = 0; b < kMaxBatch; ++b) {
+            if (configs[b].temperature <= 0.0F) {
+                configs[b].seed = 5000ULL + static_cast<std::uint64_t>(b);
+                continue;
+            }
+            for (std::uint64_t seed = 1; seed < 50000; ++seed) {
+                configs[b].seed = seed;
+                const WalkResult probe = walk_oracle(candidate_ids, lattice, configs, base_positions);
+                if (probe.minimum_decision_margin[b] > 5.0e-3) { break; }
+            }
+        }
+        const auto expected = walk_oracle(candidate_ids, lattice, configs, base_positions);
+
+        const auto tokens = accessed_tokens(candidate_ids, anchors);
+        DeviceBuffer predecessor_device(static_cast<std::size_t>(kCodebookRows) * kRank * 2);
+        DeviceBuffer successor_device(static_cast<std::size_t>(kCodebookRows) * kRank * 2);
+        predecessor_device.fill();
+        successor_device.fill();
+        populate_codebook(predecessor_device, tokens, true);
+        populate_codebook(successor_device, tokens, false);
+        Tensor predecessor(predecessor_device.p, DType::BF16, {kRank, kCodebookRows});
+        Tensor successor(successor_device.p, DType::BF16, {kRank, kCodebookRows});
+
+        auto di = to_device(candidate_ids), du = to_device(unary_scores), dh = to_device(projected_hidden),
+             da = to_device(anchors), dp = to_device(base_positions), dc = to_device(configs);
+        const std::size_t draft_count = static_cast<std::size_t>(kMaxBatch) * kSteps;
+        const std::size_t q_count     = draft_count * kCandidates;
+        GuardedDeviceBuffer dd(draft_count * 4), dq(q_count * 4);
+        const auto capacity =
+            ops::candidate_selector_path_workspace_capacity_bytes(kSteps, kSteps, kMaxBatch, kMaxBatch);
+        GuardedDeviceBuffer sw(std::max<std::size_t>(capacity, 1));
+        WorkspaceArena workspace(DeviceSpan{sw.data(), sw.bytes()});
+        Tensor ti(di.p, DType::I32, {kCandidates, kSteps, kMaxBatch});
+        Tensor tu(du.p, DType::FP32, {kCandidates, kSteps, kMaxBatch});
+        Tensor th(dh.p, DType::BF16, {kRank, kSteps, kMaxBatch});
+        Tensor ta(da.p, DType::I32, {kMaxBatch});
+        Tensor tp(dp.p, DType::I32, {kMaxBatch});
+        Tensor td(dd.data(), DType::I32, {kSteps, kMaxBatch});
+        Tensor tq(dq.data(), DType::FP32, {kCandidates, kSteps, kMaxBatch});
+        ops::candidate_selector_path(ti, tu, th, ta, predecessor, successor, tp,
+                                     static_cast<const ops::SamplingConfig*>(dc.p), td, tq,
+                                     nullptr, workspace, nullptr);
+        cuda_synchronize();
+        const auto actual_d     = from_device<int>(dd.data(), draft_count);
+        const auto actual_q     = from_device<float>(dq.data(), q_count);
+        const std::string label = "selector sampling_filters K=" + std::to_string(kSteps);
+        failures += verify_exact((label + " drafts").c_str(), actual_d, expected.drafts);
+        failures += verify_pointwise((label + " q").c_str(),
+                                     std::vector<double>(actual_q.begin(), actual_q.end()),
+                                     expected.probabilities, kProbabilityCriterion);
+        failures += verify_draws(label, kMaxBatch, candidate_ids, configs, base_positions, actual_d, actual_q);
+        // Confirm pruning actually zeroed out tail probabilities on rows 0, 2, 3, 5, 6.
+        for (const int b : {0, 2, 3, 5, 6}) {
+            int zeros = 0;
+            for (int c = 0; c < kCandidates; ++c) {
+                if (actual_q[candidate_offset(b, 0, c)] == 0.0F) { ++zeros; }
+            }
+            if (zeros == 0) {
+                std::cerr << label << " row " << b << " expected pruned zero probabilities\n";
+                ++failures;
+            }
+        }
+        failures += dd.verify_guards(label + " drafts") + dq.verify_guards(label + " q") +
+                    sw.verify_guards(label + " workspace");
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(candidate_selector) {
@@ -723,6 +889,18 @@ INFERNIX_OP_TEST(candidate_selector) {
             kSteps = 15;
             failures += run(false, true);
             failures += run_draft_temp_cap();
+            failures += run_sampling_filters();
+        }
+        // NemoChonk Nano Tekken vocabulary (262144 codebook rows, token IDs > 248320).
+        {
+            kCodebookRows = 262144;
+            kTokenDomain  = 262144;
+            for (const int steps : {1, 7, 15}) {
+                kSteps = steps;
+                failures += run();
+            }
+            kCodebookRows = 248320;
+            kTokenDomain  = 248077;
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " candidate_selector_path\n";
         return failures == 0 ? 0 : 1;

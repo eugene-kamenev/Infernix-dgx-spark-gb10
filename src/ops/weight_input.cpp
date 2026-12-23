@@ -230,7 +230,10 @@ SingleProjectionWeight prepare_attn_input_proj_weights(const WeightInput& query,
     const bool qwen4_35b_16q_2kv = q == std::vector<std::uint64_t>{2048, 2048} &&
                                    matrix(key) == std::vector<std::uint64_t>{256, 2048} &&
                                    matrix(value) == matrix(key);
-    require(standard_32q_8kv || qwen4_35b_16q_2kv,
+    const bool nemochonk_24q_8kv = q == std::vector<std::uint64_t>{3072, 3072} &&
+                                   matrix(key) == std::vector<std::uint64_t>{1024, 3072} &&
+                                   matrix(value) == matrix(key);
+    require(standard_32q_8kv || qwen4_35b_16q_2kv || nemochonk_24q_8kv,
             "QKV input projection: unsupported logical geometry");
     const std::array inputs{query, key, value};
     auto result = single(inputs);

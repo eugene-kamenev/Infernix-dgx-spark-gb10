@@ -1193,6 +1193,63 @@ def nemochonk_nanonvfp4(model, recipe, sources):
         )
 
 
+def nemochonk_dflash2(model, recipe, sources):
+    """A NemoChonk DFlash2 drafter as a companion artifact (``tools.convert --components dflash2``):
+    every projection in ``q8_g32_fp16`` (absmax group scales; context K/V share the query block's
+    K/V words) except the dynamic-convolution kernel projections and the selector's hidden
+    projection, which stay BF16 with the norms, base kernels and codebooks."""
+    if set(model.components) != {"dflash2"} or model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this recipe converts a NemoChonk DFlash2 companion (--components dflash2)")
+    _optional(model, recipe)
+
+
+def nemochonk_dflash2_nvfp4_mlp(model, recipe, sources):
+    """GB10-optimal NemoChonk DFlash2 companion artifact: Q8 (``q8_g32_fp16``) on ``fc``, attention
+    QKV and attention output; NVFP4 (``nvfp4_mse``, ``A16Only``) on MLP ``gate``/``up`` and
+    ``down`` (34% less per-proposal weight traffic than all-Q8 with indistinguishable draft KL
+    and acceptance); BF16 on dynamic-convolution kernel projections, selector hidden projection,
+    norms, base kernels and codebooks."""
+    nemochonk_dflash2(model, recipe, sources)
+    _dflash2_nvfp4_gate_up(model, recipe)
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    for layer in range(layers):
+        recipe.assign(
+            f"dflash2/layers/{layer}/mlp/down",
+            format="nvfp4",
+            method=nvfp4_mse,
+            activation_policy="A16Only",
+        )
+
+
+def nemochonk_dflash2_nvfp4(model, recipe, sources):
+    """GB10-fastest NemoChonk DFlash2 companion artifact: NVFP4 (``nvfp4_mse``, ``A16Only``) on
+    ``fc``, attention output, MLP ``gate``/``up``/``down``, and dynamic-convolution
+    ``kernel_projection`` (~50% less per-proposal weight traffic than all-Q8; target verification
+    remains 100% lossless); Q8 (``q8_g32_fp16``) on shared attention QKV / context K/V; BF16 on
+    selector hidden projection, norms, base kernels and codebooks."""
+    nemochonk_dflash2_nvfp4_mlp(model, recipe, sources)
+    recipe.assign(
+        "dflash2/feature_projection",
+        format="nvfp4",
+        method=nvfp4_mse,
+        activation_policy="A16Only",
+    )
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    for layer in range(layers):
+        p = f"dflash2/layers/{layer}/"
+        for name in (
+            p + "attention/output",
+            p + "attention_conv/kernel_projection",
+            p + "mlp_conv/kernel_projection",
+        ):
+            recipe.assign(
+                name,
+                format="nvfp4",
+                method=nvfp4_mse,
+                activation_policy="A16Only",
+            )
+
+
 def deepseek_v41(model, recipe, sources):
     """DeepSeek-V4.1-Flash from the 1214 GGUF (``tools.convert --gguf``).
 
@@ -1261,4 +1318,7 @@ RECIPES = {
     "nemochonk_nanobf16": nemochonk_nanobf16,
     "nemochonk_nanofp8": nemochonk_nanofp8,
     "nemochonk_nanonvfp4": nemochonk_nanonvfp4,
+    "nemochonk_dflash2": nemochonk_dflash2,
+    "nemochonk_dflash2_nvfp4_mlp": nemochonk_dflash2_nvfp4_mlp,
+    "nemochonk_dflash2_nvfp4": nemochonk_dflash2_nvfp4,
 }

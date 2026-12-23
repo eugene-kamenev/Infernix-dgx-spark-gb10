@@ -47,11 +47,13 @@ struct ForwardFastPaths {
     bool free_cache_resume = false;
     // preemption: pause + replay recovery under resource pressure.
     bool preemption = false;
-    // Speculative decoding fast paths: sampled MTP drafts, block verification, adaptive K, c=5..8 MTP.
+    // Speculative decoding fast paths: sampled MTP drafts, block verification, adaptive K, c=5..8 MTP,
+    // and UniVer optimal-transport DFlash2 trees.
     bool sampled_mtp_drafts = false;
     bool block_verification = false;
     bool adaptive_mtp       = false;
     bool mtp_rows           = false;
+    bool univer_trees       = false;
 };
 
 } // namespace infernix::models::nemochonk::execution

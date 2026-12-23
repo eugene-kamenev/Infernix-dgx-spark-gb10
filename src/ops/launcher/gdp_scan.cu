@@ -133,6 +133,83 @@ void launch_batched_lanes_typed(const GdpScanConfig& cfg, std::int32_t lanes,
 }
 
 template <typename StateT>
+void launch_batched_lanes_tree_typed(const GdpScanConfig& cfg, std::int32_t lanes,
+                                     std::int32_t tokens_per_lane, const Tensor& q_norm,
+                                     const Tensor& k_norm, const Tensor& v, const Tensor& decay,
+                                     const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
+                                     Tensor& out, const SpeculativeTreeRow* tree_rows,
+                                     cudaStream_t stream) {
+    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
+    const auto launch_cfg = [&](auto warps_tag, auto ckpts_tag) {
+        constexpr std::int32_t kW = decltype(warps_tag)::value;
+        constexpr std::int32_t kC = decltype(ckpts_tag)::value;
+        const unsigned blocks_x   = static_cast<unsigned>((total_rows + kW - 1) / kW);
+        const dim3 grid(blocks_x, static_cast<unsigned>(lanes));
+        constexpr unsigned threads = static_cast<unsigned>(kW * 32);
+        const auto launch = [&](auto kernel) {
+            kernel<<<grid, threads, 0, stream>>>(
+                static_cast<const float*>(q_norm.data),
+                static_cast<const float*>(k_norm.data),
+                static_cast<const __nv_bfloat16*>(v.data),
+                static_cast<const float*>(decay.data),
+                static_cast<const float*>(beta.data),
+                ssm_in_ptrs,
+                static_cast<__nv_bfloat16*>(out.data),
+                tree_rows, cfg.heads, cfg.value_dim, tokens_per_lane, cfg.q_scale);
+        };
+        switch (cfg.householder) {
+        case 1: launch(gdp_scan_batched_lanes_tree_kernel<1, StateT, kW, kC>); break;
+        case 2: launch(gdp_scan_batched_lanes_tree_kernel<2, StateT, kW, kC>); break;
+        case 3: launch(gdp_scan_batched_lanes_tree_kernel<3, StateT, kW, kC>); break;
+        case 4: launch(gdp_scan_batched_lanes_tree_kernel<4, StateT, kW, kC>); break;
+        default: throw std::invalid_argument("gdp_scan_batched_lanes_tree: householder must be in [1, 4]");
+        }
+    };
+    // With liveness-based slot reuse, any rooted tree with N nodes in any topological order has
+    // at most floor(N / 2) simultaneously live parents: <= 5 for N <= 11 (<8, 5> = 20,512 B SMEM,
+    // 4 CTAs/SM = 66.7% occ) and <= 8 for N <= 16 (<8, 8> = 32,800 B SMEM, 3 CTAs/SM).
+    if (tokens_per_lane <= 11) {
+        launch_cfg(std::integral_constant<std::int32_t, 8>{},
+                   std::integral_constant<std::int32_t, 5>{});
+    } else {
+        launch_cfg(std::integral_constant<std::int32_t, 8>{},
+                   std::integral_constant<std::int32_t, 8>{});
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename StateT>
+void launch_commit_multilayer_path_typed(const GdpScanConfig& cfg, std::int32_t layers,
+                                         std::int32_t kept, std::int32_t window_stride,
+                                         const std::int32_t* path, const void* k_norm_rec,
+                                         const void* v_rec, const void* decay_rec,
+                                         const void* beta_rec, const std::uint64_t* ssm_ptrs,
+                                         cudaStream_t stream) {
+    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
+    const unsigned blocks_x =
+        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
+                              gdp_scan_detail::kScanWarps);
+    const dim3 grid(blocks_x, static_cast<unsigned>(layers));
+    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
+    const auto launch          = [&](auto kernel) {
+        kernel<<<grid, threads, 0, stream>>>(
+            static_cast<const float*>(k_norm_rec),
+            static_cast<const __nv_bfloat16*>(v_rec),
+            static_cast<const float*>(decay_rec),
+            static_cast<const float*>(beta_rec),
+            ssm_ptrs, path, cfg.heads, cfg.value_dim, kept, window_stride);
+    };
+    switch (cfg.householder) {
+    case 1: launch(gdp_commit_multilayer_path_kernel<1, StateT>); break;
+    case 2: launch(gdp_commit_multilayer_path_kernel<2, StateT>); break;
+    case 3: launch(gdp_commit_multilayer_path_kernel<3, StateT>); break;
+    case 4: launch(gdp_commit_multilayer_path_kernel<4, StateT>); break;
+    default: throw std::invalid_argument("gdp_commit_multilayer_path: householder must be in [1, 4]");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename StateT>
 void launch_commit_multilayer_typed(const GdpScanConfig& cfg, std::int32_t layers,
                                     std::int32_t kept, std::int32_t window_stride,
                                     const void* k_norm_rec, const void* v_rec,
@@ -533,27 +610,49 @@ void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_
                                            const Tensor& beta_logits, const Tensor& a_log,
                                            const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
                                            Tensor& vc, Tensor& decay, Tensor& beta,
-                                           cudaStream_t stream) {
+                                           cudaStream_t stream, const Tensor* tree_rows) {
     const std::int32_t v_w = v_raw.ne[0];
     const std::int32_t total_warps =
         cfg.heads * (1 + cfg.householder) + ((v_w + 127) >> 7);
     const dim3 grid(static_cast<unsigned>((total_warps + 7) / 8), static_cast<unsigned>(lanes));
-    gdp_conv_prepare_batched_lanes_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q_raw.data),
-        static_cast<const __nv_bfloat16*>(k_raw.data),
-        static_cast<const __nv_bfloat16*>(v_raw.data),
-        static_cast<const __nv_bfloat16*>(q_conv_w.data),
-        static_cast<const __nv_bfloat16*>(k_conv_w.data),
-        static_cast<const __nv_bfloat16*>(v_conv_w.data),
-        qc_ptrs, kc_ptrs, vc_ptrs, qrec_ptrs, krec_ptrs, vrec_ptrs,
-        static_cast<const __nv_bfloat16*>(a.data),
-        static_cast<const __nv_bfloat16*>(beta_logits.data),
-        static_cast<const __nv_bfloat16*>(a_log.data),
-        static_cast<const __nv_bfloat16*>(dt_bias.data),
-        static_cast<float*>(q_norm.data), static_cast<float*>(k_norm.data),
-        static_cast<__nv_bfloat16*>(vc.data), static_cast<float*>(decay.data),
-        static_cast<float*>(beta.data), cfg.heads, cfg.householder, v_w, tokens_per_lane,
-        cfg.decay_lower_bound, cfg.has_decay_lower_bound);
+    if (tree_rows != nullptr && tree_rows->data != nullptr) {
+        const dim3 tree_grid(static_cast<unsigned>((total_warps + 1) / 2),
+                             static_cast<unsigned>(lanes));
+        gdp_conv_prepare_batched_lanes_tree_kernel<<<tree_grid, 64, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q_raw.data),
+            static_cast<const __nv_bfloat16*>(k_raw.data),
+            static_cast<const __nv_bfloat16*>(v_raw.data),
+            static_cast<const __nv_bfloat16*>(q_conv_w.data),
+            static_cast<const __nv_bfloat16*>(k_conv_w.data),
+            static_cast<const __nv_bfloat16*>(v_conv_w.data),
+            qc_ptrs, kc_ptrs, vc_ptrs, qrec_ptrs, krec_ptrs, vrec_ptrs,
+            static_cast<const __nv_bfloat16*>(a.data),
+            static_cast<const __nv_bfloat16*>(beta_logits.data),
+            static_cast<const __nv_bfloat16*>(a_log.data),
+            static_cast<const __nv_bfloat16*>(dt_bias.data),
+            static_cast<float*>(q_norm.data), static_cast<float*>(k_norm.data),
+            static_cast<__nv_bfloat16*>(vc.data), static_cast<float*>(decay.data),
+            static_cast<float*>(beta.data),
+            static_cast<const SpeculativeTreeRow*>(tree_rows->data), cfg.heads, cfg.householder,
+            v_w, tokens_per_lane, cfg.decay_lower_bound, cfg.has_decay_lower_bound);
+    } else {
+        gdp_conv_prepare_batched_lanes_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q_raw.data),
+            static_cast<const __nv_bfloat16*>(k_raw.data),
+            static_cast<const __nv_bfloat16*>(v_raw.data),
+            static_cast<const __nv_bfloat16*>(q_conv_w.data),
+            static_cast<const __nv_bfloat16*>(k_conv_w.data),
+            static_cast<const __nv_bfloat16*>(v_conv_w.data),
+            qc_ptrs, kc_ptrs, vc_ptrs, qrec_ptrs, krec_ptrs, vrec_ptrs,
+            static_cast<const __nv_bfloat16*>(a.data),
+            static_cast<const __nv_bfloat16*>(beta_logits.data),
+            static_cast<const __nv_bfloat16*>(a_log.data),
+            static_cast<const __nv_bfloat16*>(dt_bias.data),
+            static_cast<float*>(q_norm.data), static_cast<float*>(k_norm.data),
+            static_cast<__nv_bfloat16*>(vc.data), static_cast<float*>(decay.data),
+            static_cast<float*>(beta.data), cfg.heads, cfg.householder, v_w, tokens_per_lane,
+            cfg.decay_lower_bound, cfg.has_decay_lower_bound);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -562,7 +661,22 @@ void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
                                    const Tensor& k_norm, const Tensor& v, const Tensor& decay,
                                    const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
                                    const std::uint64_t* ssm_out_ptrs, Tensor& out,
-                                   cudaStream_t stream, DType ssm_dtype) {
+                                   cudaStream_t stream, DType ssm_dtype, const Tensor* tree_rows) {
+    if (tree_rows != nullptr && tree_rows->data != nullptr) {
+        const auto* tr = static_cast<const SpeculativeTreeRow*>(tree_rows->data);
+        if (ssm_dtype == DType::FP16) {
+            launch_batched_lanes_tree_typed<__half>(cfg, lanes, tokens_per_lane, q_norm, k_norm, v,
+                                                    decay, beta, ssm_in_ptrs, out, tr, stream);
+        } else if (ssm_dtype == DType::BF16) {
+            launch_batched_lanes_tree_typed<__nv_bfloat16>(cfg, lanes, tokens_per_lane, q_norm,
+                                                           k_norm, v, decay, beta, ssm_in_ptrs, out,
+                                                           tr, stream);
+        } else {
+            launch_batched_lanes_tree_typed<float>(cfg, lanes, tokens_per_lane, q_norm, k_norm, v,
+                                                   decay, beta, ssm_in_ptrs, out, tr, stream);
+        }
+        return;
+    }
     if (ssm_dtype == DType::FP16) {
         launch_batched_lanes_typed<__half>(cfg, lanes, tokens_per_lane, q_norm, k_norm, v, decay,
                                            beta, ssm_in_ptrs, ssm_out_ptrs, out, stream);
@@ -618,6 +732,96 @@ void gdp_conv_commit_multilayer_launch(std::int32_t layers, std::int32_t width, 
     const dim3 grid(static_cast<unsigned>((width + 255) / 256), static_cast<unsigned>(layers));
     gdp_conv_commit_multilayer_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(in_rec), state_ptrs, width, taps, kept, window_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdp_commit_multilayer_path_launch(const GdpScanConfig& cfg, std::int32_t layers,
+                                       std::int32_t kept, std::int32_t window_stride,
+                                       const std::int32_t* path, const void* k_norm_rec,
+                                       const void* v_rec, const void* decay_rec,
+                                       const void* beta_rec, const std::uint64_t* ssm_ptrs,
+                                       cudaStream_t stream, DType ssm_dtype) {
+    if (layers <= 0 || kept <= 0) return;
+    if (ssm_dtype == DType::FP16) {
+        launch_commit_multilayer_path_typed<__half>(cfg, layers, kept, window_stride, path,
+                                                    k_norm_rec, v_rec, decay_rec, beta_rec,
+                                                    ssm_ptrs, stream);
+    } else if (ssm_dtype == DType::BF16) {
+        launch_commit_multilayer_path_typed<__nv_bfloat16>(cfg, layers, kept, window_stride, path,
+                                                           k_norm_rec, v_rec, decay_rec, beta_rec,
+                                                           ssm_ptrs, stream);
+    } else {
+        launch_commit_multilayer_path_typed<float>(cfg, layers, kept, window_stride, path,
+                                                   k_norm_rec, v_rec, decay_rec, beta_rec,
+                                                   ssm_ptrs, stream);
+    }
+}
+
+void gdp_conv_commit_multilayer_path_launch(std::int32_t layers, std::int32_t width,
+                                            std::int32_t taps, std::int32_t kept,
+                                            std::int32_t window_stride, const std::int32_t* path,
+                                            const void* in_rec, const std::uint64_t* state_ptrs,
+                                            cudaStream_t stream) {
+    if (layers <= 0 || kept <= 0 || width <= 0 || taps <= 1) return;
+    const dim3 grid(static_cast<unsigned>((width + 255) / 256), static_cast<unsigned>(layers));
+    gdp_conv_commit_multilayer_path_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(in_rec), state_ptrs, path, width, taps, kept,
+        window_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+template <typename StateT>
+void launch_commit_multilayer_batch_typed(const GdpScanConfig& cfg, std::int32_t layers,
+                                          std::int32_t lanes, std::int32_t window_stride,
+                                          const GdpSsmCommitBatchDesc& desc, cudaStream_t stream) {
+    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
+    const unsigned blocks_x =
+        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
+                              gdp_scan_detail::kScanWarps);
+    const dim3 grid(blocks_x, static_cast<unsigned>(layers), static_cast<unsigned>(lanes));
+    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
+    const auto launch          = [&](auto kernel) {
+        kernel<<<grid, threads, 0, stream>>>(desc, cfg.heads, cfg.value_dim, window_stride);
+    };
+    switch (cfg.householder) {
+    case 1: launch(gdp_commit_multilayer_batch_kernel<1, StateT>); break;
+    case 2: launch(gdp_commit_multilayer_batch_kernel<2, StateT>); break;
+    case 3: launch(gdp_commit_multilayer_batch_kernel<3, StateT>); break;
+    case 4: launch(gdp_commit_multilayer_batch_kernel<4, StateT>); break;
+    default: throw std::invalid_argument("gdp_commit_multilayer_batch: householder must be in [1, 4]");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void gdp_commit_multilayer_batch_launch(const GdpScanConfig& cfg, std::int32_t layers,
+                                        std::int32_t lanes, std::int32_t window_stride,
+                                        const GdpSsmCommitBatchDesc& desc, cudaStream_t stream,
+                                        DType ssm_dtype) {
+    if (layers <= 0 || lanes <= 0) return;
+    if (ssm_dtype == DType::FP16) {
+        launch_commit_multilayer_batch_typed<__half>(cfg, layers, lanes, window_stride, desc, stream);
+    } else if (ssm_dtype == DType::BF16) {
+        launch_commit_multilayer_batch_typed<__nv_bfloat16>(cfg, layers, lanes, window_stride, desc,
+                                                            stream);
+    } else {
+        launch_commit_multilayer_batch_typed<float>(cfg, layers, lanes, window_stride, desc, stream);
+    }
+}
+
+void gdp_conv_commit_multilayer_batch_launch(std::int32_t layers, std::int32_t lanes,
+                                             std::int32_t width, std::int32_t taps,
+                                             std::int32_t window_stride,
+                                             const GdpConvCommitBatchDesc& desc,
+                                             cudaStream_t stream) {
+    if (layers <= 0 || lanes <= 0 || width <= 0 || taps <= 1) return;
+    const dim3 grid(static_cast<unsigned>((width + 255) / 256), static_cast<unsigned>(layers),
+                    static_cast<unsigned>(lanes));
+    gdp_conv_commit_multilayer_batch_kernel<<<grid, 256, 0, stream>>>(desc, width, taps,
+                                                                      window_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

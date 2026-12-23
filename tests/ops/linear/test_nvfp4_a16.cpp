@@ -90,8 +90,8 @@ int run_nvfp4_a16() {
     for (auto [n, k] : {std::pair{256, 3072}, std::pair{512, 3072}, std::pair{768, 3072},
                         std::pair{3072, 768}, std::pair{1536, 3072}, std::pair{3072, 1536},
                         std::pair{3072, 3072}, std::pair{4096, 3072}, std::pair{4608, 3072},
-                        std::pair{9216, 3072}, std::pair{12288, 3072}, std::pair{3072, 4096},
-                        std::pair{3072, 6144}, std::pair{3072, 12288}}) {
+                        std::pair{9216, 3072}, std::pair{12288, 3072}, std::pair{24576, 3072},
+                        std::pair{3072, 4096}, std::pair{3072, 6144}, std::pair{3072, 12288}}) {
         failures += run_shape("NVFP4_A16 NemoChonk", ActivationCompute::A16, make_nvfp4_weight,
                               {n, k, nc_seed++, Comparison::Sampled, true, nemochonk_invocations});
     }
@@ -122,8 +122,8 @@ int run_nvfp4_a16() {
                         std::pair{512, 3072}, std::pair{768, 3072}, std::pair{3072, 768},
                         std::pair{1536, 3072}, std::pair{3072, 1536}, std::pair{3072, 3072},
                         std::pair{4096, 3072}, std::pair{4608, 3072}, std::pair{9216, 3072},
-                        std::pair{12288, 3072}, std::pair{3072, 4096}, std::pair{3072, 6144},
-                        std::pair{3072, 12288}}) {
+                        std::pair{12288, 3072}, std::pair{24576, 3072}, std::pair{3072, 4096},
+                        std::pair{3072, 6144}, std::pair{3072, 12288}}) {
         failures += verify_workspace_envelopes(QType::NVFP4, n, k);
     }
     return failures;

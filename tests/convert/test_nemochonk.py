@@ -641,3 +641,106 @@ def test_convert_end_to_end(tmp_path: Path) -> None:
     assert formats["mxfp4_e2m1_g32_e8m0"] == 6
     assert formats["fp32"] == 3
     assert formats["bf16"] == len(_expected_names()) - 6 - 3
+
+
+def _write_mini_dflash2(directory: Path, *, hidden: int = 128) -> None:
+    config = {
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "is_causal": False,
+        "hidden_size": hidden,
+        "vocab_size": 32,
+        "draft_vocab_size": 32,
+        "intermediate_size": 256,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "num_hidden_layers": 2,
+        "num_target_layers": 4,
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "layer_types": ["sliding_attention", "full_attention"],
+        "sliding_window": 128,
+        "no_rope_layers": [1],
+        "dflash_config": {
+            "target_layer_ids": [0, 3],
+            "mask_token_id": 1,
+            "block_size": 16,
+            "conv_kernel_size": 4,
+            "conv_group_size": 16,
+            "selector_rank": 16,
+            "selector_top_k": 4,
+            "tap_mode": "block_readout",
+        },
+    }
+    (directory / "config.json").write_text(json.dumps(config))
+    h, inter, q, kv, d, taps, groups, rank, vocab = hidden, 256, 128, 64, 32, 4, hidden // 16, 16, 32
+    tensors = {
+        "fc.weight": torch.zeros((h, 2 * h), dtype=torch.bfloat16),
+        "hidden_norm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "norm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "candidate_selector.hidden_projection.weight": torch.zeros((rank, h), dtype=torch.bfloat16),
+        "candidate_selector.predecessor_codebook": torch.zeros((vocab, rank), dtype=torch.bfloat16),
+        "candidate_selector.successor_codebook": torch.zeros((vocab, rank), dtype=torch.bfloat16),
+    }
+    for i in range(2):
+        p = f"layers.{i}."
+        tensors.update(
+            {
+                p + "input_layernorm.weight": torch.ones((h,), dtype=torch.bfloat16),
+                p + "post_attention_layernorm.weight": torch.ones((h,), dtype=torch.bfloat16),
+                p + "self_attn.q_proj.weight": torch.zeros((q, h), dtype=torch.bfloat16),
+                p + "self_attn.k_proj.weight": torch.zeros((kv, h), dtype=torch.bfloat16),
+                p + "self_attn.v_proj.weight": torch.zeros((kv, h), dtype=torch.bfloat16),
+                p + "self_attn.o_proj.weight": torch.zeros((h, q), dtype=torch.bfloat16),
+                p + "self_attn.q_norm.weight": torch.ones((d,), dtype=torch.bfloat16),
+                p + "self_attn.k_norm.weight": torch.ones((d,), dtype=torch.bfloat16),
+                p + "mlp.gate_proj.weight": torch.zeros((inter, h), dtype=torch.bfloat16),
+                p + "mlp.up_proj.weight": torch.zeros((inter, h), dtype=torch.bfloat16),
+                p + "mlp.down_proj.weight": torch.zeros((h, inter), dtype=torch.bfloat16),
+                p + "attention_conv.base_kernel": torch.zeros((2, taps, h), dtype=torch.bfloat16),
+                p + "attention_conv.kernel_projection.weight": torch.zeros((2 * taps * groups, h), dtype=torch.bfloat16),
+                p + "mlp_conv.base_kernel": torch.zeros((2, taps, h), dtype=torch.bfloat16),
+                p + "mlp_conv.kernel_projection.weight": torch.zeros((2 * taps * groups, h), dtype=torch.bfloat16),
+            }
+        )
+    save_file(tensors, str(directory / "model.safetensors"))
+
+
+def test_convert_dflash2_companion(tmp_path: Path) -> None:
+    base_dir = tmp_path / "base"
+    draft_dir = tmp_path / "draft"
+    base_dir.mkdir()
+    draft_dir.mkdir()
+    _write_mini_checkpoint(base_dir)
+    params = _mini_params()
+    params["dim"] = 128
+    (base_dir / "params.json").write_text(json.dumps(params))
+    _write_mini_dflash2(draft_dir, hidden=128)
+    base = SafetensorsSource(base_dir)
+    draft = SafetensorsSource(draft_dir)
+
+    for recipe_name in ("nemochonk_dflash2", "nemochonk_dflash2_nvfp4_mlp"):
+        model = nemochonk.build_dflash2_companion(base, draft)
+        recipe = Recipe(model)
+        RECIPES[recipe_name](model, recipe, None)
+        out = tmp_path / f"{recipe_name}.infernix"
+        report = convert(model, recipe, out, device="cpu", rows_per_chunk=128)
+        assert out.exists()
+        assert set(report["components"]) == {"dflash2"}
+        cfg = report["components"]["dflash2"]["config"]
+        assert cfg["no_rope_layers"] == [1]
+        assert cfg["layer_types"] == ["sliding_attention", "full_attention"]
+        assert cfg["dflash_config"]["conv_kernel_size"] == 4
+        assert cfg["dflash_config"]["tap_mode"] == "block_readout"
+        assert cfg["dflash_config"]["block_size"] == 16
+        assert cfg["target_config"]["architectures"] == ["NemoChonkForCausalLM"]
+        if recipe_name == "nemochonk_dflash2_nvfp4_mlp":
+            assert report["formats"]["nvfp4"] == 4
+            assert report["formats"]["q8_g32_fp16"] == 5
+        else:
+            assert "nvfp4" not in report["formats"]
+            assert report["formats"]["q8_g32_fp16"] == 9

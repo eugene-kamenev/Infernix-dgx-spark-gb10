@@ -18,7 +18,8 @@ struct Plan {
 bool registered(int hidden, int input_rows) {
     return (hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) ||
            (hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) ||
-           (hidden == 3072 && (input_rows == 4096 || input_rows == 9216)) ||
+           (hidden == 3072 && (input_rows == 3072 || input_rows == 4096 || input_rows == 9216 ||
+                               input_rows == 12288)) ||
            (hidden == 2304 && (input_rows == 4096 || input_rows == 6912)) ||
            (hidden == 2048 && (input_rows == 2048 || input_rows == 6144));
 }
@@ -32,7 +33,7 @@ Plan resolve_plan(int hidden, int input_rows, int width, int batch) {
     if (!registered(hidden, input_rows))
         throw std::invalid_argument(
             "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), "
-            "(3072, 4096|9216), (2304, 4096|6912) or (2048, 2048|6144)");
+            "(3072, 3072|4096|9216|12288), (2304, 4096|6912) or (2048, 2048|6144)");
     if (width < 2 || width > 16 || batch < 1 || batch > 8)
         throw std::invalid_argument("linear dynamic grouped conv add: invalid W/B profile");
     const int columns = width * batch;
@@ -50,7 +51,11 @@ Plan resolve_plan(int hidden, int input_rows, int width, int batch) {
 }
 } // namespace
 
-bool nvfp4_parent_registered(int hidden, int input_rows) noexcept { return hidden == 2304 && input_rows == 6912; }
+bool nvfp4_parent_registered(int hidden, int input_rows) noexcept {
+    return (hidden == 2304 && input_rows == 6912) ||
+           (hidden == 3072 && (input_rows == 12288 || input_rows == 3072)) ||
+           (hidden == 1536 && input_rows == 3072);
+}
 
 std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     int hidden, int input_rows, int min_width, int max_width, int min_batch, int max_batch, QType qtype) {

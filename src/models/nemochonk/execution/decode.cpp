@@ -52,6 +52,15 @@ DecodeGraph::~DecodeGraph() noexcept {
     if (d_token != nullptr) { (void)cudaFree(d_token); }
 }
 
+BatchGraphSharedScratch::~BatchGraphSharedScratch() noexcept {
+    dsa_arena.reset();
+    graph_arena.reset();
+    if (d_idx != nullptr) { (void)cudaFree(d_idx); }
+    if (d_lens != nullptr) { (void)cudaFree(d_lens); }
+    if (d_scores != nullptr) { (void)cudaFree(d_scores); }
+    if (d_gdp_ptrs != nullptr) { (void)cudaFree(d_gdp_ptrs); }
+}
+
 void BatchDecodeGraph::reset_segments() noexcept {
     for (cudaGraphExec_t exec : segments) {
         if (exec != nullptr) { (void)cudaGraphExecDestroy(exec); }

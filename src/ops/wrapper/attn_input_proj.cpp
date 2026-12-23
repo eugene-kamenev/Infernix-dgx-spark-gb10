@@ -347,7 +347,9 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
         throw std::invalid_argument("attn_input_proj: unsupported Q8 Q/K/V profile");
     }
     const bool qwen4_35b_dflash2 = hidden == 2048 && query_key_value_weight.n == 2560;
-    const std::int32_t q_rows    = qwen4_35b_dflash2 ? 2048 : 4096;
+    const bool nemochonk_dflash2 = hidden == 3072 && query_key_value_weight.n == 5120;
+    const std::int32_t q_rows =
+        qwen4_35b_dflash2 ? 2048 : (nemochonk_dflash2 ? 3072 : 4096);
     const std::int32_t kv_rows   = qwen4_35b_dflash2 ? 256 : 1024;
     const std::int32_t rows      = q_rows + 2 * kv_rows;
     require_matrix(x, hidden, cols, "x");

@@ -195,6 +195,19 @@ tokens); the single-window recipe is the one that leaves the rest of the memory 
 drafting is documented as single-request in `tools/run_inkling2_mini.sh`; the lanes themselves start
 with the engine's concurrency. No throughput benchmark has been taken yet.
 
+## NemoChonk-Nano-95B-A7B-Preview
+
+| File | Lanes | Window per lane | KV pool | Drafter |
+|---|---:|---:|---|---|
+| `nemochonk-nano-fastest.toml` | 8 | 262,144 | 524,288 tokens (FP8 KV + indexer) | `DFlash2` (`models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/...`) + SuffixAutomaton n-gram |
+| `nemochonk-nano-mtp.toml` | 8 | 262,144 | 524,288 tokens (FP8 KV + indexer) | Native adaptive `MTP` + SuffixAutomaton n-gram (no companion drafter) |
+
+Both recipes enable `--vision` (Pixtral + Mistral3 `patch_merge`), 16,384-token prefill chunks, FP16
+GDP state, and `reasoning-effort = "high"`. [`presets/nemochonk-nano-fast.sh`](../presets/nemochonk-nano-fast.sh)
+automatically selects `nemochonk-nano-fastest.toml` when the DFlash2 drafter is present and falls back
+to `nemochonk-nano-mtp.toml` when absent; [`presets/nemochonk-nano-mtp.sh`](../presets/nemochonk-nano-mtp.sh)
+always launches `nemochonk-nano-mtp.toml`.
+
 ## Measured on FastQ-RHT16 (2026-11-28, A4)
 
 Harness: `infernix_bench` over the public Engine route, artifact and n-gram volume from `models/`, INT8

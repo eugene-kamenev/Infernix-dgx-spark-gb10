@@ -17,18 +17,19 @@ constexpr std::int32_t kHeadDim = 128;
 constexpr float kExpectedScale  = 0.08838834764831844055f;
 
 bool registered_window(std::uint32_t window) {
-    return window == 2048 || window == 4096 || window == 8192;
+    return window == 0 || window == 2048 || window == 4096 || window == 8192;
 }
 
 void require_profile(AttentionHeadGeometry geometry, std::uint32_t window, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
         !((geometry.query_heads == 32 && geometry.kv_heads == 8) ||
+          (geometry.query_heads == 24 && geometry.kv_heads == 8) ||
           (geometry.query_heads == 16 && geometry.kv_heads == 2))) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
     if (!registered_window(window)) {
         throw std::invalid_argument(std::string(op) +
-                                    ": supported windows are 2048, 4096 and 8192");
+                                    ": supported windows are 0 (full linear), 2048, 4096 and 8192");
     }
 }
 
@@ -49,11 +50,14 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
 }
 
 void validate_context(const CyclicKVCacheLayerView& context, std::int32_t kv_heads, std::uint32_t window,
-                      const char* op) {
+                      std::uint32_t max_context, const char* op) {
+    const bool valid_capacity =
+        window > 0 ? context.capacity == window
+                   : (context.capacity > 0U && context.capacity >= max_context);
     if (context.num_kv_heads != static_cast<std::uint32_t>(kv_heads) || context.head_dim != kHeadDim ||
-        context.capacity != window || context.padded_capacity < context.capacity ||
+        !valid_capacity || context.padded_capacity < context.capacity ||
         context.lane_capacity <= 0) {
-        throw std::invalid_argument(std::string(op) + ": invalid cyclic context");
+        throw std::invalid_argument(std::string(op) + ": invalid context cache");
     }
     if (context.padded_capacity >
         static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -154,12 +158,12 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     require_contiguous_nonnull(valid_columns, op, "valid columns");
     require_contiguous_nonnull(lanes, op, "lanes");
     require_contiguous_nonnull(out, op, "out");
-    validate_context(context, geometry.kv_heads, window, op);
     if (envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("sliding_window_attention: invalid execution envelope");
     }
+    validate_context(context, geometry.kv_heads, window, envelope.max_context, op);
     if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1e-7f) {
         throw std::invalid_argument("sliding_window_attention: scale must be 1/sqrt(128)");
     }

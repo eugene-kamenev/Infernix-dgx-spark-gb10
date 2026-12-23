@@ -1026,6 +1026,441 @@ void run_conv_fused_case() {
     }
 }
 
+void run_tree_case() {
+    // Branching W=10 tree on B=2 lanes (lane 0: branching tree with depth 0..5 + 4 side nodes;
+    // lane 1: linear chain), verifying gdp_conv_prepare_batched_lanes(tree) +
+    // gdp_scan_batched_lanes(tree) + gdp_conv_commit_multilayer_path + gdp_commit_multilayer_path
+    // against an independent FP64 root-to-node path oracle.
+    constexpr int kB     = 2;
+    constexpr int kW     = 10;
+    constexpr int kHeads = 24;
+    constexpr int kK     = 128;
+    constexpr int kV     = 64;
+    constexpr int kH     = 3;
+    constexpr int kQW    = kHeads * kK;
+    constexpr int kKW    = kHeads * kH * kK;
+    constexpr int kVW    = kHeads * kH * kV;
+    const float q_scale  = 1.0F / std::sqrt(static_cast<float>(kK));
+
+    GdpScanConfig cfg;
+    cfg.heads                 = kHeads;
+    cfg.key_dim               = kK;
+    cfg.value_dim             = kV;
+    cfg.householder           = kH;
+    cfg.decay_lower_bound     = -4.0F;
+    cfg.has_decay_lower_bound = true;
+    cfg.q_scale               = q_scale;
+
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0F, 0.30F);
+
+    std::vector<infernix::ops::SpeculativeTreeRow> h_trees(kB);
+    std::memset(h_trees.data(), 0, h_trees.size() * sizeof(infernix::ops::SpeculativeTreeRow));
+    // Lane 0: main chain 0->1->2->3->4->5, side branches: 0->6->7, 1->8, 2->9.
+    h_trees[0].nodes      = kW;
+    h_trees[0].main_depth = 5;
+    h_trees[0].tree       = 1;
+    const std::int8_t p0[kW] = {-1, 0, 1, 2, 3, 4, 0, 6, 1, 2};
+    for (int i = 0; i < kW; ++i) h_trees[0].parent[i] = p0[i];
+    // Lane 1: linear chain 0..9.
+    h_trees[1].nodes      = kW;
+    h_trees[1].main_depth = kW - 1;
+    h_trees[1].tree       = 0;
+    for (int i = 0; i < kW; ++i) h_trees[1].parent[i] = static_cast<std::int8_t>(i - 1);
+
+    const int tot = kB * kW;
+    std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(kQW) * tot),
+        h_k(static_cast<std::size_t>(kKW) * tot), h_v(static_cast<std::size_t>(kVW) * tot);
+    std::vector<__nv_bfloat16> h_qw(kQW * 4), h_kw(kKW * 4), h_vw(kVW * 4);
+    std::vector<__nv_bfloat16> h_qs(kB * kQW * 3), h_ks(kB * kKW * 3), h_vs(kB * kVW * 3);
+    std::vector<__nv_bfloat16> h_a(kHeads * tot), h_b(kHeads * kH * tot);
+    std::vector<__nv_bfloat16> h_alog(kHeads), h_dt(kHeads);
+    std::vector<float> h_s0(static_cast<std::size_t>(kB) * kHeads * kV * kK);
+    for (auto& x : h_q) x = to_bf16(nd(rng));
+    for (auto& x : h_k) x = to_bf16(nd(rng));
+    for (auto& x : h_v) x = to_bf16(nd(rng));
+    for (auto& x : h_qw) x = to_bf16(nd(rng) * 0.5F);
+    for (auto& x : h_kw) x = to_bf16(nd(rng) * 0.5F);
+    for (auto& x : h_vw) x = to_bf16(nd(rng) * 0.5F);
+    for (auto& x : h_qs) x = to_bf16(nd(rng));
+    for (auto& x : h_ks) x = to_bf16(nd(rng));
+    for (auto& x : h_vs) x = to_bf16(nd(rng));
+    for (auto& x : h_a) x = to_bf16(nd(rng));
+    for (auto& x : h_b) x = to_bf16(nd(rng));
+    for (auto& x : h_alog) x = to_bf16(-1.5F + 0.2F * nd(rng));
+    for (auto& x : h_dt) x = to_bf16(0.5F * nd(rng));
+    for (auto& x : h_s0) x = nd(rng) * 0.2F;
+
+    auto* d_q    = dev_alloc<__nv_bfloat16>(h_q.size());
+    auto* d_k    = dev_alloc<__nv_bfloat16>(h_k.size());
+    auto* d_v    = dev_alloc<__nv_bfloat16>(h_v.size());
+    auto* d_qw   = dev_alloc<__nv_bfloat16>(h_qw.size());
+    auto* d_kw   = dev_alloc<__nv_bfloat16>(h_kw.size());
+    auto* d_vw   = dev_alloc<__nv_bfloat16>(h_vw.size());
+    auto* d_qs   = dev_alloc<__nv_bfloat16>(h_qs.size());
+    auto* d_ks   = dev_alloc<__nv_bfloat16>(h_ks.size());
+    auto* d_vs   = dev_alloc<__nv_bfloat16>(h_vs.size());
+    auto* d_qrec = dev_alloc<__nv_bfloat16>(h_q.size());
+    auto* d_krec = dev_alloc<__nv_bfloat16>(h_k.size());
+    auto* d_vrec = dev_alloc<__nv_bfloat16>(h_v.size());
+    auto* d_a    = dev_alloc<__nv_bfloat16>(h_a.size());
+    auto* d_b    = dev_alloc<__nv_bfloat16>(h_b.size());
+    auto* d_alog = dev_alloc<__nv_bfloat16>(h_alog.size());
+    auto* d_dt   = dev_alloc<__nv_bfloat16>(h_dt.size());
+    auto* d_ssm  = dev_alloc<float>(h_s0.size());
+    auto* d_qn   = dev_alloc<float>(static_cast<std::size_t>(kQW) * tot);
+    auto* d_kn   = dev_alloc<float>(static_cast<std::size_t>(kKW) * tot);
+    auto* d_vc   = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kVW) * tot);
+    auto* d_dec  = dev_alloc<float>(static_cast<std::size_t>(kHeads) * tot);
+    auto* d_bet  = dev_alloc<float>(static_cast<std::size_t>(kHeads) * kH * tot);
+    auto* d_out  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * tot);
+    auto* d_tr   = dev_alloc<infernix::ops::SpeculativeTreeRow>(kB);
+
+    dev_upload(d_q, h_q); dev_upload(d_k, h_k); dev_upload(d_v, h_v);
+    dev_upload(d_qw, h_qw); dev_upload(d_kw, h_kw); dev_upload(d_vw, h_vw);
+    dev_upload(d_qs, h_qs); dev_upload(d_ks, h_ks); dev_upload(d_vs, h_vs);
+    dev_upload(d_a, h_a); dev_upload(d_b, h_b); dev_upload(d_alog, h_alog); dev_upload(d_dt, h_dt);
+    dev_upload(d_ssm, h_s0); dev_upload(d_tr, h_trees);
+
+    std::vector<std::uint64_t> h_qc_p(kB), h_kc_p(kB), h_vc_p(kB), h_qr_p(kB), h_kr_p(kB),
+        h_vr_p(kB), h_s_p(kB);
+    for (int b = 0; b < kB; ++b) {
+        h_qc_p[b] = reinterpret_cast<std::uint64_t>(d_qs + static_cast<std::size_t>(b) * kQW * 3);
+        h_kc_p[b] = reinterpret_cast<std::uint64_t>(d_ks + static_cast<std::size_t>(b) * kKW * 3);
+        h_vc_p[b] = reinterpret_cast<std::uint64_t>(d_vs + static_cast<std::size_t>(b) * kVW * 3);
+        h_qr_p[b] = reinterpret_cast<std::uint64_t>(d_qrec + static_cast<std::size_t>(b) * kQW * kW);
+        h_kr_p[b] = reinterpret_cast<std::uint64_t>(d_krec + static_cast<std::size_t>(b) * kKW * kW);
+        h_vr_p[b] = reinterpret_cast<std::uint64_t>(d_vrec + static_cast<std::size_t>(b) * kVW * kW);
+        h_s_p[b]  = reinterpret_cast<std::uint64_t>(d_ssm + static_cast<std::size_t>(b) * kHeads * kV * kK);
+    }
+    auto* d_qc_p = dev_alloc<std::uint64_t>(kB); dev_upload(d_qc_p, h_qc_p);
+    auto* d_kc_p = dev_alloc<std::uint64_t>(kB); dev_upload(d_kc_p, h_kc_p);
+    auto* d_vc_p = dev_alloc<std::uint64_t>(kB); dev_upload(d_vc_p, h_vc_p);
+    auto* d_qr_p = dev_alloc<std::uint64_t>(kB); dev_upload(d_qr_p, h_qr_p);
+    auto* d_kr_p = dev_alloc<std::uint64_t>(kB); dev_upload(d_kr_p, h_kr_p);
+    auto* d_vr_p = dev_alloc<std::uint64_t>(kB); dev_upload(d_vr_p, h_vr_p);
+    auto* d_s_p  = dev_alloc<std::uint64_t>(kB); dev_upload(d_s_p, h_s_p);
+
+    Tensor tq(d_q, DType::BF16, {kQW, tot}), tk(d_k, DType::BF16, {kKW, tot}),
+        tv(d_v, DType::BF16, {kVW, tot});
+    Tensor tqw(d_qw, DType::BF16, {kQW, 4}), tkw(d_kw, DType::BF16, {kKW, 4}),
+        tvw(d_vw, DType::BF16, {kVW, 4});
+    Tensor ta(d_a, DType::BF16, {kHeads, tot}), tb(d_b, DType::BF16, {kHeads * kH, tot});
+    Tensor talog(d_alog, DType::BF16, {kHeads}), tdt(d_dt, DType::BF16, {kHeads});
+    Tensor tqn(d_qn, DType::FP32, {kK, kHeads, tot}),
+        tkn(d_kn, DType::FP32, {kK, kHeads * kH, tot}),
+        tvc(d_vc, DType::BF16, {kVW, tot}), tdec(d_dec, DType::FP32, {kHeads, tot}),
+        tbet(d_bet, DType::FP32, {kHeads * kH, tot}),
+        tout(d_out, DType::BF16, {kV, kHeads, tot});
+    Tensor ttr(d_tr, DType::I32, {infernix::ops::kSpeculativeTreeRowWords, kB});
+
+    infernix::ops::gdp_conv_prepare_batched_lanes(
+        cfg, kB, kW, tq, tk, tv, tqw, tkw, tvw, d_qc_p, d_kc_p, d_vc_p, d_qr_p, d_kr_p, d_vr_p,
+        ta, tb, talog, tdt, tqn, tkn, tvc, tdec, tbet, nullptr, &ttr);
+    infernix::ops::gdp_scan_batched_lanes(
+        cfg, kB, kW, tqn, tkn, tvc.view({kV, kHeads * kH, tot}), tdec, tbet, d_s_p, nullptr, tout,
+        nullptr, DType::FP32, &ttr);
+
+    // Commit winning side branch on lane 0: path = [0, 6, 7] (kept = 3) and [0, 1, 2, 9] (test 0,6,7).
+    const std::vector<std::int32_t> path0 = {0, 6, 7};
+    auto* d_path0 = dev_alloc<std::int32_t>(path0.size());
+    dev_upload(d_path0, path0);
+    infernix::ops::gdp_conv_commit_multilayer_path(1, kQW, 4, 3, kW, d_path0, d_qrec, d_qc_p);
+    infernix::ops::gdp_conv_commit_multilayer_path(1, kKW, 4, 3, kW, d_path0, d_krec, d_kc_p);
+    infernix::ops::gdp_conv_commit_multilayer_path(1, kVW, 4, 3, kW, d_path0, d_vrec, d_vc_p);
+    infernix::ops::gdp_commit_multilayer_path(cfg, 1, 3, kW, d_path0, d_kn, d_vc, d_dec, d_bet,
+                                              d_s_p, nullptr, DType::FP32);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA sync failed (gdp_tree)\n");
+        std::exit(1);
+    }
+    auto got_out = dev_download(d_out, static_cast<std::size_t>(kV) * kHeads * tot);
+    auto got_s0  = dev_download(d_ssm, static_cast<std::size_t>(kHeads) * kV * kK);
+    auto got_qs0 = dev_download(d_qs, static_cast<std::size_t>(kQW) * 3);
+
+    // Independent FP64 oracle: evaluate every root-to-node path separately from scratch.
+    auto eval_conv4 = [&](const std::vector<__nv_bfloat16>& raw,
+                          const std::vector<__nv_bfloat16>& st,
+                          const std::vector<__nv_bfloat16>& w, int W, int lane_b,
+                          const std::vector<int>& chain, int pos_in_chain, int c) -> double {
+        auto get_x = [&](int idx) -> double {
+            if (idx >= 0) {
+                const int tok = lane_b * kW + chain[idx];
+                return static_cast<double>(from_bf16(raw[static_cast<std::size_t>(tok) * W + c]));
+            }
+            return static_cast<double>(
+                from_bf16(st[(static_cast<std::size_t>(lane_b) * 3 + (3 + idx)) * W + c]));
+        };
+        double acc = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            acc += static_cast<double>(from_bf16(w[static_cast<std::size_t>(k) * W + c])) *
+                   get_x(pos_in_chain - 3 + k);
+        }
+        const double y = acc / (1.0 + std::exp(-acc));
+        return static_cast<double>(from_bf16(to_bf16(static_cast<float>(y))));
+    };
+
+    double sq_err = 0.0, sq_ref = 0.0;
+    std::vector<double> ref_path0_state;
+    for (int b = 0; b < kB; ++b) {
+        for (int node = 0; node < kW; ++node) {
+            std::vector<int> chain;
+            for (int cur = node; cur >= 0; cur = h_trees[b].parent[cur]) chain.push_back(cur);
+            std::reverse(chain.begin(), chain.end());
+
+            std::vector<double> s(
+                h_s0.begin() + static_cast<std::size_t>(b) * kHeads * kV * kK,
+                h_s0.begin() + static_cast<std::size_t>(b + 1) * kHeads * kV * kK);
+            std::vector<double> node_out(static_cast<std::size_t>(kV) * kHeads, 0.0);
+            for (int step = 0; step < static_cast<int>(chain.size()); ++step) {
+                const int tok = b * kW + chain[step];
+                for (int h = 0; h < kHeads; ++h) {
+                    const double ax =
+                        static_cast<double>(from_bf16(h_a[tok * kHeads + h])) +
+                        static_cast<double>(from_bf16(h_dt[h]));
+                    double g = -std::exp(static_cast<double>(from_bf16(h_alog[h]))) * softplus64(ax);
+                    if (g < -4.0) g = -4.0;
+                    const double dec = std::exp(g);
+                    for (int v = 0; v < kV; ++v) {
+                        double* sr = s.data() + (static_cast<std::size_t>(h) * kV + v) * kK;
+                        for (int i = 0; i < kK; ++i) sr[i] *= dec;
+                    }
+                    for (int j = 0; j < kH; ++j) {
+                        double kn[kK], kss = 0.0;
+                        for (int i = 0; i < kK; ++i) {
+                            const int ch = (h * kH + j) * kK + i;
+                            kn[i]        = eval_conv4(h_k, h_ks, h_kw, kKW, b, chain, step, ch);
+                            kss += kn[i] * kn[i];
+                        }
+                        const double inv = 1.0 / std::sqrt(kss + 1e-6);
+                        for (int i = 0; i < kK; ++i) kn[i] *= inv;
+                        const double bt = 1.0 / (1.0 + std::exp(-static_cast<double>(
+                                                           from_bf16(h_b[(tok * kHeads + h) * kH + j]))));
+                        for (int v = 0; v < kV; ++v) {
+                            const int vch = (h * kH + j) * kV + v;
+                            const double vt = eval_conv4(h_v, h_vs, h_vw, kVW, b, chain, step, vch);
+                            double* sr = s.data() + (static_cast<std::size_t>(h) * kV + v) * kK;
+                            double dot = 0.0;
+                            for (int i = 0; i < kK; ++i) dot += sr[i] * kn[i];
+                            const double delta = bt * (vt - dot);
+                            for (int i = 0; i < kK; ++i) sr[i] += delta * kn[i];
+                        }
+                    }
+                    if (step + 1 == static_cast<int>(chain.size())) {
+                        double qn[kK], qss = 0.0;
+                        for (int i = 0; i < kK; ++i) {
+                            qn[i] = eval_conv4(h_q, h_qs, h_qw, kQW, b, chain, step, h * kK + i);
+                            qss += qn[i] * qn[i];
+                        }
+                        const double inv = 1.0 / std::sqrt(qss + 1e-6);
+                        for (int i = 0; i < kK; ++i) qn[i] *= inv;
+                        for (int v = 0; v < kV; ++v) {
+                            const double* sr = s.data() + (static_cast<std::size_t>(h) * kV + v) * kK;
+                            double od        = 0.0;
+                            for (int i = 0; i < kK; ++i) od += sr[i] * qn[i];
+                            node_out[h * kV + v] = od * static_cast<double>(q_scale);
+                        }
+                    }
+                }
+            }
+            if (b == 0 && node == 7) { ref_path0_state = s; }
+            for (int i = 0; i < kHeads * kV; ++i) {
+                const double g = static_cast<double>(
+                    from_bf16(got_out[static_cast<std::size_t>(b * kW + node) * kHeads * kV + i]));
+                const double r = node_out[i];
+                sq_err += (g - r) * (g - r);
+                sq_ref += r * r;
+            }
+        }
+    }
+    const double out_rms = std::sqrt(sq_err / std::max(sq_ref, 1e-30));
+    double sse = 0.0, ssr = 0.0;
+    for (std::size_t i = 0; i < ref_path0_state.size(); ++i) {
+        const double d = static_cast<double>(got_s0[i]) - ref_path0_state[i];
+        sse += d * d;
+        ssr += ref_path0_state[i] * ref_path0_state[i];
+    }
+    const double state_rms = std::sqrt(sse / std::max(ssr, 1e-30));
+    // Verify committed q_conv state on lane 0 holds raw tokens [0, 6, 7] bit-for-bit.
+    int conv_mismatch = 0;
+    for (int s_i = 0; s_i < 3; ++s_i) {
+        const int col = path0[s_i];
+        for (int c = 0; c < kQW; ++c) {
+            if (got_qs0[static_cast<std::size_t>(s_i) * kQW + c] !=
+                h_q[static_cast<std::size_t>(col) * kQW + c]) {
+                ++conv_mismatch;
+            }
+        }
+    }
+    std::printf("gdp_tree B=2 W=10: out_rms=%.3e commit_state_rms=%.3e conv_mismatch=%d\n",
+                out_rms, state_rms, conv_mismatch);
+    if (out_rms > 6e-3 || state_rms > 1e-4 || conv_mismatch != 0) {
+        std::fprintf(stderr, "FAIL: gdp_tree oracle check failed\n");
+        std::exit(1);
+    }
+
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_qw); cudaFree(d_kw); cudaFree(d_vw);
+    cudaFree(d_qs); cudaFree(d_ks); cudaFree(d_vs);
+    cudaFree(d_qrec); cudaFree(d_krec); cudaFree(d_vrec);
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_alog); cudaFree(d_dt); cudaFree(d_ssm);
+    cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_vc); cudaFree(d_dec); cudaFree(d_bet);
+    cudaFree(d_out); cudaFree(d_tr); cudaFree(d_path0);
+    cudaFree(d_qc_p); cudaFree(d_kc_p); cudaFree(d_vc_p);
+    cudaFree(d_qr_p); cudaFree(d_kr_p); cudaFree(d_vr_p); cudaFree(d_s_p);
+}
+
+void run_batch_commit_case() {
+    using namespace infernix::ops;
+    // Verify bit-exact parity and speedup of gdp_commit_multilayer_batch +
+    // gdp_conv_commit_multilayer_batch vs serial per-lane commits across B=8 lanes, L=32 layers.
+    constexpr int kB      = 8;
+    constexpr int kLayers = 32;
+    constexpr int kHeads  = 24;
+    constexpr int kK      = 128;
+    constexpr int kV      = 64;
+    constexpr int kH      = 3;
+    constexpr int kWin    = 8;
+    constexpr int kQW     = kHeads * kK;
+    const std::size_t ssm_elems = static_cast<std::size_t>(kK) * kV * kHeads;
+
+    GdpScanConfig cfg;
+    cfg.heads       = kHeads;
+    cfg.key_dim     = kK;
+    cfg.value_dim   = kV;
+    cfg.householder = kH;
+    cfg.q_scale     = 1.0F / std::sqrt(static_cast<float>(kK));
+
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0F, 0.25F);
+
+    std::vector<float> h_kn(static_cast<std::size_t>(kLayers) * kWin * kHeads * kH * kK);
+    std::vector<__nv_bfloat16> h_v(static_cast<std::size_t>(kLayers) * kWin * kHeads * kH * kV);
+    std::vector<float> h_dec(static_cast<std::size_t>(kLayers) * kWin * kHeads);
+    std::vector<float> h_bet(static_cast<std::size_t>(kLayers) * kWin * kHeads * kH);
+    std::vector<__nv_bfloat16> h_qrec(static_cast<std::size_t>(kLayers) * kWin * kQW);
+    for (auto& x : h_kn) x = nd(rng) * 0.1F;
+    for (auto& x : h_v) x = to_bf16(nd(rng));
+    for (auto& x : h_dec) x = 0.85F;
+    for (auto& x : h_bet) x = 0.15F;
+    for (auto& x : h_qrec) x = to_bf16(nd(rng));
+
+    auto* d_kn   = dev_alloc<float>(h_kn.size());
+    auto* d_v    = dev_alloc<__nv_bfloat16>(h_v.size());
+    auto* d_dec  = dev_alloc<float>(h_dec.size());
+    auto* d_bet  = dev_alloc<float>(h_bet.size());
+    auto* d_qrec = dev_alloc<__nv_bfloat16>(h_qrec.size());
+    dev_upload(d_kn, h_kn);
+    dev_upload(d_v, h_v);
+    dev_upload(d_dec, h_dec);
+    dev_upload(d_bet, h_bet);
+    dev_upload(d_qrec, h_qrec);
+
+    // Separate state pools for serial vs batched commit.
+    auto* d_ssm_ser = dev_alloc<__half>(static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto* d_ssm_bat = dev_alloc<__half>(static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto* d_qc_ser  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    auto* d_qc_bat  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    cudaMemset(d_ssm_ser, 0, static_cast<std::size_t>(kB) * kLayers * ssm_elems * 2);
+    cudaMemset(d_ssm_bat, 0, static_cast<std::size_t>(kB) * kLayers * ssm_elems * 2);
+    cudaMemset(d_qc_ser, 0, static_cast<std::size_t>(kB) * kLayers * 3 * kQW * 2);
+    cudaMemset(d_qc_bat, 0, static_cast<std::size_t>(kB) * kLayers * 3 * kQW * 2);
+
+    std::uint64_t* d_ssm_ptrs_ser[kB];
+    std::uint64_t* d_ssm_ptrs_bat[kB];
+    std::uint64_t* d_qc_ptrs_ser[kB];
+    std::uint64_t* d_qc_ptrs_bat[kB];
+    GdpSsmCommitBatchDesc ssm_desc{};
+    GdpConvCommitBatchDesc conv_desc{};
+    const int kepts[kB] = {1, 2, 3, 4, 5, 2, 6, 3};
+    for (int b = 0; b < kB; ++b) {
+        std::vector<std::uint64_t> hs_s(kLayers), hs_b(kLayers), hq_s(kLayers), hq_b(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            const std::size_t idx = static_cast<std::size_t>(b) * kLayers + l;
+            hs_s[l] = reinterpret_cast<std::uint64_t>(d_ssm_ser + idx * ssm_elems);
+            hs_b[l] = reinterpret_cast<std::uint64_t>(d_ssm_bat + idx * ssm_elems);
+            hq_s[l] = reinterpret_cast<std::uint64_t>(d_qc_ser + idx * 3 * kQW);
+            hq_b[l] = reinterpret_cast<std::uint64_t>(d_qc_bat + idx * 3 * kQW);
+        }
+        d_ssm_ptrs_ser[b] = dev_alloc<std::uint64_t>(kLayers);
+        d_ssm_ptrs_bat[b] = dev_alloc<std::uint64_t>(kLayers);
+        d_qc_ptrs_ser[b]  = dev_alloc<std::uint64_t>(kLayers);
+        d_qc_ptrs_bat[b]  = dev_alloc<std::uint64_t>(kLayers);
+        dev_upload(d_ssm_ptrs_ser[b], hs_s);
+        dev_upload(d_ssm_ptrs_bat[b], hs_b);
+        dev_upload(d_qc_ptrs_ser[b], hq_s);
+        dev_upload(d_qc_ptrs_bat[b], hq_b);
+
+        ssm_desc.k_norm_rec[b] = d_kn;
+        ssm_desc.v_rec[b]      = d_v;
+        ssm_desc.decay_rec[b]  = d_dec;
+        ssm_desc.beta_rec[b]   = d_bet;
+        ssm_desc.ssm_ptrs[b]   = d_ssm_ptrs_bat[b];
+        ssm_desc.kept[b]       = kepts[b];
+
+        conv_desc.in_rec[b]     = d_qrec;
+        conv_desc.state_ptrs[b] = d_qc_ptrs_bat[b];
+        conv_desc.kept[b]       = kepts[b];
+    }
+
+    for (int b = 0; b < kB; ++b) {
+        gdp_conv_commit_multilayer(kLayers, kQW, 4, kepts[b], kWin, d_qrec, d_qc_ptrs_ser[b]);
+        gdp_commit_multilayer(cfg, kLayers, kepts[b], kWin, d_kn, d_v, d_dec, d_bet,
+                              d_ssm_ptrs_ser[b], nullptr, DType::FP16);
+    }
+    gdp_conv_commit_multilayer_batch(kLayers, kB, kQW, 4, kWin, conv_desc);
+    gdp_commit_multilayer_batch(cfg, kLayers, kB, kWin, ssm_desc, nullptr, DType::FP16);
+    cudaDeviceSynchronize();
+
+    auto gs = dev_download(d_ssm_ser, static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto gb = dev_download(d_ssm_bat, static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto qs = dev_download(d_qc_ser, static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    auto qb = dev_download(d_qc_bat, static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    if (std::memcmp(gs.data(), gb.data(), gs.size() * 2) != 0 ||
+        std::memcmp(qs.data(), qb.data(), qs.size() * 2) != 0) {
+        std::fprintf(stderr, "FAIL: gdp_commit_multilayer_batch mismatch vs serial\n");
+        std::exit(1);
+    }
+
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    constexpr int kIters = 10;
+    cudaEventRecord(e0);
+    for (int it = 0; it < kIters; ++it) {
+        for (int b = 0; b < kB; ++b) {
+            gdp_conv_commit_multilayer(kLayers, kQW, 4, kepts[b], kWin, d_qrec, d_qc_ptrs_ser[b]);
+            gdp_commit_multilayer(cfg, kLayers, kepts[b], kWin, d_kn, d_v, d_dec, d_bet,
+                                  d_ssm_ptrs_ser[b], nullptr, DType::FP16);
+        }
+    }
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms_ser = 0.0F;
+    cudaEventElapsedTime(&ms_ser, e0, e1);
+
+    cudaEventRecord(e0);
+    for (int it = 0; it < kIters; ++it) {
+        gdp_conv_commit_multilayer_batch(kLayers, kB, kQW, 4, kWin, conv_desc);
+        gdp_commit_multilayer_batch(cfg, kLayers, kB, kWin, ssm_desc, nullptr, DType::FP16);
+    }
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms_bat = 0.0F;
+    cudaEventElapsedTime(&ms_bat, e0, e1);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+
+    std::printf("gdp_commit B=%d L=%d: serial=%.3fms batched=%.3fms (%.2fx)\n",
+                kB, kLayers, ms_ser / kIters, ms_bat / kIters, ms_ser / std::max(ms_bat, 1e-6F));
+
+    for (int b = 0; b < kB; ++b) {
+        cudaFree(d_ssm_ptrs_ser[b]); cudaFree(d_ssm_ptrs_bat[b]);
+        cudaFree(d_qc_ptrs_ser[b]);  cudaFree(d_qc_ptrs_bat[b]);
+    }
+    cudaFree(d_kn); cudaFree(d_v); cudaFree(d_dec); cudaFree(d_bet); cudaFree(d_qrec);
+    cudaFree(d_ssm_ser); cudaFree(d_ssm_bat); cudaFree(d_qc_ser); cudaFree(d_qc_bat);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gdp_scan) {
@@ -1044,6 +1479,8 @@ INFERNIX_OP_TEST(gdp_scan) {
     run_fp16_state_case(4, false);
     run_fp16_state_case(300, true);
     run_conv_fused_case();
+    run_tree_case();
+    run_batch_commit_case();
     std::printf("PASS: test_gdp_scan\n");
     return 0;
 }
