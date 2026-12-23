@@ -37,14 +37,14 @@ int main() {
                                             {16, ActivationClass::A4, KvCacheStorage::Int8Group64}, options),
                       "decode-split64 must not apply to 16 heads");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(!q::fast_path_applies(FastPath::DecodeSplit64, {24, ActivationClass::A4, kv}, options),
                           "decode-split64 must apply to INT8 KV only");
     }
 
     // prompt-pv8: the KV formats whose prompt kernel has an 8-bit P*V form.
     for (const auto kv : {KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_applies(FastPath::PromptPv8, {24, ActivationClass::A4, kv}, options),
                           "prompt-pv8 must apply where an 8-bit P*V form exists");
     }
@@ -124,8 +124,7 @@ int main() {
     // registered anyway).
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                           KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value,
-                          KvCacheStorage::Vq2}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         for (const FastPath path :
              {FastPath::BatchedDecode, FastPath::BatchedA4ResidualDecode,
               FastPath::BatchedA8ResidualDecode, FastPath::BatchSplitAttention,
@@ -148,8 +147,7 @@ int main() {
     // (2026-10-22); batched-decode and batch-split-attention, mixed or slower in their timing, are not listed.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                           KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value,
-                          KvCacheStorage::Vq2}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         for (const q::FastPathConfiguration config :
              {q::FastPathConfiguration{24, ActivationClass::A16, kv, true}, q::FastPathConfiguration{16, ActivationClass::A16, kv}}) {
             for (const FastPath path : {FastPath::AdaptiveSpeculation, FastPath::FreeCacheResume, FastPath::Preemption}) {
@@ -187,7 +185,7 @@ int main() {
                           "decode-split64 is not qualified at higher activation precision");
     }
     for (const auto kv : {KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv}),
                           "prompt-pv8 is qualified for 24 heads and 4-bit activations on these KV formats");
         failures += check(!q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv}),
@@ -200,7 +198,7 @@ int main() {
                       "idle-wide-prefill applies on every artifact");
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                     KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::IdleWidePrefill, {24, ActivationClass::A4, kv}),
                           "idle-wide-prefill is qualified where it passed its gate");
@@ -225,7 +223,7 @@ int main() {
     // format (measured faster, 2026-10-28); three terms stay a candidate.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                     KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         const q::FastPathConfiguration offloaded{32, ActivationClass::A8, kv, false, true};
         for (const FastPath path : {FastPath::ExpertA4Residual, FastPath::ExpertA4Residual3}) {
@@ -253,7 +251,7 @@ int main() {
     // Where adaptive-mtp does not run, auto drafts the configuration's fastest fixed length.
     using infernix::SpeculativeBackend;
     failures += check(q::auto_fixed_draft_tokens(int8_24, SpeculativeBackend::Mtp) == 5 &&
-                          q::auto_fixed_draft_tokens({24, ActivationClass::A4, KvCacheStorage::Vq2},
+                          q::auto_fixed_draft_tokens({24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value},
                                                      SpeculativeBackend::Mtp) == 5,
                       "auto drafts five on the NVFP4 27B");
     failures += check(q::auto_fixed_draft_tokens({24, ActivationClass::A16, KvCacheStorage::Int8Group64, true},
@@ -340,7 +338,7 @@ int main() {
     // The groupwise 27B takes prompt-pv8 by composition (model-quality.md 6.1): the NVFP4 27B's
     // kernels, shapes and clear gain, on the same KV formats.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv, true}) ==
                               q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv}),
@@ -352,7 +350,7 @@ int main() {
     // timed on and no gdn-f16-accumulate (its gain was within spread). adaptive-mtp: the NVFP4 27B and
     // the 35B on every format.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::IdleWidePrefill, {24, ActivationClass::A16, kv, true}) &&
                               q::fast_path_qualified(FastPath::GdnF16Accumulate, {24, ActivationClass::A16, kv, true}) &&

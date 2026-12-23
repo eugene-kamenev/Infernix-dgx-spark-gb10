@@ -35,6 +35,8 @@ class GgufTensor:
     file: Path
     offset: int            # absolute byte offset in `file`
     nbytes: int
+    raw_span: bool = False  # True for non-block types (DeepSeek VQBLOB / FP8_32X32): the whole
+                            # tensor is one opaque byte span, read verbatim, not whole ggml blocks.
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -48,10 +50,12 @@ class GgufTensor:
 
     @property
     def rows(self) -> int:
-        return prod(self.dims[1:]) if len(self.dims) > 1 else 1
+        return 1 if self.raw_span else (prod(self.dims[1:]) if len(self.dims) > 1 else 1)
 
     @property
     def row_bytes(self) -> int:
+        if self.raw_span:
+            return self.nbytes
         elems, size = block_geometry(self.ggml_type)
         if self.row_elems % elems:
             raise ValueError(f"{self.name}: row of {self.row_elems} is not whole blocks of {elems}")
@@ -119,8 +123,8 @@ def _parse(path: Path) -> tuple[dict, list[GgufTensor]]:
     data_start = (cursor.at + alignment - 1) // alignment * alignment
     tensors = []
     for name, dims, kind, offset in infos:
-        elems, size = block_geometry(kind)
         total = prod(dims)
+        elems, size = block_geometry(kind)
         if total % elems:
             raise ValueError(f"{path}: {name} is not whole blocks")
         tensors.append(GgufTensor(name, dims, kind, path, data_start + offset, total // elems * size))
