@@ -288,7 +288,7 @@ if [[ "${MODEL_VARIANT}" == "dense8" && -z "${EXPLICIT_MODEL_PATH}" ]]; then
     elif [[ "${SPEC_BACKEND}" == "dflash2" ]]; then
         FAST_PATH_ARGS+=(--fast-path "dflash2-pairs" --fast-path "block-verification")
     fi
-    if [[ "${KV_DTYPE}" != "k4v2" ]]; then
+    if [[ "${KV_DTYPE}" != "vq2" && "${KV_DTYPE}" != "k4v2" ]]; then
         FAST_PATH_ARGS+=(--fast-path "qsa-prepare-fused")
         if [[ "${SPEC_BACKEND}" == "mtp" || "${SPEC_BACKEND}" == "dflash2" ]]; then
             FAST_PATH_ARGS+=(--fast-path "univer-trees")

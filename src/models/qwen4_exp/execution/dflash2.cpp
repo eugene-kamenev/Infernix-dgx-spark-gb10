@@ -42,8 +42,7 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceA
     ops::linear(x, p.weight, out, p.policy, work, s);
 }
 
-// Optional 0-TV proposal-temperature cap (T_draft = min(T_target, cap); "0-TV" is the proposal-law
-// sense, not equality across verify widths or tree shapes): sharpens the
+// Optional 0-TV lossless proposal-temperature cap (T_draft = min(T_target, cap)): sharpens the
 // DFlash2 candidate-selector proposal law at higher sampling temperatures while passing the exact
 // sharpened proposal_q to sparse rejection/block verification so the target law is unchanged.
 // Off by default (0.0F) so calibrated Q8 drafters match T_target on general prose; set

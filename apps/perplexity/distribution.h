@@ -4,7 +4,6 @@
 // position's most probable tokens, and a later run of the same corpus windows measures its
 // KL divergence from them.
 
-#include "evaluation.h"
 #include "infernix/types.h"
 
 #include <nlohmann/json.hpp>
@@ -72,12 +71,9 @@ public:
     void finish();
 
 private:
-    void verify_end();
-
     std::filesystem::path path_;
     std::ifstream in_;
     ReferenceHeader header_;
-    bool ended_ = false;
 };
 
 // One position's comparison with its reference.

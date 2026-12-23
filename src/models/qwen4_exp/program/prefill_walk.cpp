@@ -375,21 +375,18 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     Tensor xm(moe + first * 2ULL * H, DType::BF16, {H, w});
     Tensor inject(inject_base + first * 4ULL * S, DType::FP32, {S, w});
     execution::ForwardBatch fb = walk_batch(c);
-    const bool tap_attn_mix = dflash2_ && plan_.dflash2_config->causal && l > 0 &&
-                              std::find(plan_.dflash2_config->target_layer_ids.begin(),
-                                        plan_.dflash2_config->target_layer_ids.end(),
-                                        l - 1U) != plan_.dflash2_config->target_layer_ids.end();
-    const bool tap_dspine_iq =
-        plan_.dspine2 && c_.layer_types[l] == MixerKind::Attention && l >= 23U;
-    if (tap_attn_mix || tap_dspine_iq) {
-        const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
-        const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dflash2_config->window));
-        const std::int32_t lo   = walk_.offsets[c];
-        const std::int32_t hi   = lo + w;
-        const std::int32_t a    = std::max(lo, from);
-        if (a < hi) {
-            fb.draft_features =
-                dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a);
+    if (dflash2_ && plan_.dflash2_config->causal && l > 0) {
+        const auto& taps = plan_.dflash2_config->target_layer_ids;
+        if (std::find(taps.begin(), taps.end(), l - 1U) != taps.end()) {
+            const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
+            const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dflash2_config->window));
+            const std::int32_t lo   = walk_.offsets[c];
+            const std::int32_t hi   = lo + w;
+            const std::int32_t a    = std::max(lo, from);
+            if (a < hi) {
+                fb.draft_features =
+                    dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a);
+            }
         }
     }
     Tensor residual            = walk_residual(c, c + 1);
@@ -422,16 +419,6 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
         const bool logits_here = prompt_end && c + 1 == walk_.widths.size();
         Tensor logits                 = head_logits(1);
         execution::ForwardBatch chunk = walk_batch(c);
-        if (plan_.dspine2 && logits_here) {
-            const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
-            const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dflash2_config->window));
-            const std::int32_t lo   = walk_.offsets[c];
-            const std::int32_t hi   = lo + walk_.widths[c];
-            const std::int32_t a    = std::max(lo, from);
-            if (a < hi) {
-                chunk.draft_features = dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a);
-            }
-        }
         Tensor chunk_residual         = walk_residual(c, c + 1);
         forward_->begin_call(chunk, logits_here ? &logits : nullptr);
         forward_->finish(chunk, chunk_residual, logits_here ? &logits : nullptr);
@@ -448,7 +435,7 @@ void ProgramImpl::walk_capture(std::size_t c, std::uint32_t layer) {
     const Lane& lane = lanes_[walk_.lane];
     std::optional<DeviceKVPageHandle> tail_page;
     if (tap.frontier % kBlock != 0) { tail_page = lane.pages.at(tap.frontier / kBlock - lane.prefix.page_base).handle(); }
-    prefix_->capture_group(tap.staged, layer, walk_.lane, tap.frontier, tail_page, device_.stream);
+    prefix_->capture_group(tap.staged, layer, walk_.lane, tail_page, device_.stream);
 }
 
 void ProgramImpl::walk_plan_taps(Lane& lane) {

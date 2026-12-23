@@ -117,7 +117,6 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
-    ServeOptionArity{"--tool-loop-guard"},
     ServeOptionArity{"--content-guard"},
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
@@ -262,6 +261,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
     if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
+    if (value == "vq2") { return KvCacheStorage::Vq2; }
     if (value == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
@@ -400,12 +400,6 @@ std::string serve_usage_text(const char* argv0) {
            "                             repeat 12-word passages seen 3 times; stop ends the\n"
            "                             reply as length, conclude closes the thinking with\n"
            "                             the thinking-budget message and lets the model answer\n"
-           "  --tool-loop-guard MODE     off (default) or on: when a conversation ends in\n"
-           "                             the same tool call and result (or a cycle of up\n"
-           "                             to 4) 3, 6 or 12 times in a row, then every 24\n"
-           "                             more, the reply gets a note on the latest tool\n"
-           "                             result, thinking on (unless the request chose)\n"
-           "                             and a presence penalty of at least 1.5\n"
            "  --content-guard MODE       off (default) or stop: the answer stream is checked every 256\n"
            "                             content tokens, and a periodic tail (the last 2,048 characters one\n"
            "                             period of at most 64 repeated, a run of dashes or equals) stops\n"
@@ -488,7 +482,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             with --reproducible. Default off; Strata's\n"
            "                             default is 7\n"
            "  --kv-dtype T               KV storage: bf16 (default) | int8 | fp8 | nvfp4 | k8v4 |\n"
-           "                             k4v2; bf16 stores K as BF16 and V as FP16 (exact\n"
+           "                             vq2 | k4v2; bf16 stores K as BF16 and V as FP16 (exact\n"
            "                             for 2^-17 <= |v| < 2^16), with --lossless V as BF16\n"
            "  --logits-dtype T           fp32 (default) | bf16: the head's logits the sampler,\n"
            "                             greedy choice, draft acceptance and constraints read;\n"
@@ -552,18 +546,16 @@ std::string serve_usage_text(const char* argv0) {
            "                             state (default fp32: exact)\n"
            "\n"
            "SPECULATIVE DECODING (off by default)\n"
-           "  --spec mtp|dflash|dflash2|dspine|auto\n"
+           "  --spec mtp|dflash|dflash2|auto\n"
            "                             speculative decoding backend. auto (with\n"
            "                             --draft-tokens auto): the drafter measured fastest\n"
-           "                             for the artifact: Qwen3.8-Flash-Next dflash2/dspine\n"
-           "                             with --draft-model, else mtp; offloaded-expert\n"
-           "                             Qwen3.5 (122B) mtp; other Qwen3.5/3.6 dflash2, then\n"
-           "                             mtp, then dflash, as bundled (startup reports the\n"
-           "                             choice). dspine: Qwen4-35B-A3B DSpine2 drafter\n"
-           "                             artifact named by --draft-model\n"
+           "                             for the artifact: Qwen3.8-Flash-Next dflash2 with\n"
+           "                             --draft-model, else mtp; offloaded-expert Qwen3.5\n"
+           "                             (122B) mtp; other Qwen3.5/3.6 dflash2, then mtp,\n"
+           "                             then dflash, as bundled (startup reports the choice)\n"
            "  --draft-tokens N|auto      drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
-           "                             dflash/dflash2/dspine 1-15 (Qwen4Exp\n"
-           "                             dflash2/dspine 1-7)\n"
+           "                             dflash/dflash2 1-15 (Qwen3.8-Flash-Next\n"
+           "                             dflash2 1-7)\n"
            "                               N     every round drafts and verifies N\n"
            "                               auto  mtp: each round picks 0-7 from recent\n"
            "                                     acceptance; dflash/dflash2: each round\n"
@@ -572,9 +564,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                     drafts' probabilities favour (Qwen3.5/3.6:\n"
            "                                     where qualified, else the fastest fixed\n"
            "                                     length)\n"
-           "  --draft-model FILE         Qwen4Exp dflash2/dspine (or auto): the DFlash2 or\n"
-           "                             DSpine2 drafter companion artifact (Qwen3.5/3.6\n"
-           "                             artifacts bundle theirs)\n"
+           "  --draft-model FILE         Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
+           "                             drafter's companion artifact (Qwen3.5/3.6 artifacts\n"
+           "                             bundle theirs)\n"
            "  --lm-head-draft            use the optimized proposal head: validated\n"
            "                               +9.540% decode on Qwen3.8-Flash-Next\n"
            "                               artifacts carrying a proposal head,\n"
@@ -599,26 +591,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             requests, e.g. 16,12,12,0 = 16 for one request, 12\n"
            "                             for two or three, single drafts from four; sizes are\n"
            "                             draft tokens + 2 to 32, 0 = single draft (draft\n"
-           "                             tokens + 1). Qwen3.8-Flash-Next and Qwen4-35B-A3B:\n"
-           "                             one size for one-request rounds (auto: as many as\n"
-           "                             the branches hold; not with --reproducible), one row\n"
-           "                             per branch within 16 tokens with the experts in VRAM\n"
-           "                             and 8 offloaded (a second branch only beside a chain\n"
-           "                             of 3 drafts or fewer: a fixed --draft-tokens above\n"
-           "                             3 refuses a size), used only where measured\n"
-           "                             faster. Inkling 2: one size for one-request rounds\n"
-           "                             (auto: 16), each branch on a lane of its own past\n"
-           "                             --max-concurrency (7 or less); tokens identical to\n"
-           "                             plain decoding. Measured no faster than chains on\n"
-           "                             Qwen4-35B-A3B and Inkling 2 (off by default).\n"
-           "                             Mistral 5 Nano: one size, 4-32, for one-request\n"
-           "                             rounds of --spec mtp (no auto). Muse Glimmer 1.5\n"
-           "                             always verifies trees with --draft-tokens auto: N, a\n"
-           "                             multiple of 4 in 8-64 (default 64), only bounds a\n"
-           "                             request's share of a round\n"
-           "  --draft-tree-paths N       most branches per tree, 2-8 (default 8; Flash-Next,\n"
-           "                             Qwen4-35B-A3B, Inkling 2 and Nano: at most 3; not\n"
-           "                             Muse Glimmer 1.5)\n"
+           "                             tokens + 1)\n"
+           "  --draft-tree-paths N       most branches per tree, 2-8 (default 8)\n"
            "  --ngram-draft-tokens N     propose N verified ngram copies per round, 1-63 (0 off);\n"
            "                             auto: the configuration's measured window and minimum\n"
            "                             match (Qwen3.8-27B / Qwen3.6-35B-A3B)\n"
@@ -1150,12 +1124,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--reasoning-loop must be off, stop or conclude");
             }
-        } else if (arg == "--tool-loop-guard") {
-            const std::string_view value = require_value("--tool-loop-guard");
-            if (value != "on" && value != "off") {
-                throw std::invalid_argument("--tool-loop-guard must be on or off");
-            }
-            options.tool_loop_guard = value == "on";
         } else if (arg == "--content-guard") {
             const std::string_view value = require_value("--content-guard");
             if (value == "off") {

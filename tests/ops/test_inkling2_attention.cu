@@ -26,7 +26,7 @@
 // against FP64 over the decoded represented values at the same criterion, and the same decode = verify and fused =
 // prologue bit checks (codes and side records included). The prompt route likewise.
 //
-// The rotated forms (k4v2's q4 keys and vq2 values): the codes and FP16 scales bit for bit against a host emulation of the encoder
+// The rotated forms (vq2, k4v2): the codes and FP16 scales bit for bit against a host emulation of the encoder
 // (y = 2^-3 H128 x in the kernel's butterfly order, the exhaustive first-nearest pattern search, the lane-ordered
 // sums), each row's distortion |S c - y|^2 / |y|^2 within a sanity bound, the stored q' = bf16(2^-4 H128 q) bit for
 // bit and within FP64 of the rotation; attention against FP64 in the rotated domain with the output rotated back.
@@ -146,6 +146,7 @@ Form key_form(ik::KvCodec c) {
     case ik::KvCodec::Fp8KeyNvfp4V: return Form::Fp8;
     case ik::KvCodec::Nvfp4G16: return Form::Nvfp4;
     case ik::KvCodec::Bf16Packed: return Form::Bf16p;
+    case ik::KvCodec::Vq2: return Form::Vq2;
     case ik::KvCodec::Q4KeyVq2V: return Form::Q4;
     default: return Form::Words;
     }
@@ -157,12 +158,13 @@ Form value_form(ik::KvCodec c) {
     case ik::KvCodec::Nvfp4G16:
     case ik::KvCodec::Fp8KeyNvfp4V: return Form::Nvfp4;
     case ik::KvCodec::Bf16Packed: return Form::Bf16p;
+    case ik::KvCodec::Vq2:
     case ik::KvCodec::Q4KeyVq2V: return Form::Vq2;
     default: return Form::Words;
     }
 }
 bool rotated(Form f) { return f == Form::Vq2 || f == Form::Q4; }
-bool rotated(ik::KvCodec c) { return c == ik::KvCodec::Q4KeyVq2V; }
+bool rotated(ik::KvCodec c) { return c == ik::KvCodec::Vq2 || c == ik::KvCodec::Q4KeyVq2V; }
 int code_bytes(Form f) {
     return f == Form::Int8 || f == Form::Fp8 ? 128
            : f == Form::Nvfp4 || f == Form::Q4 ? 64
@@ -180,6 +182,7 @@ const char* codec_name(ik::KvCodec c) {
     case ik::KvCodec::Nvfp4G16: return "nvfp4";
     case ik::KvCodec::Fp8KeyNvfp4V: return "k8v4";
     case ik::KvCodec::Bf16Packed: return "bf16p";
+    case ik::KvCodec::Vq2: return "vq2";
     case ik::KvCodec::Q4KeyVq2V: return "k4v2";
     default: return "bf16";
     }
@@ -288,16 +291,15 @@ void rotated_encode(Form form, const float* x, std::uint8_t* codes, std::uint8_t
             const bool odd = (std::popcount(negative) & 1) != 0;
             int best_p     = 0;
             float best     = std::numeric_limits<float>::infinity();
-            for (const int p : infernix::test::vq::scan_order()) { // ties go to the first in the encoders' order
+            for (int p = 0; p < 512; ++p) {
                 const float d = infernix::test::vq::vq2_distance(A, odd, p);
                 if (d < best) { best = d, best_p = p; }
             }
             unsigned code = 0;
             for (int j = 0; j < 8; ++j) { c[8 * w + j] = 0.0F; }
             if (sigma > 0.0F) {
-                // The pattern's own negative entries count in the parity and the signs (DR-501).
-                unsigned sign = negative ^ infernix::test::vq::pattern_sign(best_p);
-                if (std::popcount(sign) & 1) {
+                unsigned sign = negative;
+                if (odd) {
                     int flip = 0;
                     float m  = rounded_product(A[0], infernix::test::vq::codebook(best_p, 0));
                     for (int j = 1; j < 8; ++j) {
@@ -1578,7 +1580,8 @@ INFERNIX_OP_TEST(inkling2_attention) {
         prompt_case(false, seed++, codec);
     }
     for (const ik::KvCodec codec : {ik::KvCodec::Int8G64, ik::KvCodec::Fp8Row, ik::KvCodec::Nvfp4G16,
-                                    ik::KvCodec::Fp8KeyNvfp4V, ik::KvCodec::Bf16Packed, ik::KvCodec::Q4KeyVq2V}) {
+                                    ik::KvCodec::Fp8KeyNvfp4V, ik::KvCodec::Bf16Packed, ik::KvCodec::Vq2,
+                                    ik::KvCodec::Q4KeyVq2V}) {
         run_case(true, seed++, codec);
         prompt_case(true, seed++, codec);
     }

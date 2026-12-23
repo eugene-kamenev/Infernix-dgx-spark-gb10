@@ -1,282 +1,327 @@
-# Model recipes and launchers
+# Recipe configurations
 
-Each served model has one TOML recipe in this directory and one launcher in
-[`presets/`](../presets/README.md). The launchers follow the direct-command pattern used by
-[Wallawalla47's Infernix repository](https://github.com/Wallawalla47/Infernix): they select the matching
-artifact, companion drafter and published model settings, then run `infernix-serve`. Server options can
-still be appended on the command line. Model directories default to `models/`; set `MODELS_DIR` or
-override `MODEL`, `NGRAM`, `DRAFT` and `RECIPE` for another location.
+Ready-to-use `infernix-serve --config` recipes for the Qwen3.8-Flash-Next **FastQ-RHT16** artifact and
+the Qwen4-35B-A3B **NVFP4 FastQ-RHT16** artifact on DGX Spark GB10 (128 GB unified LPDDR5X). They are
+TOML objects whose keys are the long option names without the leading `--`; the artifact path and the
+n-gram volume stay on the command line. The launcher scripts in [`presets/`](../presets/README.md) start
+the server with one of these recipes and the matching artifact.
 
-| File | Model | Download selection | Launcher |
-|---|---|---|---|
-| `qwen38fn.toml` | Qwen3.8-Flash-Next FastQ-RHT16 | `qwen38fn` | `presets/qwen38fn.sh` |
-| `qwen4-35b-a3b.toml` | Qwen4-35B-A3B NVFP4 FastQ-RHT16 | `qwen4` | `presets/qwen4-35b-a3b.sh` |
-| `inkling2-mini.toml` | Inkling 2 Mini | `inkling2` | `presets/inkling2-mini.sh` |
-| `nemochonk-nano.toml` | NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 | `nemochonk-nano` | `presets/nemochonk-nano.sh` |
-| `muse-glimmer-1.5-30b.toml` | Muse Glimmer 1.5 30B NVFP4 | `muse-glimmer` | `presets/muse-glimmer.sh` |
+```bash
+MODEL=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix
+VOLUME=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram
 
-`qwen38fn` is the download name for Qwen3.8-Flash-Next. Fetch the artifacts with
-[`../tools/download_models.sh`](../tools/download_models.sh); `./install.sh --model NAME` builds and
-downloads a selection in one step.
+INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
+./build-native/apps/infernix-serve "$MODEL" \
+    --ngram-volume "$VOLUME" \
+    --config recipes/qwen3.8-fastq-262k-1lane.toml
 
-## Qwen3.8-Flash-Next (`qwen38fn.toml`)
+# or, with the defaults of the launcher scripts:
+./presets/qwen3.8-fastq-262k-1lane.sh
+```
 
-Eugene's FastQ-RHT16 4-lane native-window profile: four lanes at 262,144 tokens share one 524,288-token
-INT8 KV pool; A4 routed experts, MTP + 31-token PLE n-gram proposals, 16 GiB n-gram row cache and
-16,384-token prefill chunks. `decode-share = 0` is the llama-benchy aggregate setting.
+The artifact is published as `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ` on
+Hugging Face (its files are the FastQ-RHT16 layout); fetch it into this repository's `models/` with
+`./tools/download_models.sh --qwen` (or
+  `hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix`).
+`tools/run_server.sh fastq` resolves its paths from `/opt/etc/models` instead; if you use that layout,
+pass `MODEL=`/`NGRAM=` to the launcher (or the binary's `--ngram-volume`).
 
-The artifact is published as
-[`eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ`](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ)
-(3 shards, 75.16 GB) with a shared 29.13 GB PLE n-gram volume. The launcher requires both and exports
-`INFERNIX_DRAFT_EXPERT_PRUNE=0.10`.
+The binary listens on `127.0.0.1:8080` by default (`tools/run_server.sh` passes `--port 8000`); pass
+`--host`/`--port` on the command line (or add them to a copy of a recipe) to choose. Command-line
+options override the file; relative paths in the file resolve against the launch directory. A flag set
+in the file cannot be turned off from the command line.
 
-Recorded llama-benchy 0.4.0 evidence for the 4-lane native-window profile (pp2048/tg128 @ d0,
-temperature 1.0, official Qwen3.8-Flash-Next prompt tokenizer): c1 **89.7**, c2 **101.7**, c4 **146.8**
-generated tok/s. The same A/B measured `decode-share 0.5` at 84.6 / 76.4 / 85.9 and the pre-merge build
-at 77.7 / 97.0 / 142.2; `decode-share = 0` is therefore kept in the recipe. A4 routed experts change the
-output bits: validate with the fast-path quality gate for scored work. The Qwen3.8 artifact is not
-present in this checkout, so the recipe was not re-run on the current build.
+Check that it is exposed before sending work:
 
-## Qwen4-35B-A3B (`qwen4-35b-a3b.toml`)
+```bash
+curl -s http://127.0.0.1:8080/v1/models           # 200 + max_model_len (e.g. 262144)
+curl -s -X POST http://127.0.0.1:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"Qwen4ExpForCausalLM","messages":[{"role":"user","content":"hi"}],"max_tokens":8}'
+```
 
-Eight lanes at 262,144 tokens sharing one 524,288-token FP8 KV pool; the **DSpine2** drafter with
-`lm-head-draft`, 63-token n-gram proposals, A4 routed experts, A8 activations, 4,096-token prefill
-chunks, `vision`, `content-guard = stop` and `reasoning-effort = high`. The launcher enables the GB10
-fast-path bundle: `INFERNIX_ADAPTIVE_GAMMA=1`, `INFERNIX_TIERED_LM_HEAD=1` with
-`--fast-path screened-lm-head`, one-term A4 prefill (`INFERNIX_PREFILL_MOE_A4_TERMS=1`,
-`INFERNIX_PREFILL_NVFP4_A4_TERMS=1`), `INFERNIX_TMP_SCREENED_VERIFY=0`,
-`INFERNIX_EXPERTS_ON_GPU=1`, `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`, plus `--fast-path hc-i8-residual` and
-`--fast-path qsa-blk8-pool`. The last two took prefill from about 6.1k to 6.9k tok/s on this host.
+A 404 on `/` is normal: only the API routes (`/v1/...`, `/health`, `/metrics`) are served. If the port
+was never printed as `listening on http://127.0.0.1:<port>` the server did not start; if it says
+`listening on` but connections are refused, check the `--host`/`--port` you launched with and any
+firewall between the client and the host.
 
-`ban-cjk = true` is always on: 66,541 of 248,077 vocabulary tokens start a CJK, kana, hangul or
-fullwidth character and are never drawn, so a Latin-script answer cannot drift into Chinese
-(Chinese/Japanese/Korean output is consequently impossible). The Multilingual-Fix `lm_head` LoRA is
-optional and off by default: `QWEN4_LORA=1` loads the downloaded `peft/` adapter at scale 0.8, or set
-`QWEN4_LORA=/path/to/peft` and `QWEN4_LORA_SCALE`. With a LoRA adapter on `lm_head` the launcher drops
-`--fast-path screened-lm-head` (the runtime refuses that combination) and the tiered head backs off;
-`--ban-cjk` stays enabled in both modes (the recipe sets `ban-cjk = true`); the lossless route
-refuses it.
+## The recipes
 
-### Measured on GB10 (`llama-benchy` 0.4.0, 2026-12-21)
+| File | Window per lane | Lanes | KV dtype | Experts | Prefill chunk | N-gram cache | KV capacity (`auto`) |
+|---|---|---|---|---|---|---|---|
+| `qwen3.8-fastq-262k-1lane.toml` | 262,144 (native) | 1 | int8 | A4 | 16,384 | 16 GiB | 262,208 tokens (3.56 GiB) |
+| `qwen3.8-fastq-1m-1lane.toml` | 1,048,576 (YaRN ×4, extended) | 1 | int8 | A4 | 16,384 | 8 GiB | 1,048,640 tokens (14.22 GiB) |
+| `qwen3.8-fastq-524k-2lane.toml` | 524,288 (YaRN ×2, extended) | 2 | int8 | A4 | 12,288 | 2 GiB | 1,048,704 tokens (14.22 GiB) |
+| `qwen3.8-fastq-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 | 16,384 | 16 GiB | 524,544 tokens (7.11 GiB) |
+| `qwen3.8-fastq-262k-4lane.toml` | 262,144 | 4 | int8 | A4 | 12,288 | 2 GiB | 1,048,832 tokens (14.22 GiB) |
+| `qwen3.8-fastq-262k-8lane-nvfp4.toml` | 262,144 | 8 | nvfp4 | A4 | 12,288 | 2 GiB | 2,097,664 tokens (16.26 GiB) |
+| `qwen3.8-fastq-exact.toml` | 262,144 | 1 | bf16 | A16 | 16,384 | 16 GiB | 262,208 tokens (6.19 GiB) |
 
-`presets/qwen4-35b-a3b.sh`, `--pp 2048 --tg 128 --depth 0 --concurrency 1 2 4 --runs 2 --no-cache`
-(plus a c8 run), server default temperature 1.0, build `v1.0.0-318-gb7a70514f-dirty`, `gpt2` tokenizer
-fallback (the local model id is not on Hugging Face). `pp` is prompt-processing tok/s, `tg` is
-generated tok/s aggregated per llama-benchy.
+`max-context` is the whole request window, not a prompt-only limit: a session can spend all 262,144
+tokens on prompt, answer or any split. `kv-capacity = "auto"` sizes the pool to `max-context ×
+max-concurrency` on this artifact (the KV pool still rounds to pages; the per-lane context-cost margin
+is 64 tokens). `qwen3.8-fastq-262k-4lane.toml` runs four lanes, each at the full native window;
+`qwen3.8-fastq-262k-4lane-524k-pool.toml` also runs four lanes at the native window but shares one
+524,544-token pool, so two sessions can hold a full window at once and the rest share what is left.
+`qwen3.8-fastq-524k-2lane.toml` is the extended two-session preset: each lane's window is 524,288
+tokens (2 × native, `rope-yarn-factor = 2`) and `auto` sizes the same 1,048,704-token pool.
 
-| Configuration | c1 | c2 | c4 | c8 |
-|---|---:|---:|---:|---:|
-| DSpine2, fixed width 4 + proposal cap (opt-in via `QWEN4_SPEC=dspine`) | 7,223 pp / 122.4 tg | 7,231 / 159.3 | 7,019 / 224.7 | 6,989 / 273.3 |
-| DSpine2, D-Cut multi-row width (`INFERNIX_DSPINE_MULTIROW_WIDTH=0`) | 7,152 / 114.1 | 7,297 / 163.5 | 7,043 / 209.5 | 6,999 / 250.0 |
-| DSpine2, bundle without hc-i8/qsa-blk8 | 6,395 / 134.4 | 6,510 / 172.4 | 6,535 / 211.6 | — |
-| DSpine2, no fast-path bundle | 6,120 / 123.8 | 6,145 / 147.7 | 6,269 / 201.0 | — |
-| DFlash2-IncoAI, full bundle (current default) | 6,912 / 120.1 | 7,007 / 196.1 | 6,894 / 226.2 | 7,033 / 272.8 |
+The prefill chunk and the n-gram row cache are the repository's new single-stream defaults (16,384
+tokens, 16 GiB) for the one-lane recipes and the balanced 524K-pool preset. The full-window multi-lane
+recipes (including the two 524K lanes) keep the previous 12,288-token chunk and 2 GiB cache:
+FastQ-RHT16's weights (69.999 GiB payload) are ~3.9 GiB
+heavier than HC4-W4Dense's, and four or eight full windows leave too little unified memory for the
+larger cache and prefill workspace. The server prints its resolved capacity at startup; check it.
 
-Sample-to-sample noise at temperature 1.0 is large because decoded content drives draft acceptance:
-the same DFlash2 config measured 134.4 tg at c1 in the previous session and 120.1 here, and the
-DSpine2 runs ranged 123.8–134.4 in the same configuration family. The c4/c8 columns of the two
-DSpine2 rows above are 3-pair interleaved means from the final A/B (2026-12-21, T=1, runs 2); c1/c2
-are from the preceding width-policy A/B. The DSpine2 fixed-width policy measured c4 **224.7 vs 209.5 tg
- (+7.3%)** and c8 **273.3 vs 250.0 tg (+9.3%)** over the old D-Cut, winning every pair; c2 was within
-noise and c1 is unaffected by the multi-row policy. It is the DSpine2 policy when that drafter is selected
-(`INFERNIX_DSPINE_MULTIROW_WIDTH=4` fixes the multi-row width, `INFERNIX_DSPINE_MULTIROW_PROPOSAL_CAP`
-caps the proposal to it; `WIDTH=0` restores the D-Cut policy). DFlash2-IncoAI remains faster at c2;
-at c4 the DSpine2 policy is within ~1% of DFlash2's earlier 226.2 tg, and at c8 it is level with
-DFlash2's earlier 272.8 tg. The preset now defaults to DFlash2-IncoAI; `QWEN4_SPEC=dspine` selects
-the DSpine2 artifact automatically (`DRAFT` can override either path). Set `INFERNIX_TIERED_LM_HEAD=0` to drop the screened lm-head; `INFERNIX_ADAPTIVE_GAMMA`,
-`INFERNIX_PREFILL_*_A4_TERMS` and `INFERNIX_TMP_SCREENED_VERIFY` are env-overridable as well.
+## Qwen4-35B-A3B recipes
 
-An earlier 2026-12-15 run of a different build/preset recorded 9,567 pp / 158.4 tg (greedy) at c1;
-that was not reproduced on the current build.
-
-An A/B of the upstream resident one-row draft-cost priors (0.09 per verified draft and a 0.13
-DFlash2 proposal, against this branch's 0.15/0.10) did not show a gain on this host and was reverted:
-interleaved c1 llama-benchy means were 123.7 tok/s (new) vs 137.1 (old) for DSpine2 and 124.1 vs
-126.7 for DFlash2-IncoAI, with large run-to-run spread. The branch's existing one-row priors stay.
-The full upstream multi-row cost model (`dspine2_rows_surcharge = 0.31`, measured rows cycles and
-the rows proposal gate) is still not ported; the fixed-width-4 policy above is the measured interim
-for this GB10 FastQ artifact.
-
-**Official DSpine2-b8 claim (2026-12-21).** Tencent's
-[model card](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) reports mean accepted length
-4.02 overall and 5.12 at 64K–128K, against DFlash2-IncoAI 3.14 (temperature 0.6, top-p 0.95,
-top-k 20); this artifact is converted from that checkpoint. On GB10 at the same sampling, DSpine2
-with the full block (`QWEN4_DRAFT_TOKENS=7 QWEN4_NGRAM_DRAFT_TOKENS=0 ./presets/qwen4-35b-a3b.sh`)
-measured **3.93 accepted tokens/step** including the bonus token (book prompts ~2K, c1, 4 requests),
-close to the card's 4.02; the throughput-tuned `auto` width/gates measured ~2.84 because they verify
-fewer drafts. DFlash2-IncoAI is the launcher default for decode throughput; use
-`QWEN4_SPEC=dspine` for this accepted-length mode. Our route uses the NVFP4 drafter and 128 pass-1 candidates (the screened-head limit is
-256), versus the official checkpoint's BF16 and 1,024 candidates; that comparison is still open.
-
-**DSpine2 NVFP4 route retune (2026-12-21).** `infernix_nvfp4_route_sweep` found 20–57% faster
-routes at the DSpine token bands for the drafter's NVFP4 shapes. The shape tables
-`[2048,6144]`, `[8192,2048]`, `[10496,2048]`, `[4224,2048]`, `[2048,2048]` and the fused gate/up
-`[12288,2048]` ladder now use those GB10 routes. End-to-end A/B against the old ladders (T=1,
-runs 2): two-pair c2 148.9→162.6 tg (+9.2%, both pairs), c4 228.4→232.7 (+1.9%, mixed), c8
-275.0→283.6 (+3.1%, mixed); a dedicated five-pair c1 run was 120.1→122.3 tg (mixed, no
-regression). Shape oracle tests and the DSpine tests pass. These are shared NVFP4 shapes, so the
-retune also affects the target's fast-path decode; default greedy bits can differ, while the
-reproducible minimal-config two-concurrent output was unchanged. In the official full-block
-quality mode (T=0.6, fixed 7 drafts, n-gram off) two-pair A/B accepted length was 3.54 vs 3.53
-(baseline vs tuned) and tg 97.7→104.9 / 120.9→124.8.
-
-The Q8 bridge shapes were retuned too (`dspine2_q8.cu`): `[8192,2048]` core head uses r64_t32 at
-17–32 columns and r96_t96 at 33–48, `[2048,8192]` core embedding uses r16_t32_k128_a1 at 17–48
-(production r32_t64 was 5–13% / 15–39% slower in the sweep); tokens 1–16 and >48 keep their routes.
-NVFP4-only vs +Q8 A/B (2 pairs, runs 2): c1 116.2→124.0 tg, c2 153.8→156.6, c4 222.4→221.7, c8
-275.9→273.1.
-
-### DFlash2-IncoAI vs DSpine2 direct comparison (2026-12-21)
-
-Auto mode, T=1, n-gram on, pp2048/tg128/d0, runs 2 (DSpine2 uses the fixed multi-row width 4 and
-proposal cap; DFlash2-IncoAI uses its own auto width):
-
-| concurrency | DSpine2 | DFlash2-IncoAI |
-|---:|---:|---:|
-| c1 | 7,121 pp / 119.2 tg | 6,953 / **122.2** |
-| c2 | 6,911 / 155.4 | 6,913 / **163.3** |
-| c4 | 7,005 / 204.3 | 6,905 / **247.1** |
-| c8 | 7,072 / 269.5 | 6,832 / **288.5** |
-
-Official full-block mode, T=0.6, top-p 0.95, top-k 20, fixed 7 drafts, n-gram off, runs 2:
-
-| context | drafter | c1 tg | c2 tg | accepted length incl. bonus |
-|---|---|---:|---:|---:|
-| ~2K | DSpine2 | **124.0** | **150.0** | **3.67** (10 requests) |
-| ~2K | DFlash2-IncoAI | 104.3 | 146.0 | 3.05 (10 requests) |
-| 32K | DSpine2 | 105.9 | **143.3** | **3.47** (10 requests) |
-| 32K | DFlash2-IncoAI | **115.1** | 139.9 | 3.38 (10 requests) |
-
-The producer's relative accepted-length claim is reproduced (DSpine2 > DFlash2-IncoAI at short and
-32K contexts), and DSpine2 wins the full-block short-context throughput. DFlash2-IncoAI remains
-faster in the auto-throughput mode, especially at c4. Absolute accepted length is below Tencent's
-4.02/5.12: these are llama-benchy book prompts, the Infernix path uses NVFP4 with 128 candidates,
-and 32K is below the card's 64K–128K band.
-
-**256 pass-1 candidates** are supported as an opt-in via
-`QWEN4_SPEC=dspine QWEN4_DSPINE_CANDIDATES=256 ./presets/qwen4-35b-a3b.sh` (the screened head is required; default
-stays 128). Official full-block A/B (3 pairs): accepted length 3.54 at 256 vs 3.26 at 128,
-throughput 118.5 vs 106.5 tg (pair-level mixed); auto T=1 (2 pairs) was mixed (c1 116.7→131.3, c4
-235.6→226.3). Use 256 for acceptance-oriented runs; 128 remains the default. `kSplit = 128` for the
-QSA reader was tested and reverted (c8 slower in both pairs; no consistent win). Tail-gate
-overrides (`INFERNIX_DSPINE_TAIL_GATES`, `..._TAIL_ONWARD`, `..._TAIL_STEP_COST`) exist for GB10
-A/B; the default gates `{3,4}` measured 119.4 vs 117.9 tg against disabled (2 pairs) and stay.
-
-**Practical prompt check (2026-12-21).** Four prompts (merge two sorted lists; train distance;
-JSON extraction; 19 KB README retrieval), `--reasoning-effort none`, T=0.6, top-p 0.95, top-k 20,
-one run per prompt. Auto-mode decode tok/s (DSpine2 128 vs DFlash2-IncoAI): code 180.8 vs 185.0,
-math 189.8 vs 224.3, JSON 218.9 vs 251.9, long 161.5 vs 172.2 — DFlash2 faster on all four.
-Full-block sampled mean accepted length: DSpine2 128 **5.70**, DSpine2 256 **5.70**, DFlash2
-**6.10** (prompt-level wins split: DSpine2 math/long, DFlash2 code/JSON); greedy full-block mean
-5.78 / 5.83 vs 6.28. Greedy outputs still differ across drafters because default fast-path bits
-depend on verify width, so this four-prompt sample is illustrative, not a controlled quality test;
-Tencent's 4.02/5.12 is a 3,000-prompt aggregate.
-
-Companion artifacts fetched by `./tools/download_models.sh --qwen4`:
-
-- `agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix` (549.5 MB) — the default drafter.
-- `wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix` (388.9 MB) — the opt-in accepted-length alternative.
-- `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` (`peft/adapter_config.json` +
-  `peft/adapter_model.safetensors`, 18.5 MB) — the optional `lm_head` adapter.
-
-The target is
+The `qwen4-35b-a3b-*.toml` recipes serve
 [`eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix)
-(22.83 GB + 20.48 GB n-gram).
+(`Qwen4ExpForCausalLM`, 40 layers = 30 linear-attention + 10 full-attention, 256 routed experts, top-8,
+native context 1,048,576 tokens). Fetch it with `./tools/download_models.sh --qwen4`; the launcher
+presets in `presets/` resolve it under `models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/`.
 
-## Inkling 2 Mini (`inkling2-mini.toml`)
+Only the 10 full-attention layers keep a KV cache (the linear layers keep a fixed-size recurrent
+state), so the whole native window fits with INT8 KV and no YaRN. `kv-capacity = "auto"` sizes the pool
+to `max-context × max-concurrency`; the server prints the resolved capacity at startup.
+The two-lane 1M recipe is the largest plan of the set (84.3 GiB of the 121.7 GiB unified pool in this
+build): it starts on an otherwise idle GB10 and refuses while a co-tenant such as ComfyUI holds ~35 GiB
+of the pool. `--plan` prints a recipe's requirement before any weights load.
 
-Eugene's single-window recipe: one lane at the native 1,048,576-token context (no YaRN), INT8 KV
-(~16.5 GiB) with the pool pinned to that one window so the rest of unified memory stays free, W4
-weights, vision, the bundled DFlash2 drafter (`--draft-model`), `draft-tokens = auto`, n-gram copy
-drafts 7/4, reasoning loop off and thinking preserved. `kv-capacity` is explicit; `auto` would take
-every free byte of unified memory. The launcher exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`.
+| File | Window per lane | Lanes | Drafter | KV dtype | Experts / Activations | Prefill chunk | KV capacity |
+|---|---|---|---|---|---|---|---|
+| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | 524,288 |
+| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | 524,288 |
+| `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | none (exact) | bf16 | A16 (exact) | 16,384 | `auto` |
 
-The artifact is [`wallawalla47/Inkling-2-Mini-Infernix`](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix)
-(20.29 GB + 515.1 MB `drafter/` artifact). No current llama-benchy result exists for this
-configuration and the artifact is not present in this checkout; the recipe is Eugene's validated
-single-window setup and is not claimed as a benchmark winner here.
+### Measured GB10 Performance Comparison & Reproducibility (`Qwen4-35B-A3B`)
 
-## NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano.toml`)
+All non-exact base presets (`presets/qwen4-35b-a3b-*.sh`) and experimental presets (`presets/experiments/*.sh`) share [`presets/_qwen4_35b_common.sh`](../presets/_qwen4_35b_common.sh), which enables the GB10 decode + prefill optimizations by default (all env-overridable; `qwen4-35b-a3b-exact.sh` keeps all approximate fast paths off):
+- `INFERNIX_ADAPTIVE_GAMMA=1` (`0-TV` hysteresis verify-width downshift)
+- `INFERNIX_TIERED_LM_HEAD=1` + `--fast-path screened-lm-head` (79 MiB 3-bit hot + 1-bit cold Hadamard-32 + exact Top-64 refine)
+- `INFERNIX_PREFILL_MOE_A4_TERMS=1` & `INFERNIX_PREFILL_NVFP4_A4_TERMS=1` (1-term dynamic NVFP4 A4 prefill; set `=2` for 2-term default)
 
-Eight lanes at 262,144 max context (2,097,152 per-lane FP8 KV tokens + 524,288 shared block-paged
-prefix KV cache pool), 16,384-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4), Pixtral +
-Mistral3 `patch_merge` vision, FP16 GDP state, FP8 KV + indexer (`PromptPv8` + `QsaBlk8Pool`), INT8
-wide residual (`HcI8Residual`), lossless adaptive MTP + SuffixAutomaton n-gram.
+| Workload / Config (GB10 `sm_121a`, `int8` KV, `chunk=4096`) | Baseline | Optimized | Delta |
+|---|---:|---:|---:|
+| Cold Prefill 8K (`8,859` tok, needle `739184` PASS) | `5.91k tok/s` | `7.67k` (2-term) / **`7.97k tok/s`** (1-term) | **`+29.8%` / `+34.9%`** |
+| Cold Prefill 16K (`16,823` tok) | — | `7.84k` (2-term) / **`8.02k tok/s`** (1-term) | **`+32.7%` / `+35.7%`** |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Code (`T=0.0`) | `114.4 tok/s` | **`128.7 tok/s`** (`167.7` w/ `EXPERT_TAIL_SKIP=1`) | **`+12.5%`** (`+46.6%` lossy) |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Prose (`T=0.0`) | `98.3 tok/s` | **`148.4 tok/s`** (`186.7` w/ `EXPERT_TAIL_SKIP=1`) | **`+51.0%`** (`+89.9%` lossy) |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Math `<think>` (`T=0.0`) | `260.8 tok/s` | **`292.6 tok/s`** | **`+12.2%`** |
+| Decode `DSpark16-32K` — Prose / C++20 Code (`T=0.0`) | `69.5` / `83.1 tok/s` | **`77.8`** / **`105.2 tok/s`** | **`+11.9%` / `+26.6%`** |
+| Multi-lane `llama-benchy` (`DFlash2-IncoAI`, `nvfp4` KV, `c=1 → c=8`) | `134.3 tok/s` (`c=1`) | **`317.6–325.7 tok/s`** (`c=8`, peak `347.0`) | `+18.1%..+20.1%` vs `rows=4` |
 
-Sampling follows PR #32's latest commits (`fix: align sampling parameters` then
-`2955531ae` — xgrammar constrained decoding, V15 prompt parity, Mistral defaults):
-`reasoning-effort = "high"` (Mistral's official default), `reasoning-loop = "off"`,
-`no-thinking-answer-room = true`, `tolerant-tool-calls = true`, `temperature = 1.0`,
-`top-p = 1.0`, `top-k = 0`, `min-p = 0.005`. The launcher exports the GB10
-fast-path defaults `INFERNIX_PREFILL_NVFP4_A4_TERMS=1`, `INFERNIX_PREFILL_MOE_MASS_CAP=0.20`,
-`INFERNIX_DECODE_MOE_MASS_CAP=0.20` and `INFERNIX_DRAFT_EXPERT_PRUNE=0.15` (all env-overridable).
+See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for the full kernel attribution, reverted experiments, and copy-paste CLI commands to reproduce every benchmark and oracle test.
 
-Measured on GB10 with llama-benchy 0.4.0 on 2026-12-21 (pp2048/tg128 @ d0, server default temperature
-1.0, two runs): c1 **3,421 pp / 77.1 tg**, c2 **3,525 / 123.4**, c4 **3,542 / 168.2**. Earlier
-2026-12-20 measurements (cold prefill ~6.8k tok/s, greedy decode ~93.5 tok/s, c8 aggregate ~257 tok/s)
-were taken on a different build and sampling profile and were not reproduced here.
+### Experimental Qwen4-35B-A3B & Swift recipes (`recipes/experiments/`, `presets/experiments/`)
 
-The artifact is
-[`agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix`](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix)
-(2 shards, 57.44 GB). `--plan` reports `fits` (required 77.5 GiB, 8.75 GiB remaining, 262,144 max
-context tokens) on this build.
+| File | Target artifact | Drafter | Window | KV dtype | Prefill chunk | Notes |
+|---|---|---|---|---|---|---|
+| `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 262,144 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`, `a8-activations = true`) |
+| `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Best all-around long-context config: `125.4 t/s` code, `288.6 t/s` math `<think>`, `325.7 t/s` @c8, `8.02k t/s` prefill |
+| `experiments/swift-qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Swift-Qwen4-35B-A3B` NVFP4A16 (W4A16) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Reasoning-efficient Swift finetune (`AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6`) paired with `DFlash2-IncoAI` |
 
-## Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b.toml`)
+Download the companion artifacts directly from Hugging Face:
 
-Follows the artifact card and [`../docs/muse-glimmer.md`](../docs/muse-glimmer.md): 4 lanes, native
-1,048,576-token context, INT8 KV, the bundled DFlash2 drafter with `draft-tokens = auto`, vision
-enabled, and the model's published sampling defaults (temperature 1.0, top-p 0.95, top-k 64). One
-19.3 GB file holds the text model, vision tower and drafter; download selection `muse-glimmer`.
+```bash
+hf download agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix \
+  --local-dir models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix
+hf download agostino-code/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix \
+  --local-dir models/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix
+```
 
-**MLP path.** The calibrated Muse MLP now runs its static A4 route at every width
-(`nvfp4_static_a4.h`; `uses_a4 = true` for `[39936,6656]` and `[6656,19968]`; A16 refuses a
-calibrated matrix). `rounded_mlp_fused_nvfp4` is now linked: at prompt widths the gate/up TMA
-epilogue quantizes the rounded BF16 product directly into the down projection's A4 planes, using
-the local row-major A4 layout; `trunk.cpp` takes the fused path from 256 rows. The recipe keeps
-`prefill-chunk = 512` because the M4 chunk A/B was mixed at serving concurrency.
+The non-exact Qwen4 recipes set `default-max-tokens = 65536`, high reasoning effort, A4 experts,
+and DRY with multiplier 0.8 and a 64-token window. They configure `draft-tokens = "auto"` with
+`lm-head-draft = true` and n-gram proposals, while active DRY uses plain decoding for the shared
+batch to recompute the penalty after each token.
+Set `dry-multiplier = 0` to allow speculation without DRY. The n-gram table (~19 GiB) stays in RAM
+(`ngram-residency = "ram"`), and the chat template is the one bundled in the artifact, so no
+`chat-template` key is needed. `qwen4-35b-a3b-exact.toml` is the deterministic reference route: BF16
+KV, no speculation or n-gram drafts, `reproducible = true`, 16-bit expert activations, and the launcher
+exports `INFERNIX_DRAFT_EXPERT_PRUNE=0` for it.
 
-CLI prefill A/B on the 2,370-token prompt at chunk 512 (same config, `--max-new 2`, two runs):
-**1.03–1.04k tok/s A16 fallback → 1.99–2.03k tok/s A4 (~+92–95%)**. NSYS now shows
-`nvfp4_a4_tma_kernel`/`nvfp4_a4_mma_kernel` and the A4 quantizer in the prefill; the A4 shape
-oracle tests pass. The A16 fallback is not the intended model arithmetic, but a WikiText
-perplexity check (63,260 scored tokens, context 2048/stride 1024) measured 6.27973 for A4 vs
-6.21386 for A16 (+1.06% higher PPL); the official A4 reference gate remains open, so M1 is
-functionally implemented and measured for prefill but not quality-signed. M2 fused prefill
-(2,370-token prompt) measured **2.23–2.25k tok/s** vs M1 split-A4 **1.99–2.03k** (~+11–12%);
-the M2 fused-vs-split-A4 WikiText PPL is 6.27646 vs 6.28103 (0.07% difference), so bit identity is
-not signed and the official A4 quality gate remains open. M3 tested a 128-row/4-stage down Tiled128
-schedule (2.25k vs 2.24k, noise), a forced down Tiled256 layout (2.22/2.18k) and a 4-stage gate/up
-(118,912 B shared > 99 KiB); no schedule change was adopted. A4 CLI chunk sweep at
-c1: 256 1.44k, 512 2.02k, 1024 2.12k, 2048 2.19k tok/s; the serving 512-vs-2048 A/B was
-mixed/noisy across c1/c2/c4, so the recipe stays at 512. NVTX `muse.layer`/`muse.mlp` ranges are
-present for per-layer attribution.
+## Qwen3.8 common profile
 
-Historical chunk sweep before M1, measured with the A16 split fallback (llama-benchy 0.4.0, 2026-12-21, pp2048/tg128 @ d0, temperature 1.0,
-two runs, `gpt2` tokenizer fallback), prefill tok/s at c1 / c2 / c4:
+All recipes keep the fast-path MTP + n-gram draft profile (`spec = "mtp"`, `draft-tokens = "auto"`,
+`ngram-draft-tokens = 31`, `ngram-min-match = 8`, `lm-head-draft`), a 4 GiB Host prefix-cache tier, the
+repository's chat template, `default-max-tokens = 32768`, and `decode-share = 0.5` on multi-lane servers.
+They run the routed experts with the repository's FastQ-RHT16 default, NVIDIA-calibrated 4-bit
+activations (`expert-a4-activations = true`). A4 changes the output bits: validate with the fast-path
+quality gate for scored work. `qwen3.8-fastq-exact.toml` is the exception — it keeps 16-bit activations
+(A16), because the exact route takes no approximate fast path.
 
-| `prefill-chunk` | c1 | c2 | c4 |
-|---:|---:|---:|---:|
-| 128 (old cap) | 770 | 787 | 791 |
-| 512 (default) | 1,043 | 951 | 958 |
-| 1024 | 937 | 968 | 969 |
-| 2048 | 889 | 915 | 927 |
+The recipes set `reasoning-effort = "medium"`, the repository's serving default. The bare Qwen template
+defaults to `xhigh`: that mode multiplies thinking tokens (`~8x` in our runs, 3.4 K against 0.4 K for the
+same prompt), can spend the whole output budget inside `<think>` and return an empty answer (reproduced:
+900/900 tokens, `finish=length`), and its very long chains are where a bilingual model can drift language
+and degrade — the fast-path quality gate does not cover that trajectory. Pass `--reasoning-effort xhigh`
+only with output headroom, and check the returned `reasoning_content`.
 
-Chunk 512 raised prefill by 21–35% over the old 128 cap before M1; 1024 was similar and 2048
-slightly lower. The A4 chunk sweep has not been rerun. Muse decode throughput was very noisy
-across these runs (sampled c1 values 94–149 tok/s over the same configs) and is not claimed as a
-win. The artifact is
-[`wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix`](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix);
-its card, `config.json`, `LICENSE`, `NOTICE` and `USAGE_POLICY.md` are downloaded with it.
+The launchers export `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`, the repository's default for draft-expert
+pruning during verification, and `qwen3.8-fastq-exact.sh` pins it to `0` because the prune is a fast path
+and the exact route must not take it. `EXPERT_TAIL_SKIP` (default `0`, the repository default) is passed
+as `--expert-tail-skip` when set; it is approximate and `--reproducible` refuses it.
+`--prefill-layer-steps` is deliberately absent (left at 0): it is opt-in in this build because a rare
+resident-output divergence is still unexplained (roadmap §4.7).
 
-## Benchmark evidence and limits
+## Inkling 2 Mini
 
-All measurements above used llama-benchy 0.4.0 (`/home/pgx/.cache/uv/archive-v0/jmIfZEpMItof-J9r/bin/llama-benchy`)
-against `presets/*.sh` on the `v1.0.0-318-gb7a70514f-dirty` build on 2026-12-21, pp2048/tg128 at depth
-0, concurrency 1/2/4 (8 for Qwen4), two runs, server default temperature 1.0 unless stated, and the
-`gpt2` tokenizer fallback (the local model ids are not Hugging Face repositories). Decode throughput
-at temperature 1.0 moves with draft acceptance and sampled content; single comparisons should not be
-over-read. The Qwen3.8-Flash-Next and Inkling 2 Mini artifacts were not present in this checkout, so
-those two configurations were not re-run here; the Qwen3.8 numbers are the previously recorded A/B
-values and Inkling 2 has no throughput measurement. A4 routed experts, A8 activations, draft-expert
-pruning and the fast paths change output bits or routing: validate with the fast-path quality gate in
-[`../docs/maintainer/model-quality.md`](../docs/maintainer/model-quality.md) for scored work.
+Inkling 2 Mini's context is **native 1,048,576 tokens** (`max_position_embeddings`), so no YaRN is
+needed. The three recipes trade lanes against window size (INT8 KV, ~16.9 KB/token):
+
+| File | Lanes | Window per lane | KV pool | Use for |
+|---|---:|---:|---|---|
+| `inkling2-mini-1m-4lane.toml` | 4 | 1,048,576 | 4,194,304 tokens (~66 GiB) | four full native windows at once |
+| `inkling2-mini-524k-8lane.toml` | 8 | 524,288 | 4,194,304 tokens (~66 GiB) | eight concurrent half-window sessions |
+| `inkling2-mini-1m-single.toml` | 1 | 1,048,576 | 1,048,640 tokens (~16.5 GiB) | one full window while the rest of the unified memory stays free |
+
+All three mirror `tools/run_inkling2_mini.sh`: W4 weights, the DFlash2 drafter (`--draft-model`, passed
+by the launcher), `--draft-tokens auto`, vision, n-gram copy drafts 7/4, the reasoning loop off
+and thinking preserved. `kv-capacity` is explicit in every recipe: `auto` would take every free byte of
+unified memory. The launcher exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`.
+
+```bash
+./tools/download_models.sh --inkling2
+./presets/inkling2-mini-1m-4lane.sh
+```
+
+Smoke-tested 2026-11-29: all three start and report their capacity (4,194,304 / 4,194,304 / 1,048,640
+tokens); the single-window recipe is the one that leaves the rest of the memory free. The n-gram
+drafting is documented as single-request in `tools/run_inkling2_mini.sh`; the lanes themselves start
+with the engine's concurrency. No throughput benchmark has been taken yet.
+
+## Measured on FastQ-RHT16 (2026-11-28, A4)
+
+Harness: `infernix_bench` over the public Engine route, artifact and n-gram volume from `models/`, INT8
+KV, 16,384-token prefill chunk, MTP `draft-tokens = auto` + n-gram 31/8 + `lm-head-draft`,
+`INFERNIX_DRAFT_EXPERT_PRUNE=0.10`, routed experts A4. Prompts are real prose
+(`bench/fixtures/real_corpus.ids`; the full-window case is a 262,000-token concatenation of the NIAH
+corpora), greedy decode.
+
+| Case | Setting | Prefill | Decode |
+|---|---|---|---|
+| single stream, short | 2,048-token prompt, 512 generated, 3 runs | 2,694 tok/s | **73.3 ± 1.8 tok/s** |
+| single stream, full window | 262,000-token prompt, 128 generated, 2 runs | 2,912 tok/s (90.0 s for the prompt) | **51.1 ± 3.4 tok/s** |
+| four lanes, short | 4 × 2,048-token prompts, 128 generated, 3 runs | 2,740 tok/s | **103.3 aggregate / 28.4 per stream** |
+| repeated text, full window | tiled 262,000-token prompt | 3,065 tok/s | 237 tok/s (n-gram hits on the repetition) |
+
+The same prose harness without `expert-a4-activations` measured 43.2 tok/s (A16 with speculative
+decoding) against 73.3 with A4: that gap is what the old "71.8 tok/s" figure described — it was the A4
+arm behind `tools/run_server.sh`, not the A16 profile the recipes used to ship.
+
+### Cross-check with the repository's own harness
+
+The same recipe was also measured with the repository's `llama-benchy` harness
+(`tool-eval-bench bench --perf-only`, llama-benchy 0.4.0, `pp2048 tg128 @ d0`, `temperature 1.0`,
+3 runs) against the live server:
+
+| Server config | c1 | c2 | c4 |
+|---|---:|---:|---:|
+| `qwen3.8-fastq-262k-4lane-524k-pool` (4 lanes at 262K, 524K KV, A4) | 74.1 | 69.0 | 76.6 |
+| `tools/run_server.sh fastq` (8 lanes, 512K KV, A4) | 83.5 | 78.0 | 81.6 |
+| repository README, same harness | 105.5 | 125.5 | 183.1 |
+
+The merged build's low c2/c4 columns are the fork's `--decode-share` policy (serve default `0.5`
+when `max-concurrency > 1`), which interleaves decode with a lane's prefill: it protects resident
+decoders' latency but lowers aggregate decode throughput on a bursty benchmark. An A/B on the same
+machine, same command, same harness isolates it:
+
+| Build | `--decode-share` | Prompt tokenizer | c1 | c2 | c4 |
+|---|---|---:|---:|---:|
+| `origin/main` `117a1442` (pre-merge; no such option) | — | cache | 77.7 | 97.0 | 142.2 |
+| this merge | `0.5` (serve default) | cache | 84.6 | 76.4 | 85.9 |
+| this merge | `0` | cache | 79.5 | 97.2 | 138.2 |
+| this merge | `0` | official Qwen3.8-Flash-Next | **89.7** | **101.7** | **146.8** |
+
+With `--decode-share 0` the merged build matches the pre-merge build (c4 138.2 vs 142.2), so the
+concurrency gap was the decode-share policy, not the sync campaign's ports: interleaving decode into a
+lane's prefill protects resident decoders' latency but lowers aggregate throughput on a bursty
+benchmark. For a llama-benchy-style aggregate comparison pass `--decode-share 0`; for mixed serving
+keep the recipe's `0.5`.
+
+llama-benchy builds its prompts with a tokenizer; the only one in this host's offline cache was a
+Qwen3.8-Flash-Next derivative. Passing the official `Qwen/Qwen3.8-Flash-Next` tokenizer raises c1 from
+79.5 to 89.7, so part of the single-stream gap was the prompt tokenization, not the engine. Against the
+published table (105.5 / 125.5 / 183.1) a residual `~15 %` at c1 and `~20 %` at c4 remains on the
+pre-merge build too, with the GPU at 48-54 °C and no throttle flags: the bundled harness version and
+this host's state stay the open suspects.
+
+The 1,048,576-token recipe and the four- and eight-lane full-window guarantee runs were **not**
+re-measured on FastQ-RHT16; their HC4 numbers are in the historical section below. The new two-lane
+524K recipe has not been benchmarked on this artifact at all yet.
+
+## Historical measurements (HC4-W4Dense, 2026-11-23)
+
+These numbers were measured on the previous **HC4-W4Dense** artifact with the previous profile
+(12,288-token prefill chunk, 2 GiB n-gram cache, 8,192 default max tokens, no draft-expert prune). They
+are kept as the recorded baseline; the single-stream FastQ-RHT16 numbers are above, and the 1M and
+multi-lane full-window runs below remain HC4-era and were not re-measured on FastQ-RHT16.
+
+Maximum decode speed (single stream, HC4): decode is bandwidth-bound on the weights (plain greedy
+measured 46.4 tok/s = 231 GB/s, 93 % of the GB10 roofline), so the fastest configuration is the one that
+lets speculative decoding buy the most tokens per weight pass:
+
+- **one lane** (`max-concurrency = 1`): every extra lane splits the same bandwidth, so the per-request
+  rate falls (plain decode at c=4: 116.7 tok/s MTP aggregate = ~29 tok/s per request against 71.8 tok/s
+  for one lane);
+- **MTP + n-gram drafts, adaptive width**: fixed draft widths measured worse (W1 59.9 → W7 32.2 tok/s
+  against 66.3 with `auto`), and n-gram drafting turns repeated or structured text into long accepted
+  runs (measured 217 tok/s on repeated text against 46.4 plain);
+- **fast paths on** (do not pass `--reproducible`): the qualified fast paths are where the speed is;
+- **INT8 KV**: decode rates were flat across KV formats (45.4–46.2 tok/s at 32K, bf16 43.5 vs int8 43.8
+  at 128K), so a quantized KV gained no decode speed and INT8 kept the quality;
+- **stay at the native window**: with the extended 1M recipe decode measured 33.9 tok/s against 42.0
+  tok/s with the native 262,144-token recipe (both with MTP), because a deeper context means more KV per
+  token.
+
+That was exactly `qwen3.8-fastq-262k-1lane` on HC4 — no extra decode recipe is needed. Measured with
+that profile: **71.8 tok/s** on real prose (5-run mean, MTP + n-gram, single lane), **217 tok/s** on
+repeated/structured text, **42.0 tok/s** with a session at the full 262,144-token window. For several
+simultaneous users, `qwen3.8-fastq-262k-4lane-524k-pool` or `qwen3.8-fastq-262k-4lane` gave the best aggregate (MTP at c=4:
+116.7 tok/s aggregate vs 93.6 plain), each stream slower than the single-lane case.
+
+Full-window guarantee runs (each with `infernix_bench --prompt-ids`, a 262,000-token prompt and 144
+generated tokens, i.e. exactly 262,144 tokens per session):
+
+| Configuration | Sessions | Wall | Prefill | Decode | KV |
+|---|---|---|---|---|---|
+| `qwen3.8-fastq-262k-1lane` (int8) | 1 × 262,144 | 104 s | 80.9 s (3,238 tok/s) | 42.0 tok/s | 3.28 GiB |
+| `qwen3.8-fastq-262k-4lane` (int8, four lanes) | 4 × 262,144 (1,048,576) | 352 s | 81.8 s each (3,204 tok/s) | 31.0 tok/s | 13.13 GiB |
+| `qwen3.8-fastq-262k-8lane-nvfp4` (nvfp4) | 8 × 262,144 (2,097,152) | 661 s | 79.2 s each (3,310 tok/s) | 23.0 tok/s | 15.00 GiB |
+
+The extended recipe was validated separately on HC4: a 1,048,000-token prompt prefilled in 438.6 s
+(2,390 tok/s) and decoded at 33.9 tok/s with a 1,048,640-token capacity (13.13 GiB of KV). All six
+recipes started cleanly through `--config` and reported their capacity at startup.
+
+## Caveats
+
+- **The artifact is published, not versioned.** The FastQ-RHT16 files come from
+  `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ` on Hugging Face; this repository
+  keeps them in `models/`, and the launchers stop with a clear message when `MODEL`/`NGRAM` are
+  missing. Its payload is 69.999 GiB, ~3.9 GiB heavier than HC4-W4Dense, so every free-memory figure in
+  the historical tables above shrinks by that much before the n-gram cache is even considered.
+- **Eight lanes need a quantized KV.** The same 8 × 262,144 layout with INT8 KV did not fit on HC4
+  (100,732 MiB asked against 97,414 MiB allocatable after the Host-side claim); FastQ-RHT16 is heavier,
+  so the constraint is stronger. NVFP4 KV changes output bits, so validate with the fast-path quality
+  gate before using it for scored work.
+- **The 524,288- and 1,048,576-token windows are YaRN-extended** (`rope-yarn-factor = 2` and `4`)
+  beyond the model's native 262,144. The engine runs and prefills them, but quality beyond the native
+  window is outside the artifact's qualified range; treat them as extensions and validate on your
+  workload. The first token of a full 1M window costs ~7 minutes (HC4 measurement); the two-lane 524K
+  layout is not measured on FastQ-RHT16 yet.
+- **The multi-window recipes reserve their full theoretical capacity.** Four full windows are 14.22 GiB
+  of KV plus ~70 GiB of FastQ-RHT16 weights; if you do not need every lane at 262,144 tokens
+  simultaneously, prefer `qwen3.8-fastq-262k-4lane-524k-pool` (524K shared tokens) or a smaller
+  `--max-context` per lane.
+- Prefill at these window sizes is minutes: size client timeouts accordingly.
+- The recipes set `chat-template` to the repository's `tools/chat_templates/qwen3_8.jinja` (relative to
+  the launch directory). The launcher scripts in `presets/` change to the repository root first, so the
+  path resolves; add `--chat-template` explicitly if you launch the binary from another directory.
+- Recipes are starting points, not a benchmark harness: `--context-cost-presets`, `--vram-headroom-mib`
+  and `--ram-free-mib` still describe your machine, and the launcher script `tools/run_server.sh` keeps
+  its own argument set (pass `--config recipes/<file>.toml` to a direct binary invocation instead).

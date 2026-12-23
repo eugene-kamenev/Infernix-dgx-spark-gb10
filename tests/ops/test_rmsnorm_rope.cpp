@@ -566,14 +566,14 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
     }
 
     int failures = 0;
-    for (int width = 2; width <= 24; ++width)
+    for (int width = 2; width <= 16; ++width)
         for (int batch = 1; batch <= 8; ++batch)
             failures += run_pair_case(width, batch, width == 2 && batch == 1 ? 0 : 262000,
                                       0x1000U + width * 8 + batch);
     failures += run_pair_case(3, 3, 0, 0x1001U, true);
     failures += run_pair_case(16, 8, 262000, 0x1002U, true);
     // Qwen4-35B-A3B's DFlash2 (16 query heads, 2 key heads).
-    for (int width : {2, 8, 16, 24})
+    for (int width : {2, 8, 16})
         for (int batch : {1, 4, 8})
             failures += run_pair_case(width, batch, width == 2 && batch == 1 ? 0 : 262000,
                                       0x1800U + width * 8 + batch, width == 8 && batch == 1, {},

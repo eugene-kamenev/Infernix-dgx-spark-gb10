@@ -2,7 +2,7 @@
 # Rebuild infernix_bench and run the two-model KV-dtype benchmark matrix.
 #
 # Models : Qwen3.8-Flash-Next GSQ-RCO IQ3_S and NVIDIA NVFP4 Dense8 (paths below).
-# Matrix : 6 KV dtypes x {plain, MTP+lm-head-draft} x 2 models = 28 runs.
+# Matrix : 7 KV dtypes x {plain, MTP+lm-head-draft} x 2 models = 28 runs.
 # Shapes : pp4096, tg128, tg256, pp4096+tg128, pp4096+tg256 (one report per run).
 # Config : INFERNIX_EXPERTS_ON_GPU=1 (integrated GB10 unified-memory path),
 #          IQ3_S n-gram table pinned in RAM, Dense8 table read from its volume
@@ -11,8 +11,8 @@
 #
 # Usage:  ./bench/run_kv_matrix_bench.sh [output-dir] [--full]  (default dir: /tmp/kvmatrix)
 #         Default gate is the fast 3-run matrix (bf16 x mtp x 3 models). --full runs all
-#         42 (6 KV dtypes x {plain,mtp} x 3 models). KV_DTYPES/MODES override both, e.g.
-#         KV_DTYPES="k4v2" MODES="mtp" ./bench/run_kv_matrix_bench.sh /tmp/kvmatrix_kv
+#         42 (7 KV dtypes x {plain,mtp} x 3 models). KV_DTYPES/MODES override both, e.g.
+#         KV_DTYPES="vq2 k4v2" MODES="mtp" ./bench/run_kv_matrix_bench.sh /tmp/kvmatrix_kv
 # Status: <out>/status.txt gets one "<model> <kv>_<mode> exit=N <time>" line per
 #         run and ALL_DONE at the end; per-run stdout/stderr in <out>/<tag>.log.
 # Reports: <out>/m_<model>_<kv>_<mode>.json (bench schema v23).
@@ -32,7 +32,7 @@ for arg in "$@"; do
     esac
 done
 if [ "$FULL" = 1 ]; then
-    DEFAULT_KV='bf16 int8 fp8 nvfp4 k8v4 k4v2'
+    DEFAULT_KV='bf16 int8 fp8 nvfp4 k8v4 vq2 k4v2'
     DEFAULT_MODES='mtp'
     DEFAULT_MODELS='nvfp4'
 else

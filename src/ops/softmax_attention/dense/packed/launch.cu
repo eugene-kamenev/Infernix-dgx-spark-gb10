@@ -44,10 +44,6 @@ void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
         launch_flash_impl<Br, Bc, 72>(q, k, v, tiles, uniform_segment_length, query_tiles, out,
                                       stream);
         return;
-    case 96:
-        launch_flash_impl<Br, Bc, 96>(q, k, v, tiles, uniform_segment_length, query_tiles, out,
-                                      stream);
-        return;
     case 128:
         launch_flash_impl<Br, Bc, 128>(q, k, v, tiles, uniform_segment_length, query_tiles, out,
                                        stream);

@@ -548,25 +548,6 @@ __device__ __forceinline__ float sampling_full_score(float adjusted, const Sampl
     return __fadd_rn(__fdiv_rn(adjusted, c.temperature), sampling_full_noise(c.seed, position, token));
 }
 
-// Greedy NaN policy (RX-426): a NaN score never wins.
-__device__ __forceinline__ unsigned long long sampling_greedy_key(unsigned long long key) {
-    constexpr unsigned int kLowest  = 0x007FFFFFu;
-    constexpr unsigned int kHighest = 0xFF800000u;
-    return (static_cast<unsigned int>(key >> 32) - kLowest) <= (kHighest - kLowest) ? key : 0ull;
-}
-
-inline constexpr float kSamplerExactBound = 65536.0f;
-
-__device__ __forceinline__ bool sampling_full_exceptional(float key) {
-    return !isnan(key) && !(fabsf(key) < kSamplerExactBound);
-}
-
-__device__ __forceinline__ float sampling_full_centred_score(float adjusted, float maximum, const SamplingConfig& c,
-                                                             int position, int token) {
-    return __fadd_rn(__fdiv_rn(__fsub_rn(adjusted, maximum), c.temperature),
-                     sampling_full_noise(c.seed, position, token));
-}
-
 // thread-0 helper: inverse-CDF pick over a normalized `prob[0..n-1]` support,
 // optionally excluding `exclude` (a rejected draft token) and renormalizing over
 // the remainder. `u` is a uniform in [0,1). Returns the chosen vocab id.

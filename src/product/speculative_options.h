@@ -177,11 +177,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw std::invalid_argument("ngram drafts must be 1..63 with a minimum match of 4..64");
     }
     if (options.ngram_draft_tokens_auto && !speculation_requested(options)) {
-        throw std::invalid_argument("--ngram-draft-tokens auto requires --spec mtp, dflash, dflash2, dspine or auto");
+        throw std::invalid_argument("--ngram-draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
     }
     if (draft_tree_enabled(options)) {
         if (!speculation_requested(options)) {
-            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2, dspine or auto");
+            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2 or auto");
         }
         if (options.draft_tree_auto &&
             std::any_of(options.draft_tree_nodes.begin(), options.draft_tree_nodes.end(),
@@ -189,9 +189,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
             throw std::invalid_argument("automatic tree widths take no --draft-tree-nodes table");
         }
         for (const std::uint32_t nodes : options.draft_tree_nodes) {
-            if (nodes != 0 && (nodes < options.draft_tokens + 2U || nodes > 64U)) { // a model may take fewer
+            if (nodes != 0 && (nodes < options.draft_tokens + 2U || nodes > 32U)) {
                 throw std::invalid_argument(
-                    "--draft-tree-nodes entries must be 0 or in [draft tokens + 2, 64]");
+                    "--draft-tree-nodes entries must be 0 or in [draft tokens + 2, 32]");
             }
         }
     }
@@ -203,18 +203,16 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw std::invalid_argument("--spec-min-p tunes one drafter's cut: --spec auto takes none");
     }
     if (options.draft_min_p && options.backend != SpeculativeBackend::Mtp &&
-        options.backend != SpeculativeBackend::DFlash2 && options.backend != SpeculativeBackend::DSpark &&
-        options.backend != SpeculativeBackend::DSpine) {
-        throw std::invalid_argument("--spec-min-p requires --spec mtp, dflash2, dspark or dspine");
+        options.backend != SpeculativeBackend::DFlash2 && options.backend != SpeculativeBackend::DSpark) {
+        throw std::invalid_argument("--spec-min-p requires --spec mtp, dflash2 or dspark");
     }
-    // auto with dflash, dflash2 or dspine: the block drafters' per-round verify width.
+    // auto with dflash or dflash2: the block drafters' per-round verify width.
     if (options.draft_tokens_auto && !speculation_requested(options)) {
-        throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2, dspine or auto");
+        throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
     }
-    // With --spec auto it makes Qwen3.8-Flash-Next draft with DFlash2 or DSpine2.
-    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2 &&
-        options.backend != SpeculativeBackend::DSpine && !options.backend_auto) {
-        throw std::invalid_argument("--draft-model is a DFlash2 or DSpine2 drafter: it requires --spec dflash2, dspine or auto");
+    // With --spec auto it makes Qwen3.8-Flash-Next draft with DFlash2.
+    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2 && !options.backend_auto) {
+        throw std::invalid_argument("--draft-model is a DFlash2 drafter: it requires --spec dflash2 or auto");
     }
     if (options.draft_tree_paths < 2 || options.draft_tree_paths > 8) {
         throw std::invalid_argument("--draft-tree-paths must be in [2,8]");
@@ -248,15 +246,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         }
         return;
     case SpeculativeBackend::DSpark:
-        return;
     case SpeculativeBackend::DSpine:
-        if (options.draft_model.empty()) {
-            throw std::invalid_argument("--spec dspine requires --draft-model FILE (a DSpine drafter artifact)");
-        }
-        if (options.draft_tokens_auto) { return; }
-        if (options.draft_tokens == 0 || options.draft_tokens > 15) {
-            throw std::invalid_argument("--spec dspine requires --draft-tokens in [1,15] or auto");
-        }
         return;
     }
     throw std::invalid_argument("invalid speculative backend");

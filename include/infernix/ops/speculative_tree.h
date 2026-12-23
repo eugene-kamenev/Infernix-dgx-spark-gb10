@@ -14,7 +14,7 @@
 namespace infernix::ops {
 
 inline constexpr int kSpeculativeTreeMaxNodes      = 32;
-inline constexpr int kSpeculativeTreeMaxPaths      = 12;
+inline constexpr int kSpeculativeTreeMaxPaths      = 8;
 inline constexpr int kSpeculativeTreeMaxPathLength = 16;
 
 /**
@@ -53,9 +53,6 @@ struct SpeculativeTreeRow {
     std::int8_t sibling_index[kSpeculativeTreeMaxNodes];
     std::int8_t path_length[kSpeculativeTreeMaxPaths];
     std::int8_t owned_from[kSpeculativeTreeMaxPaths];
-    static constexpr int path_padding_bytes =
-        (16 - ((16 + 5 * kSpeculativeTreeMaxNodes + 2 * kSpeculativeTreeMaxPaths) % 16)) % 16;
-    std::int8_t path_padding[path_padding_bytes];
     std::int8_t path_columns[kSpeculativeTreeMaxPaths][kSpeculativeTreeMaxPathLength];
     std::int32_t transport;
     std::uint32_t sampled;

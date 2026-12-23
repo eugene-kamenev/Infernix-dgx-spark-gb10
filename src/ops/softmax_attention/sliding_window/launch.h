@@ -40,12 +40,4 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                                      Tensor& partial_m, Tensor& partial_l, Tensor& out,
                                      cudaStream_t stream);
 
-// T=17..23 are served by the clean T=24 kernel (the T=17..20 split variants spill two registers):
-// the query K/V/out planes are padded/truncated [rows, heads, T, B] <-> [rows, heads, 24, B], and
-// the positions plane repeats its last column. `padded_to_packed` selects the copy-back direction.
-void sliding_window_pad_bf16_launch(const void* src, void* dst, int rows, int heads, int tokens,
-                                    int padded, int batch, bool padded_to_packed, cudaStream_t stream);
-void sliding_window_pad_positions_launch(const std::int32_t* src, std::int32_t* dst, int tokens,
-                                         int padded, int batch, cudaStream_t stream);
-
 } // namespace infernix::ops::detail

@@ -4,12 +4,11 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <string>
 
 namespace infernix::runtime {
 namespace {
 
-void validate(const ResolvedSamplingParameters& sampling, bool full_vocabulary, std::int32_t top_k_limit) {
+void validate(const ResolvedSamplingParameters& sampling, bool full_vocabulary) {
     if (!std::isfinite(sampling.temperature) || !std::isfinite(sampling.top_p) ||
         !std::isfinite(sampling.min_p) || !std::isfinite(sampling.presence_penalty) ||
         !std::isfinite(sampling.frequency_penalty)) {
@@ -18,10 +17,9 @@ void validate(const ResolvedSamplingParameters& sampling, bool full_vocabulary, 
     if (sampling.temperature < 0.0F || sampling.temperature > 2.0F) {
         throw std::invalid_argument("temperature must be in [0,2]");
     }
-    if (sampling.top_k < (full_vocabulary ? 0 : 1) || sampling.top_k > top_k_limit) {
-        throw std::invalid_argument(full_vocabulary
-                                        ? "resolved top_k must be in [0," + std::to_string(top_k_limit) + "]"
-                                        : "resolved top_k must be in [1," + std::to_string(top_k_limit) + "]");
+    if (sampling.top_k < (full_vocabulary ? 0 : 1) || sampling.top_k > 20) {
+        throw std::invalid_argument(full_vocabulary ? "resolved top_k must be in [0,20]"
+                                                    : "resolved top_k must be in [1,20]");
     }
     if (sampling.top_p < 0.0F || sampling.top_p > 1.0F) {
         throw std::invalid_argument("top_p must be in [0,1]");
@@ -121,7 +119,7 @@ std::vector<DryPenalty> dry_penalties(std::span<const TokenId> history, std::int
 
 ResolvedSamplingParameters resolve_sampling(const ModelSamplingDefaults& defaults,
                                             SamplingMode mode, const SamplingOverrides& overrides,
-                                            bool constrained_output, std::int32_t top_k_limit) {
+                                            bool constrained_output) {
     SamplingPreset preset = defaults.for_mode(mode);
     if (constrained_output || overrides.temperature.value_or(preset.temperature) <= 0.0F) {
         preset.presence_penalty  = 0.0F;
@@ -144,8 +142,8 @@ ResolvedSamplingParameters resolve_sampling(const ModelSamplingDefaults& default
     // The registered sampling pipeline has an exact top-20 candidate domain. Preserve the
     // existing public meaning of zero (use the target cap), then expose only concrete values to
     // runtimes.
-    if (resolved.top_k == 0 && !defaults.full_vocabulary) { resolved.top_k = top_k_limit; }
-    validate(resolved, defaults.full_vocabulary, top_k_limit);
+    if (resolved.top_k == 0 && !defaults.full_vocabulary) { resolved.top_k = 20; }
+    validate(resolved, defaults.full_vocabulary);
     return resolved;
 }
 

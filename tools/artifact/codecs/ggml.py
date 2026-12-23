@@ -46,11 +46,7 @@ BY_GGML_ID = MappingProxyType({t.ggml_id: t for t in GGML_TYPES.values()})
 
 # Plain GGUF types the converter reads as values (not stored as ggml blocks).
 GGUF_F32, GGUF_F16, GGUF_Q8_0, GGUF_BF16 = 0, 1, 8, 30
-GGUF_I8, GGUF_I16, GGUF_I32, GGUF_I64, GGUF_F64 = 24, 25, 26, 27, 28
-PLAIN_BLOCKS = MappingProxyType({
-    GGUF_F32: (1, 4), GGUF_F16: (1, 2), GGUF_Q8_0: (32, 34), GGUF_BF16: (1, 2),
-    GGUF_I8: (1, 1), GGUF_I16: (1, 2), GGUF_I32: (1, 4), GGUF_I64: (1, 8), GGUF_F64: (1, 8),
-})
+PLAIN_BLOCKS = MappingProxyType({GGUF_F32: (1, 4), GGUF_F16: (1, 2), GGUF_Q8_0: (32, 34), GGUF_BF16: (1, 2)})
 
 
 def block_geometry(ggml_id: int) -> tuple[int, int]:

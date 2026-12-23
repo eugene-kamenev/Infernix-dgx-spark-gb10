@@ -98,9 +98,8 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         std::ifstream in(config_path_, std::ios::binary);
         std::stringstream text;
         text << in.rdbuf();
-        config_text_ = text.str();
         try {
-            config = ConfigJson::parse(config_text_);
+            config = ConfigJson::parse(text.str());
         } catch (const Json::exception& error) {
             throw ArtifactError("LoRA adapter " + config_path_.parent_path().string() + " is refused: " +
                                 config_path_.string() + " is not JSON (" + error.what() + ")");
@@ -273,21 +272,6 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         m.scale = static_cast<float>(scale);
         modules_.push_back(std::move(m));
     }
-}
-
-std::uint16_t peft_factor_to_bf16(float value) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    if ((bits & 0x7F800000U) == 0x7F800000U) {
-        if ((bits & 0x007FFFFFU) != 0) { return static_cast<std::uint16_t>((bits >> 16) | 0x0040U); }
-        return static_cast<std::uint16_t>(bits >> 16);
-    }
-    bits += 0x7FFFU + ((bits >> 16) & 1U);
-    if ((bits & 0x7F800000U) == 0x7F800000U) {
-        throw ArtifactError("a LoRA factor value " + std::to_string(value) +
-                            " is finite in FP32 but rounds to infinity in BF16");
-    }
-    return static_cast<std::uint16_t>(bits >> 16);
 }
 
 PeftLoraAdapter::~PeftLoraAdapter() = default;

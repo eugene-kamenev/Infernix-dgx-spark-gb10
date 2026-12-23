@@ -256,13 +256,28 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         }
     }
 
-    // One K block's MMAs and scale FMAs: block group_index, staged in `slot`. Every schedule's pipeline below runs the
-    // blocks in K order through it, so the staging depth changes no output bit.
-    const auto compute_block = [&](int group_index, int slot) {
+    stage_codes(0, 0);
+    stage_x(0, 0);
+    cp_commit();
+    cp_wait<0>();
+    __syncthreads();
+
+    constexpr int kGroupUnroll =
+        Schedule::kStaticK > 0 && Schedule::kStaticK <= 6144 ? Schedule::kStaticK / kGroupK : 12;
+#pragma unroll kGroupUnroll
+    for (int group_index = 0; group_index < kGroups; ++group_index) {
         const int group_k0 = group_index * kGroupK;
+        const int slot     = group_index % Schedule::kStages;
         auto& code_shared  = shared.staging[slot].codes;
         auto& b_shared     = shared.staging[slot].activations;
         auto& scale_shared = shared.staging[slot].scales;
+        if constexpr (Schedule::kStages == 2) {
+            if (group_index + 1 < kGroups) {
+                stage_codes(slot ^ 1, group_k0 + kGroupK);
+                stage_x(slot ^ 1, group_k0 + kGroupK);
+                cp_commit();
+            }
+        }
 
         unsigned top_scale_pair[kRowTiles];
         unsigned bot_scale_pair[kRowTiles];
@@ -354,63 +369,16 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                 }
             }
         }
-    };
 
-    constexpr int kGroupUnroll =
-        Schedule::kStaticK > 0 && Schedule::kStaticK <= 6144 ? Schedule::kStaticK / kGroupK : 12;
-    if constexpr (Schedule::kStages <= 2) {
-        stage_codes(0, 0);
-        stage_x(0, 0);
-        cp_commit();
-        cp_wait<0>();
-        __syncthreads();
-#pragma unroll kGroupUnroll
-        for (int group_index = 0; group_index < kGroups; ++group_index) {
-            const int group_k0 = group_index * kGroupK;
-            const int slot     = group_index % Schedule::kStages;
-            if constexpr (Schedule::kStages == 2) {
-                if (group_index + 1 < kGroups) {
-                    stage_codes(slot ^ 1, group_k0 + kGroupK);
-                    stage_x(slot ^ 1, group_k0 + kGroupK);
-                    cp_commit();
-                }
-            }
-            compute_block(group_index, slot);
-            if (group_index + 1 < kGroups) {
-                __syncthreads();
-                if constexpr (Schedule::kStages == 1) {
-                    stage_codes(0, group_k0 + kGroupK);
-                    stage_x(0, group_k0 + kGroupK);
-                    cp_commit();
-                }
-                cp_wait<0>();
-                __syncthreads();
-            }
-        }
-    } else {
-        // Stages - 1 blocks in flight ahead of the one computed (the one- and two-stage pipelines above wait a whole
-        // DRAM trip a block whenever a block's MMAs are shorter than its fetch, as at decode widths): a commit group
-        // per block, empty past the last, so block i is complete once at most Stages - 1 groups are pending.
-#pragma unroll
-        for (int stage = 0; stage < Schedule::kStages; ++stage) {
-            if (stage < kGroups) {
-                stage_codes(stage, stage * kGroupK);
-                stage_x(stage, stage * kGroupK);
-            }
-            cp_commit();
-        }
-#pragma unroll kGroupUnroll
-        for (int group_index = 0; group_index < kGroups; ++group_index) {
-            const int slot = group_index % Schedule::kStages;
-            cp_wait<Schedule::kStages - 1>();
+        if (group_index + 1 < kGroups) {
             __syncthreads();
-            compute_block(group_index, slot);
-            __syncthreads(); // every warp has read the slot before its refill
-            if (group_index + Schedule::kStages < kGroups) {
-                stage_codes(slot, (group_index + Schedule::kStages) * kGroupK);
-                stage_x(slot, (group_index + Schedule::kStages) * kGroupK);
+            if constexpr (Schedule::kStages == 1) {
+                stage_codes(0, group_k0 + kGroupK);
+                stage_x(0, group_k0 + kGroupK);
+                cp_commit();
             }
-            cp_commit();
+            cp_wait<0>();
+            __syncthreads();
         }
     }
     // The weights have streamed; a dependent launched as a programmatic consumer may start.

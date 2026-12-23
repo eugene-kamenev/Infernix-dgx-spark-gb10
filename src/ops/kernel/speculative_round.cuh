@@ -1362,6 +1362,7 @@ speculative_tree_warp_transport(SamplingWorkspace workspace, const SpeculativeTr
                                                    accepted_branch, &cfg);
 }
 
+// A chain row of a tree round: the chain acceptance above, then its main-chain path.
 __device__ __forceinline__ void speculative_tree_chain_path(int row, int columns,
                                                             const int* accepted, int* accepted_path,
                                                             int* accepted_branch) {

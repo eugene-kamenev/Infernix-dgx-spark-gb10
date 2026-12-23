@@ -17,20 +17,6 @@ float HostValues::scalar_f32() const {
     return std::bit_cast<float>(read_u32_le(data.data()));
 }
 
-std::vector<std::int64_t> HostValues::int64s() const {
-    if (format != QType::INT64 || data.size() != checked_mul(elements, 8, "integer values")) {
-        throw ArtifactError("semantic table requires INT64 values");
-    }
-    std::vector<std::int64_t> out;
-    out.reserve(static_cast<std::size_t>(elements));
-    for (std::size_t i = 0; i < elements; ++i) {
-        const auto lo = static_cast<std::uint64_t>(read_u32_le(data.data() + i * 8));
-        const auto hi = static_cast<std::uint64_t>(read_u32_le(data.data() + i * 8 + 4));
-        out.push_back(std::bit_cast<std::int64_t>(lo | (hi << 32)));
-    }
-    return out;
-}
-
 std::vector<std::int32_t> HostValues::integers() const {
     if (format != QType::INT32 || data.size() != checked_mul(elements, 4, "integer values")) {
         throw ArtifactError("semantic table requires INT32 values");
@@ -169,8 +155,6 @@ HostValues Binder::values(const Binding& binding, std::optional<QType> format) {
         word_bytes = 2;
     } else if (out.format == QType::FP32 || out.format == QType::INT32) {
         word_bytes = 4;
-    } else if (out.format == QType::INT64) {
-        word_bytes = 8;
     } else {
         throw ArtifactError("owning Host values require a direct numeric format");
     }

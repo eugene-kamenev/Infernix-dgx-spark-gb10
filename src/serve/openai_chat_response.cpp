@@ -448,11 +448,6 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     const Json final_timings  = timings_json(outcome_timings(outcome));
     const Json output_timings = timings_per_token_ ? final_timings : Json(nullptr);
     std::vector<std::string> events;
-    if (role_pending_) {
-        role_pending_ = false;
-        events.push_back(chunk(identity_, Json{{"role", "assistant"}, {"content", ""}}, nullptr,
-                               include_usage_));
-    }
     const std::string reasoning_suffix = outcome.reasoning.substr(reasoning_.size());
     if (!reasoning_suffix.empty()) {
         if (content_started_) {

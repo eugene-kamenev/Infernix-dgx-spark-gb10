@@ -25,8 +25,7 @@ constexpr const char* kAddOp       = "linear dynamic grouped conv add";
 // The DFlash2 drafters: Qwen3.8-27B's (5120), Qwen3.8-Flash-Next's (2560), Qwen3.5-122B-A10B's (3072),
 // Inkling 2 Mini's (2304) and Qwen4-35B-A3B's (2048).
 bool registered_hidden(std::int32_t hidden) {
-    return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304 || hidden == 2048 ||
-           hidden == 6656;
+    return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304 || hidden == 2048;
 }
 std::int32_t groups(std::int32_t hidden) { return hidden / kGroupWidth; }
 std::int32_t coefficient_rows(std::int32_t hidden) { return groups(hidden) * kTaps * kSides; }
@@ -142,11 +141,10 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
     const std::int32_t batch_size = residual.ne[2];
     const std::int32_t width      = residual.ne[1];
     if (!registered_hidden(hidden)) {
-        throw std::invalid_argument(
-            "dynamic grouped conv prepare: H must be 5120, 2560, 3072, 2304, 2048 or 6656");
+        throw std::invalid_argument("dynamic grouped conv prepare: H must be 5120, 2560, 3072, 2304 or 2048");
     }
-    if (width < 2 || width > 24) {
-        throw std::invalid_argument("dynamic grouped conv prepare: W must be in [2,24]");
+    if (width < 2 || width > 16) {
+        throw std::invalid_argument("dynamic grouped conv prepare: W must be in [2,16]");
     }
     if (!(eps > 0.0F) || !std::isfinite(eps)) {
         throw std::invalid_argument(
@@ -182,30 +180,29 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
 
 std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
-    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype, LinearPolicy policy) {
+    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype) {
     return detail::q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        hidden, input_rows, min_width, max_width, min_batch_size, max_batch_size, qtype, policy);
+        hidden, input_rows, min_width, max_width, min_batch_size, max_batch_size, qtype);
 }
 
 void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
                                      const Tensor& base_kernel, const Tensor& finish_delta,
                                      Tensor& residual, WorkspaceArena& workspace,
-                                     cudaStream_t stream, LinearPolicy policy) {
+                                     cudaStream_t stream) {
     const std::int32_t hidden     = residual.ne[0];
     const std::int32_t input_rows = x.ne[0];
     const std::int32_t batch_size = x.ne[2];
     const std::int32_t width      = x.ne[1];
-    if (width < 2 || width > 24)
-        throw std::invalid_argument("linear dynamic grouped conv add: W must be in [2,24]");
+    if (width < 2 || width > 16)
+        throw std::invalid_argument("linear dynamic grouped conv add: W must be in [2,16]");
     if (!(hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) &&
         !(hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) &&
         !(hidden == 3072 && (input_rows == 4096 || input_rows == 9216)) &&
         !(hidden == 2304 && (input_rows == 4096 || input_rows == 6912)) &&
-        !(hidden == 2048 && (input_rows == 2048 || input_rows == 6144)) &&
-        !(hidden == 6656 && (input_rows == 4096 || input_rows == 19968))) {
+        !(hidden == 2048 && (input_rows == 2048 || input_rows == 6144))) {
         throw std::invalid_argument(
             "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), "
-            "(3072, 4096|9216), (2304, 4096|6912), (2048, 2048|6144) or (6656, 4096|19968)");
+            "(3072, 4096|9216), (2304, 4096|6912) or (2048, 2048|6144)");
     }
     if (batch_size < 1 || batch_size > 8) {
         throw std::invalid_argument("linear dynamic grouped conv add: B must be in [1,8]");
@@ -216,9 +213,6 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
                    "finish_delta");
     require_tensor(residual, DType::BF16, hidden, width, batch_size, 1, kAddOp, "residual");
     require_finish_projection_weight(projection_weight, hidden, input_rows);
-    if (policy != LinearPolicy::A16Only && (projection_weight.qtype != QType::NVFP4 || !allows_a4_residual(policy))) {
-        throw std::invalid_argument("linear dynamic grouped conv add: a projection policy its format does not have");
-    }
     // The planes' bytes: Q8 codes and an FP16 scale per 32, or NVFP4 E2M1 codes and an E4M3 scale per 16.
     const bool nvfp4             = projection_weight.qtype == QType::NVFP4;
     const std::size_t values     = static_cast<std::size_t>(hidden) * static_cast<std::size_t>(input_rows);
@@ -237,7 +231,7 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
                      kAddOp);
 
     detail::q8_linear_dynamic_grouped_conv_add_dispatch(x, projection_weight, base_kernel,
-                                                        finish_delta, residual, workspace, stream, policy);
+                                                        finish_delta, residual, workspace, stream);
 }
 
 } // namespace infernix::ops

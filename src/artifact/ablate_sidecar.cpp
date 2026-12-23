@@ -1,16 +1,13 @@
 #include "artifact/ablate_sidecar.h"
 
-#include "artifact/safetensors.h"
-
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <exception>
 #include <filesystem>
-#include <memory>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,21 +17,14 @@ namespace {
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("ablate-sidecar: " + what); }
 
-constexpr std::string_view kFormat = "ablate-direction-v3";
+constexpr std::string_view kFormat = "ablate-direction-v2";
 constexpr double kAlphaMax         = 4.0; // beyond this the cut is a projection removal, not an ablation
 constexpr double kMinNorm          = 0.5; // a direction this far from unit is a broken file, not a weak cut
 
-constexpr std::array<std::string_view, 2> kMetadataKeys{"format", "config"};
-constexpr std::array<std::string_view, 2> kTensors{"direction", "gate"};
-constexpr std::array<std::string_view, 7> kKeys{"alpha_per_layer", "alpha_attn_per_layer", "alpha_mlp_per_layer",
-                                                "generation",      "artifact_id",          "gate",
-                                                "gate_fit"};
-constexpr std::array<std::string_view, 4> kGateKeys{"layers", "weights", "thresholds", "calibration"};
-constexpr double kGateUnitTolerance = 1.0e-5; // the gate's rows are used as stored: each must already be unit length
-
-template <std::size_t N> bool known(const std::array<std::string_view, N>& keys, const std::string& key) {
-    return std::find(keys.begin(), keys.end(), key) != keys.end();
-}
+constexpr std::array<std::string_view, 11> kKeys{
+    "format",          "direction_dtype",      "direction_dim",       "direction_layout",
+    "direction_file",  "default_alpha",        "alpha_per_layer",     "alpha_attn_per_layer",
+    "alpha_mlp_per_layer", "generation",       "artifact_id"};
 
 const std::string& required_string(const nlohmann::json& cfg, const char* key) {
     if (!cfg.contains(key) || !cfg.at(key).is_string() || cfg.at(key).get_ref<const std::string&>().empty()) {
@@ -43,21 +33,10 @@ const std::string& required_string(const nlohmann::json& cfg, const char* key) {
     return cfg.at(key).get_ref<const std::string&>();
 }
 
-float checked_alpha(const nlohmann::json& value, const std::string& what, const std::string& where) {
-    if (!value.is_number()) { fail(what + ": " + where + " is not a number"); }
-    const double alpha = value.get<double>();
-    if (!std::isfinite(alpha) || alpha < 0.0 || alpha > kAlphaMax) {
-        fail(what + ": alpha outside [0, " + std::to_string(kAlphaMax) + "] at " + where);
-    }
-    return static_cast<float>(alpha);
-}
-
-// One alpha table: {"3": 1.9, "8": [0.0, 0.4, 1.2]} into [layer][pass]. Keys must be bare integers inside the layer
-// range. A number is the alpha of every pass of its layer; a list, allowed only on a layer run more than once, gives one
-// alpha per pass and must have exactly that many. Values are finite inside [0, kAlphaMax]; anything else fails the boot.
-void read_table(const nlohmann::json& table, const std::string& what, const std::vector<std::uint32_t>& passes,
-                std::vector<std::vector<float>>& out) {
-    const auto n_layers = static_cast<std::uint32_t>(passes.size());
+// One alpha table: {"3": 1.9, "4": 0.0} into a dense per-layer vector. Keys must be bare integers
+// inside the layer range, values finite inside [0, kAlphaMax]; anything else fails the boot.
+void read_table(const nlohmann::json& table, const std::string& what, const std::uint32_t n_layers,
+                std::vector<float>& out) {
     if (!table.is_object()) { fail(what + " must be an object of layer -> alpha"); }
     for (const auto& entry : table.items()) {
         std::size_t consumed = 0;
@@ -70,54 +49,43 @@ void read_table(const nlohmann::json& table, const std::string& what, const std:
         if (consumed != entry.key().size() || layer >= n_layers) {
             fail(what + ": key outside 0.." + std::to_string(n_layers - 1) + ": '" + entry.key() + "'");
         }
-        const std::uint32_t runs = passes[layer];
-        const std::string where  = "layer " + entry.key();
-        if (entry.value().is_array()) {
-            if (runs < 2) {
-                fail(what + ": " + where + " runs once in this model: give one alpha, not a list");
-            }
-            if (entry.value().size() != runs) {
-                fail(what + ": " + where + " runs " + std::to_string(runs) + " times: its list has " +
-                     std::to_string(entry.value().size()) + " alphas, not " + std::to_string(runs));
-            }
-            for (std::uint32_t pass = 0; pass < runs; ++pass) {
-                out[layer][pass] = checked_alpha(entry.value().at(pass), what,
-                                                 where + " pass " + std::to_string(pass + 1));
-            }
-            continue;
+        if (!entry.value().is_number()) { fail(what + ": layer " + entry.key() + " is not a number"); }
+        const double alpha = entry.value().get<double>();
+        if (!std::isfinite(alpha) || alpha < 0.0 || alpha > kAlphaMax) {
+            fail(what + ": alpha outside [0, " + std::to_string(kAlphaMax) + "] at layer " + entry.key());
         }
-        out[layer].assign(runs, checked_alpha(entry.value(), what, where));
+        out[layer] = static_cast<float>(alpha);
     }
 }
 
-// A tensor's rows of hidden_size float32 values, as stored: dtype F32 (no conversion: the gate's rows are used exactly
-// as the fitter wrote them) and shape [rows, hidden_size], `rows` one of `allowed_rows`. Returns the values; `rows_out`
-// gets the row count.
-std::vector<float> read_rows(const SafetensorsFile& file, const std::string& name, const std::uint32_t hidden_size,
-                             std::initializer_list<std::uint64_t> allowed_rows, std::uint64_t& rows_out) {
-    const SafetensorsTensor& t = file.tensor(name);
-    std::string want;
-    for (const std::uint64_t r : allowed_rows) {
-        want += (want.empty() ? "[" : " or [") + std::to_string(r) + ", " + std::to_string(hidden_size) + "]";
+// A direction file's `rows` rows of hidden_size float32 values, refused by its size before any byte is read (a
+// sidecar naming the wrong file, however large, is not read whole first). `what` names the file in the refusals.
+std::vector<float> read_rows(const std::filesystem::path& path, const std::size_t rows, const std::uint32_t hidden_size,
+                             const std::string& what) {
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    std::ifstream bin(path, std::ios::binary);
+    if (error || !bin) { fail(what + " not found: " + path.string()); }
+    const std::size_t want = rows * hidden_size * sizeof(float);
+    if (size != want) {
+        fail(path.filename().string() + " is " + std::to_string(size) + " B, expected " + std::to_string(want) +
+             " B for " + std::to_string(rows) + " row(s) of " + std::to_string(hidden_size) + " float32");
     }
-    if (t.dtype != "F32") { fail("tensor '" + name + "' is " + t.dtype + ": F32 is required"); }
-    if (t.shape.size() != 2 || t.shape[1] != hidden_size ||
-        std::find(allowed_rows.begin(), allowed_rows.end(), t.shape[0]) == allowed_rows.end()) {
-        std::string shape;
-        for (const std::uint64_t extent : t.shape) { shape += (shape.empty() ? "" : ", ") + std::to_string(extent); }
-        fail("tensor '" + name + "' has shape [" + shape + "]; this model needs " + want);
+    std::vector<float> values(want / sizeof(float));
+    if (!bin.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(want))) {
+        fail(path.filename().string() + " could not be read whole");
     }
-    rows_out = t.shape[0];
-    std::vector<float> values(static_cast<std::size_t>(t.elements()));
-    file.read_into(t, std::as_writable_bytes(std::span(values)));
     return values;
 }
 
-// Normalizes the direction row by row. `required[r]` says whether row r is read by a cut: a required row that is
-// non-finite or far from unit fails the boot; an unrequired one is zeroed and carried, so a stack still loads for the
-// layers that do use it.
-void normalize_direction(const std::uint32_t rows, const std::uint32_t hidden_size, const std::vector<bool>& required,
-                         std::vector<float>& d) {
+// Reads the direction bytes and normalizes them row by row. A shared direction is one row; a
+// per-layer stack is n_layers rows of hidden_size floats each. `required[r]` says whether row r is
+// read by a cut: a required row that is non-finite or far from unit fails the boot; an unrequired one is
+// zeroed and carried, so a short stack still loads for the layers that do use it.
+void read_direction(const std::filesystem::path& path, const std::uint32_t rows, const std::uint32_t hidden_size,
+                    const std::vector<bool>& required, std::vector<float>& d) {
+    d = read_rows(path, rows, hidden_size, "direction file");
+
     for (std::uint32_t row = 0; row < rows; ++row) {
         const bool required_row = row < required.size() && required[row];
         float* v                = d.data() + static_cast<std::size_t>(row) * hidden_size;
@@ -152,150 +120,57 @@ void normalize_direction(const std::uint32_t rows, const std::uint32_t hidden_si
     }
 }
 
-// The refusal gate (--dynamic-ablation, docs/ablate.md): its layers, weights and thresholds from the config's "gate"
-// object, its unit rows from the "gate" tensor, read as stored (the fitter wrote the FP32 rows it calibrated the
-// thresholds with, so the engine's score is the fitter's).
-AblateSidecar::Gate read_gate(const nlohmann::json& g, const SafetensorsFile& file, const std::uint32_t n_layers,
-                              const std::uint32_t hidden_size) {
-    if (!g.is_object()) { fail("gate must be an object: layers, weights, thresholds and calibration"); }
-    for (const auto& entry : g.items()) {
-        if (!known(kGateKeys, entry.key())) { fail("unknown key 'gate." + entry.key() + "'"); }
-    }
-    AblateSidecar::Gate gate;
-    if (!g.contains("layers") || !g.at("layers").is_array() || g.at("layers").empty()) {
-        fail("gate.layers must be a non-empty list of layers");
-    }
-    for (const auto& layer : g.at("layers")) {
-        if (!layer.is_number_integer() || layer.get<std::int64_t>() < 0 ||
-            layer.get<std::int64_t>() >= static_cast<std::int64_t>(n_layers) ||
-            (!gate.layers.empty() && layer.get<std::int64_t>() <= static_cast<std::int64_t>(gate.layers.back()))) {
-            fail("gate.layers must be distinct ascending layers 0.." + std::to_string(n_layers - 1));
-        }
-        gate.layers.push_back(static_cast<std::uint32_t>(layer.get<std::int64_t>()));
-    }
-    if (!g.contains("weights") || !g.at("weights").is_array() || g.at("weights").size() != gate.layers.size()) {
-        fail("gate.weights must hold one number a layer");
-    }
-    for (const auto& w : g.at("weights")) {
-        if (!w.is_number() || !std::isfinite(w.get<double>())) { fail("gate.weights must be finite numbers"); }
-        gate.weights.push_back(w.get<double>());
-    }
-    const auto threshold = [&](const char* form) {
-        const bool ok = g.contains("thresholds") && g.at("thresholds").is_object() && g.at("thresholds").size() == 2 &&
-                        g.at("thresholds").contains(form) && g.at("thresholds").at(form).is_number() &&
-                        std::isfinite(g.at("thresholds").at(form).get<double>());
-        if (!ok) { fail("gate.thresholds must be {\"off\": number, \"on\": number}, both finite"); }
-        return g.at("thresholds").at(form).get<double>();
-    };
-    gate.threshold_off = threshold("off");
-    gate.threshold_on  = threshold("on");
-    if (!g.contains("calibration") || !g.at("calibration").is_string() ||
-        g.at("calibration").get_ref<const std::string&>().empty()) {
-        fail("gate.calibration must say how the thresholds were chosen (the rule and the prompts they were read on)");
-    }
-    gate.calibration = g.at("calibration").get<std::string>();
-    if (!file.tensors().contains("gate")) { fail("a gate needs its rows: the file has no tensor 'gate'"); }
-    std::uint64_t rows = 0;
-    gate.direction     = read_rows(file, "gate", hidden_size, {gate.layers.size()}, rows);
-    for (std::size_t r = 0; r < gate.layers.size(); ++r) {
-        double norm = 0.0;
-        for (std::uint32_t h = 0; h < hidden_size; ++h) {
-            const float v = gate.direction[r * hidden_size + h];
-            if (!std::isfinite(v)) { fail("non-finite gate direction value"); }
-            norm += static_cast<double>(v) * v;
-        }
-        if (std::abs(std::sqrt(norm) - 1.0) > kGateUnitTolerance) {
-            fail("the gate direction's row " + std::to_string(r) + " must be unit length (norm " +
-                 std::to_string(std::sqrt(norm)) + ")");
-        }
-    }
-    return gate;
-}
-
 } // namespace
 
-AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::uint32_t n_layers,
-                                  const std::uint32_t hidden_size, const std::span<const std::uint32_t> layer_passes,
-                                  const Use use) {
-    if (!layer_passes.empty() && layer_passes.size() != n_layers) {
-        throw std::logic_error("ablate-sidecar: one pass count a layer, or none");
-    }
-    std::error_code exists_error;
-    if (!std::filesystem::is_regular_file(path, exists_error)) { fail("sidecar not found: " + path.string()); }
-    std::unique_ptr<SafetensorsFile> file;
-    try {
-        file = std::make_unique<SafetensorsFile>(path);
-    } catch (const std::exception& error) {
-        // A sidecar.json is the old format (ablate-direction-v2): say how to get the one file this reads.
-        const bool old = path.extension() == ".json";
-        fail(std::string(error.what()) +
-             (old ? " (an old-format sidecar.json: convert it to a .safetensors sidecar with the launcher's Convert, "
-                    "on its Models page)"
-                  : ""));
-    }
-    const auto& metadata = file->metadata();
-    for (const auto& entry : metadata) {
-        if (!known(kMetadataKeys, entry.first)) {
-            fail("unknown metadata key '" + entry.first + "' in " + path.string());
-        }
-    }
-    const auto format = metadata.find("format");
-    const bool standalone = format != metadata.end() && format->second == "ablate-gate-v1";
-    if (standalone && use != Use::GateOnly) { fail("a standalone gate requires --dynamic-lora"); }
-    if (!standalone && (format == metadata.end() || format->second != kFormat)) {
-        fail("unsupported format '" + (format == metadata.end() ? std::string("<missing>") : format->second) +
-             "' in " + path.string() + ": expected " + std::string(kFormat) +
-             " (a safetensors file whose metadata names it)");
-    }
-    for (const auto& entry : file->tensors()) {
-        if (!known(kTensors, entry.first)) { fail("unknown tensor '" + entry.first + "' in " + path.string()); }
-    }
-    const auto config_text = metadata.find("config");
-    if (config_text == metadata.end()) { fail("the metadata has no config"); }
+AblateSidecar AblateSidecar::load(const std::filesystem::path& json_path, const std::uint32_t n_layers,
+                                  const std::uint32_t hidden_size) {
+    std::ifstream in(json_path);
+    if (!in) { fail("sidecar not found: " + json_path.string()); }
     nlohmann::json cfg;
     try {
-        cfg = nlohmann::json::parse(config_text->second);
+        cfg = nlohmann::json::parse(in);
     } catch (const std::exception& error) {
-        fail("the metadata's config is not JSON: " + std::string(error.what()));
+        fail("bad JSON in " + json_path.string() + ": " + error.what());
     }
-    if (!cfg.is_object()) { fail("the metadata's config must hold a JSON object"); }
+    if (!cfg.is_object()) { fail(json_path.string() + " must hold a JSON object"); }
     for (const auto& entry : cfg.items()) {
-        if (standalone) {
-            if (entry.key() != "gate" && entry.key() != "gate_fit" && entry.key() != "artifact_id" &&
-                entry.key() != "n_layers" && entry.key() != "position") {
-                fail("unknown standalone gate key '" + entry.key() + "'");
-            }
-            continue;
+        if (std::find(kKeys.begin(), kKeys.end(), entry.key()) == kKeys.end()) {
+            fail("unknown key '" + entry.key() + "' in " + json_path.string());
         }
-        if (!known(kKeys, entry.key())) { fail("unknown config key '" + entry.key() + "' in " + path.string()); }
+    }
+
+    const std::string format = cfg.contains("format") && cfg.at("format").is_string()
+                                   ? cfg.at("format").get<std::string>()
+                                   : std::string();
+    if (format != kFormat) {
+        fail("unsupported format '" + (format.empty() ? std::string("<missing>") : format) + "': expected " +
+             std::string(kFormat));
+    }
+    if (required_string(cfg, "direction_dtype") != "float32") { fail("direction_dtype must be float32"); }
+    if (!cfg.contains("direction_dim") || !cfg.at("direction_dim").is_number_integer() ||
+        cfg.at("direction_dim").get<std::int64_t>() != static_cast<std::int64_t>(hidden_size)) {
+        fail("direction_dim must be the model's write width " + std::to_string(hidden_size));
+    }
+    // Layers outside every table stay cut-free. A sidecar that cuts everything by default would turn
+    // a typo in the table into a model-wide edit, and the fit could not tell the two apart.
+    if (cfg.contains("default_alpha") &&
+        (!cfg.at("default_alpha").is_number() || cfg.at("default_alpha").get<double>() != 0.0)) {
+        fail("default_alpha must be 0");
     }
 
     AblateSidecar sidecar;
     sidecar.n_layers    = n_layers;
     sidecar.hidden_size = hidden_size;
-    sidecar.passes.assign(n_layers, 1U);
-    for (std::uint32_t l = 0; l < static_cast<std::uint32_t>(layer_passes.size()); ++l) {
-        if (layer_passes[l] == 0) { throw std::logic_error("ablate-sidecar: a layer runs at least once"); }
-        sidecar.passes[l] = layer_passes[l];
+    for (auto& table : sidecar.alpha) { table.assign(n_layers, 0.0F); }
+
+    // --- direction: one shared vector, or a per-layer stack -------------------------------------
+    std::string layout = "shared";
+    if (cfg.contains("direction_layout")) { layout = required_string(cfg, "direction_layout"); }
+    if (layout != "shared" && layout != "per_layer") {
+        fail("direction_layout must be 'shared' or 'per_layer', got '" + layout + "'");
     }
-    if (use == Use::GateOnly) {
-        if (standalone) {
-            if (!cfg.contains("n_layers") || !cfg.at("n_layers").is_number_unsigned() ||
-                cfg.at("n_layers") != n_layers || required_string(cfg, "position") != "last_user_end" ||
-                file->tensors().size() != 1) {
-                fail("expected a matching layer count, last_user_end and only the gate tensor");
-            }
-        }
-        if (standalone || cfg.contains("artifact_id")) { sidecar.artifact_id = required_string(cfg, "artifact_id"); }
-        if (cfg.contains("gate_fit") && !cfg.at("gate_fit").is_object()) { fail("gate_fit must be an object"); }
-        if (!cfg.contains("gate")) { fail("--ablation-gate needs a fitted gate"); }
-        sidecar.gate = read_gate(cfg.at("gate"), *file, n_layers, hidden_size);
-        return sidecar;
-    }
-    for (auto& table : sidecar.alpha) {
-        table.resize(n_layers);
-        for (std::uint32_t l = 0; l < n_layers; ++l) { table[l].assign(sidecar.passes[l], 0.0F); }
-    }
+    sidecar.per_layer_direction = (layout == "per_layer");
+    const std::uint32_t rows    = sidecar.per_layer_direction ? n_layers : 1U;
 
     // --- alphas --------------------------------------------------------------------------------
     const bool has_shared = cfg.contains("alpha_per_layer");
@@ -305,16 +180,16 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
         fail("name a layer once: give alpha_per_layer alone, or the per-lane tables");
     }
     if (has_shared) {
-        read_table(cfg.at("alpha_per_layer"), "alpha_per_layer", sidecar.passes,
+        read_table(cfg.at("alpha_per_layer"), "alpha_per_layer", n_layers,
                    sidecar.alpha[static_cast<std::size_t>(Lane::Attn)]);
         sidecar.alpha[static_cast<std::size_t>(Lane::Mlp)] = sidecar.alpha[static_cast<std::size_t>(Lane::Attn)];
     }
     if (has_attn) {
-        read_table(cfg.at("alpha_attn_per_layer"), "alpha_attn_per_layer", sidecar.passes,
+        read_table(cfg.at("alpha_attn_per_layer"), "alpha_attn_per_layer", n_layers,
                    sidecar.alpha[static_cast<std::size_t>(Lane::Attn)]);
     }
     if (has_mlp) {
-        read_table(cfg.at("alpha_mlp_per_layer"), "alpha_mlp_per_layer", sidecar.passes,
+        read_table(cfg.at("alpha_mlp_per_layer"), "alpha_mlp_per_layer", n_layers,
                    sidecar.alpha[static_cast<std::size_t>(Lane::Mlp)]);
     }
 
@@ -337,49 +212,39 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
     sidecar.generation = std::move(line);
     if (cfg.contains("artifact_id")) { sidecar.artifact_id = required_string(cfg, "artifact_id"); }
 
-    // --- direction: one shared row, or a per-layer stack (its shape says which) ------------------
-    if (!file->tensors().contains("direction")) { fail("the file has no tensor 'direction'"); }
-    std::uint64_t rows = 0;
-    sidecar.d_host      = read_rows(*file, "direction", hidden_size, {1U, n_layers}, rows);
-    sidecar.per_layer_direction = rows != 1U;
     // A row a cut actually reads must be a real direction; a row on an uncut layer is a placeholder
     // the fitter may leave empty. One shared row serves every layer, so it is required whenever any
     // layer is cut: checking it against layer 0 alone would let a broken file zero out and serve uncut.
-    // A layer cut on any one of its passes reads its row.
-    std::vector<bool> required(static_cast<std::size_t>(rows), false);
+    std::vector<bool> required(rows, false);
     for (std::uint32_t l = 0; l < n_layers; ++l) {
         if (sidecar.layer_cut(l)) { required[sidecar.per_layer_direction ? l : 0U] = true; }
     }
-    normalize_direction(static_cast<std::uint32_t>(rows), hidden_size, required, sidecar.d_host);
-
-    // --- gate: its config object and its rows go together --------------------------------------
-    if (cfg.contains("gate")) {
-        sidecar.gate = read_gate(cfg.at("gate"), *file, n_layers, hidden_size);
-    } else if (file->tensors().contains("gate")) {
-        fail("tensor 'gate' without a gate in the config");
+    // The direction file sits beside sidecar.json (docs/ablate.md): a file name, not a path elsewhere.
+    const std::filesystem::path direction_file(required_string(cfg, "direction_file"));
+    if (direction_file.empty() || direction_file.has_parent_path() || direction_file.has_root_path() ||
+        direction_file != direction_file.filename() || direction_file == "." || direction_file == "..") {
+        fail("direction_file must name a file beside sidecar.json (a file name, not a path)");
     }
-    // The gate's fit record is the fitter's (its calibration scores); the engine does not read it.
-    if (cfg.contains("gate_fit") && (!cfg.contains("gate") || !cfg.at("gate_fit").is_object())) {
-        fail("gate_fit must be an object, beside a gate");
-    }
+    read_direction(json_path.parent_path() / direction_file, rows, hidden_size, required, sidecar.d_host);
     return sidecar;
 }
 
-bool AblateSidecar::lane_cut(const std::uint32_t layer, const Lane lane) const noexcept {
-    const auto& a = alpha[static_cast<std::size_t>(lane >= Lane::kLanes ? Lane::Mlp : lane)];
-    if (layer >= static_cast<std::uint32_t>(a.size())) { return false; }
-    return std::any_of(a[layer].begin(), a[layer].end(), [](const float v) { return v != 0.0F; });
-}
-
-bool AblateSidecar::per_pass(const std::uint32_t layer, const Lane lane) const noexcept {
-    const auto& a = alpha[static_cast<std::size_t>(lane >= Lane::kLanes ? Lane::Mlp : lane)];
-    if (layer >= static_cast<std::uint32_t>(a.size()) || a[layer].empty()) { return false; }
-    return std::any_of(a[layer].begin(), a[layer].end(), [&](const float v) { return v != a[layer].front(); });
+std::filesystem::path AblateSidecar::direction_path(const std::filesystem::path& json_path) noexcept {
+    try {
+        std::ifstream in(json_path);
+        if (!in) { return {}; }
+        const nlohmann::json cfg = nlohmann::json::parse(in);
+        const std::filesystem::path name(cfg.value("direction_file", std::string()));
+        // Only a file beside sidecar.json, as the loader accepts (a path elsewhere is refused there).
+        return name.empty() || name != name.filename() ? std::filesystem::path() : json_path.parent_path() / name;
+    } catch (...) {
+        return {};
+    }
 }
 
 std::uint32_t AblateSidecar::layers_cut(const Lane lane) const noexcept {
     std::uint32_t n = 0;
-    for (std::uint32_t l = 0; l < n_layers; ++l) { n += lane_cut(l, lane) ? 1U : 0U; }
+    for (std::uint32_t l = 0; l < n_layers; ++l) { n += alpha_for(l, lane) != 0.0F ? 1U : 0U; }
     return n;
 }
 

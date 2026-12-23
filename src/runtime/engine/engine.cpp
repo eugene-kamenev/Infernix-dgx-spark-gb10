@@ -17,7 +17,6 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/nemochonk_instance.h"
 #include "runtime/engine/inkling2_instance.h"
-#include "runtime/engine/muse_glimmer_instance.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
@@ -67,7 +66,6 @@ DeviceContext initialize_device(const EngineOptions& options) {
 EngineOptions normalize_options(EngineOptions engine_options, models::Architecture& architecture) {
     bool offloaded_experts = false;
     std::optional<models::qwen3_5::BundledDrafters> drafters;
-    bool dspine2_draft_model = false;
     bool inkling2 = false, inkling2_drafter = false;
     std::vector<std::filesystem::path> inkling2_companions;
     try {
@@ -92,27 +90,10 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
         architecture = models::Architecture::Inkling2Loop;
         return runtime::normalize_inkling2_options(std::move(engine_options), inkling2_drafter, inkling2_companions);
     }
-    bool muse_glimmer = false, muse_drafter = false;
-    try {
-        const artifact::Reader reader(engine_options.artifact_path);
-        muse_glimmer = runtime::artifact_is_muse_glimmer(reader);
-        muse_drafter = muse_glimmer && runtime::artifact_has_muse_glimmer_drafter(reader);
-    } catch (const std::exception&) {}
-    if (muse_glimmer) {
-        architecture = models::Architecture::MuseGlimmer;
-        return runtime::normalize_muse_glimmer_options(std::move(engine_options), muse_drafter);
-    }
     try {
         const artifact::Reader reader(engine_options.artifact_path);
         if (runtime::artifact_is_qwen4_exp(reader)) {
             architecture = models::Architecture::Qwen4Exp;
-            const SpeculativeOptions& speculative = engine_options.speculative;
-            if (speculative.backend_auto && !speculative.draft_model.empty()) {
-                try {
-                    dspine2_draft_model =
-                        artifact::Reader(speculative.draft_model).directory().components.contains("dspine2");
-                } catch (const std::exception&) {}
-            }
         } else {
             offloaded_experts = runtime::artifact_offloads_experts(reader);
         }
@@ -120,8 +101,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     } catch (const std::exception&) {}
     runtime::validate_engine_options(engine_options, architecture, offloaded_experts);
     if (drafters) {
-        runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters,
-                                                  dspine2_draft_model);
+        runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters);
     }
     // On integrated GPUs (NVIDIA GB10, 24 MiB L2), Qwen4Exp's fused MoE down accumulator
     // ([2048, chunk] BF16) fits inside L2 at chunk = 4,096 (~7.5k tok/s) but spills at 16,384 (~5.3k).
@@ -137,8 +117,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
 }
 
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options,
-                                                        bool muse_sampling) {
+                                                        SamplingMode mode, RequestOptions options) {
     if (options.execution.thinking.budget && *options.execution.thinking.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -207,8 +186,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     }
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
-        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value(),
-                                  muse_sampling ? runtime::kMuseGlimmerTopKLimit : runtime::kTopKLimit);
+        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value());
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
@@ -229,8 +207,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 class PreparedPrompt::Impl {
 public:
     using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt,
-                              models::nemochonk::PreparedPrompt,
-                              models::muse_glimmer::PreparedPrompt>;
+                              models::nemochonk::PreparedPrompt>;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
@@ -352,20 +329,16 @@ public:
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
-    using MuseCore            = runtime::EngineCore<runtime::MuseGlimmerInstance>;
-    using MuseScoringCore     = runtime::CausalScoreCore<runtime::MuseGlimmerInstance>;
     // NemoChonk (Mistral 5 Nano): the common core over its own frontend and Program.
     using NemoChonkCore       = runtime::EngineCore<runtime::NemoChonkInstance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Qwen4ExpScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
-                              std::unique_ptr<MuseCore>, std::unique_ptr<MuseScoringCore>,
                               std::unique_ptr<NemoChonkCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<MuseScoringCore>>;
+                                     std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>;
 
     template <class CoreState>
     static auto take_prompt(PreparedPrompt::Impl::Value& value) {
@@ -396,23 +369,6 @@ public:
             sampling_defaults   = nemochonk->frontend.sampling_defaults();
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
             core = std::make_unique<NemoChonkCore>(*nemochonk, device, options);
-            finalize_phase.complete();
-            return;
-        }
-        if (architecture == models::Architecture::MuseGlimmer) {
-            auto constructed        = runtime::construct_muse_glimmer(options, device);
-            options                 = std::move(constructed.options);
-            muse                    = std::move(constructed.instance);
-            load                    = std::move(constructed.load);
-            model_metadata          = std::move(constructed.model_metadata);
-            load.cuda_sync_mode     = device.sync_mode();
-            sampling_defaults       = muse->frontend.sampling_defaults();
-            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            if (options.purpose == EnginePurpose::CausalScoring) {
-                core = std::make_unique<MuseScoringCore>(*muse, device);
-            } else {
-                core = std::make_unique<MuseCore>(*muse, device, options);
-            }
             finalize_phase.complete();
             return;
         }
@@ -561,14 +517,12 @@ public:
 
     template <class F>
     decltype(auto) with_frontend(F&& f) const {
-        if (muse != nullptr) { return std::forward<F>(f)(muse->frontend); }
         if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
         if (nemochonk != nullptr) { return std::forward<F>(f)(nemochonk->frontend); }
         return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
-        if (muse != nullptr) { return muse->capacity; }
         if (inkling != nullptr) { return inkling->capacity; }
         if (nemochonk != nullptr) { return nemochonk->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
@@ -580,7 +534,6 @@ public:
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
-    std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     std::unique_ptr<runtime::NemoChonkInstance> nemochonk;
     LoadSummary load;
     ModelMetadata model_metadata;
@@ -643,10 +596,6 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     EngineOptions options             = normalize_options(std::move(engine_options), architecture);
     DeviceContext device              = initialize_device(options);
     EnginePlan plan;
-    if (architecture == models::Architecture::MuseGlimmer) {
-        (void)runtime::construct_muse_glimmer(options, device, &plan);
-        return plan;
-    }
     if (architecture == models::Architecture::NemoChonk) {
         (void)runtime::construct_nemochonk(options, device, &plan);
         return plan;
@@ -836,8 +785,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
 
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
-        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options),
-        impl_->architecture == models::Architecture::MuseGlimmer);
+        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
     if (runtime::dry_active(resolved_sampling) && !impl_->qwen4) {
         throw std::invalid_argument("DRY sampling requires a Qwen4Exp model");

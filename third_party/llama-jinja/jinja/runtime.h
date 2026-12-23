@@ -4,12 +4,11 @@
 #include "value.h"
 
 #include <cassert>
-#include <cstdint>
 #include <ctime>
-#include <functional>
+#include <deque>
 #include <memory>
+#include <sstream>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -55,88 +54,162 @@ const T* cast_stmt(const statement_ptr& ptr) {
 using visitor_pair = std::pair<std::string, std::vector<statement*>>;
 using visitor_fn   = std::function<void(bool, statement*, std::vector<visitor_pair>)>;
 
-// One variable scope. A scope links to the scope it was entered from: a lookup walks outward to the
-// innermost binding of a name, and an assignment always binds in the scope itself, so entering a
-// scope copies nothing.
-class scope_frame {
-public:
-    explicit scope_frame(std::shared_ptr<scope_frame> parent = nullptr) noexcept
-        : parent_(std::move(parent)) {}
+struct macro_statement;
+struct closure_environment;
+class render_scopes;
+using scope_names = std::vector<std::string>;
 
-    const std::shared_ptr<scope_frame>& parent() const noexcept { return parent_; }
+struct binding_cell {
+    value data;
+    macro_statement* macro = nullptr;
+    std::weak_ptr<closure_environment> owner;
+    std::shared_ptr<binding_cell> inherited;
 
-    value* find_local(std::string_view name) noexcept;
-    void bind(std::string_view name, const value& val);
-
-private:
-    struct name_hash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view name) const noexcept {
-            return std::hash<std::string_view>{}(name);
-        }
-    };
-    using name_index = std::unordered_map<std::string, std::size_t, name_hash, std::equal_to<>>;
-    // Loop and macro scopes hold a few names; a scope that outgrows a short scan is indexed.
-    static constexpr std::size_t kLinearScan = 12;
-
-    std::shared_ptr<scope_frame> parent_;
-    std::vector<std::pair<std::string, value>> vars_;
-    std::unique_ptr<name_index> index_;
+    value read() const;
+    void assign(value input);
 };
 
-// What every scope of one render shares.
-struct render_state {
-    std::shared_ptr<const std::string> src; // for error reporting
-    std::time_t current_time = 0;           // for functions that need current time
-    std::function<void()> checkpoint;
-    visitor_fn visitor;
-    // Macro definition scopes stay alive for the render. Callables refer back weakly, so a scope
-    // that holds its own macro does not form an ownership cycle.
-    std::vector<std::shared_ptr<scope_frame>> captured_scopes;
+struct scope {
+    scope* parent = nullptr;
+    std::unordered_map<std::string, value> bindings;
+    const scope_names* locals = nullptr;
+    std::shared_ptr<closure_environment> imports;
+    std::shared_ptr<closure_environment> environment;
+    std::size_t references = 0;
+};
+
+enum class loop_flow { none, stop, next };
+
+// Definitions use weak environment links; materialized callable values own their captures.
+struct closure_environment : std::enable_shared_from_this<closure_environment> {
+    explicit closure_environment(std::shared_ptr<render_scopes> owner) : owner(std::move(owner)) {}
+
+    ~closure_environment();
+
+    std::shared_ptr<render_scopes> owner;
+    std::unordered_map<std::string, std::shared_ptr<binding_cell>> locals;
+    std::unordered_map<std::string, std::shared_ptr<binding_cell>> bindings;
+    std::vector<std::shared_ptr<closure_environment>> dependencies;
+    closure_environment* previous = nullptr;
+    closure_environment* next     = nullptr;
+    bool registered               = false;
+};
+
+class render_scopes : public std::enable_shared_from_this<render_scopes> {
+public:
+    scope* acquire(scope* parent, const scope_names* locals,
+                   std::shared_ptr<closure_environment> imports = {});
+    void release(scope* frame);
+    std::shared_ptr<closure_environment> environment(scope* frame);
+    std::shared_ptr<closure_environment> capture(scope* frame, const scope_names& names);
+    std::shared_ptr<binding_cell> local_cell(scope* frame, const std::string& name);
+    void detach(closure_environment* environment);
+    void close();
+    void ensure_active() const;
+
+    loop_flow flow = loop_flow::none;
+
+private:
+    std::pair<std::shared_ptr<binding_cell>, std::shared_ptr<closure_environment>>
+    resolve_cell(scope* frame, const std::string& name);
+    std::deque<scope> frames_;
+    scope* free_                       = nullptr;
+    closure_environment* environments_ = nullptr;
+    bool closed_                       = false;
 };
 
 struct context {
-    // A render's outermost scope. src is optional, used for error reporting.
-    explicit context(std::string src = "");
-    explicit context(std::shared_ptr<const std::string> src);
-    // A new scope inside `parent`, such as a loop's.
-    context(const context& parent);
-    // A macro or caller body: a new scope inside the scope it was defined in, run for `caller`.
-    context(const context& caller, const std::weak_ptr<scope_frame>& lexical_scope);
+    std::shared_ptr<std::string> src;
+    std::time_t current_time;
+    std::function<void()> checkpoint;
+    visitor_fn visitor;
+
+    explicit context(std::string source = "")
+        : src(std::make_shared<std::string>(std::move(source))), current_time(std::time(nullptr)),
+          scopes(std::make_shared<render_scopes>()), env(scopes->acquire(nullptr, nullptr)),
+          root(true) {
+        set_val("true", mk_val<value_bool>(true));
+        set_val("True", mk_val<value_bool>(true));
+        set_val("false", mk_val<value_bool>(false));
+        set_val("False", mk_val<value_bool>(false));
+        set_val("none", mk_val<value_none>());
+        set_val("None", mk_val<value_none>());
+    }
+
+    ~context() {
+        if (root)
+            scopes->close();
+        else
+            scopes->release(env);
+    }
+
+    context(const context& parent, const scope_names* locals = nullptr)
+        : src(parent.src), current_time(parent.current_time), checkpoint(parent.checkpoint),
+          scopes(parent.scopes), env(scopes->acquire(parent.env, locals)) {}
+
+    context(const context& caller, std::shared_ptr<closure_environment> captured,
+            const scope_names* locals)
+        : src(caller.src), current_time(caller.current_time), checkpoint(caller.checkpoint),
+          scopes(caller.scopes), env(nullptr) {
+        if (captured && captured->owner != scopes)
+            throw std::runtime_error("Closure belongs to a different render");
+        env = scopes->acquire(nullptr, locals, std::move(captured));
+    }
+
     context& operator=(const context&) = delete;
-    ~context() = default;
 
-    render_state& state() const noexcept { return *state_; }
-
-    void checkpoint() const {
-        if (state_->checkpoint) state_->checkpoint();
+    value find_val(const std::string& name) {
+        for (auto* frame = env; frame; frame = frame->parent) {
+            if (frame->environment) {
+                const auto found = frame->environment->locals.find(name);
+                if (found != frame->environment->locals.end()) return found->second->read();
+            }
+            if (const auto found = frame->bindings.find(name); found != frame->bindings.end())
+                return found->second;
+            if (frame->imports) {
+                const auto found = frame->imports->bindings.find(name);
+                if (found != frame->imports->bindings.end()) return found->second->read();
+            }
+        }
+        return {};
     }
 
-    void visitor(bool is_leaf, statement* node, std::vector<visitor_pair> children) const {
-        state_->visitor(is_leaf, node, std::move(children));
+    value get_val(const std::string& name) {
+        auto result = find_val(name);
+        return result ? result : mk_val<value_undefined>(name);
     }
 
-    // The innermost binding of `name`, or null when no scope binds it.
-    const value* find(std::string_view name) const noexcept;
-
-    void set_val(std::string_view name, const value& val) { frame_->bind(name, val); }
-
-    std::weak_ptr<scope_frame> capture_scope() {
-        state_->captured_scopes.push_back(frame_);
-        return frame_;
+    void set_val(const std::string& name, const value& input) {
+        if (env->environment) {
+            const auto found = env->environment->locals.find(name);
+            if (found != env->environment->locals.end()) {
+                found->second->assign(input);
+                return;
+            }
+        }
+        env->bindings[name] = input;
     }
 
-    std::weak_ptr<scope_frame> current_scope() const { return frame_; }
+    void set_val(const value& name, const value& input) { set_val(name->as_string().str(), input); }
+
+    void define_macro(const std::string& name, macro_statement* definition,
+                      const scope_names& captures);
+
+    std::shared_ptr<closure_environment> capture(const scope_names& names) const {
+        return scopes->capture(env, names);
+    }
+
+    void set_locals(const scope_names& names) { env->locals = &names; }
+    void clear_locals() { env->bindings.clear(); }
+
+    std::shared_ptr<render_scopes> storage() const { return scopes; }
+    loop_flow& flow() { return scopes->flow; }
 
 private:
-    std::unique_ptr<render_state> owned_state_; // the outermost scope only
-    render_state* state_;
-    std::shared_ptr<scope_frame> frame_;
+    std::shared_ptr<render_scopes> scopes;
+    scope* env;
+    bool root = false;
 };
-
-// A filter applied by name to `input` (extra arguments after it); used by filters taking filters.
-value apply_named_filter(const std::string& name, const value& input,
-                         const std::vector<value>& extra_args, context& ctx);
 
 // utils for visiting AST nodes
 static std::vector<statement*> stmts_to_ptr(const statements& stmts) {
@@ -144,10 +217,6 @@ static std::vector<statement*> stmts_to_ptr(const statements& stmts) {
     for (const auto& stmt : stmts) { children.push_back(stmt.get()); }
     return children;
 }
-
-// How a statement ends: normally, or at a {% break %} or {% continue %} of the enclosing loop.
-// Loop control is a result, not an exception, so the output written before it is kept.
-enum class flow : std::uint8_t { next, break_loop, continue_loop };
 
 /**
  * Base class for all nodes in the AST.
@@ -160,19 +229,14 @@ struct statement {
 
     virtual void visit(context& ctx) { ctx.visitor(true, this, {}); }
 
-    // Expression position: execute_impl must be overridden by expressions and by statements
-    // that produce a value.
+    // execute_impl must be overridden by derived classes
     virtual value execute_impl(context&) { throw_exec_error(); }
+
+    virtual void render_impl(context&, string&);
 
     // execute is the public method to execute a statement with error handling
     value execute(context&);
-
-    // Statement position: appends the statement's output to `out`. By default the output is the
-    // statement's value.
-    virtual flow render_impl(context& ctx, string& out);
-
-    // render is the public method to render a statement with error handling
-    flow render(context& ctx, string& out);
+    void render(context&, string&);
 
 private:
     [[noreturn]] void throw_exec_error() const {
@@ -210,12 +274,17 @@ struct output_statement : public statement {
 
     std::string type() const override { return "Output"; }
 
-    flow render_impl(context& ctx, string& out) override;
+    value execute_impl(context& ctx) override {
+        const auto result = operand->execute(ctx);
+        if (is_val<value_string>(result)) return result;
+        return mk_val<value_string>(result->as_string());
+    }
 };
 
 // Statements
 
 struct program : public statement {
+    scope_names locals;
     statements body;
 
     program() = default;
@@ -241,7 +310,8 @@ struct if_statement : public statement {
 
     std::string type() const override { return "If"; }
 
-    flow render_impl(context& ctx, string& out) override;
+    value execute_impl(context& ctx) override;
+    void render_impl(context&, string&) override;
 
     void visit(context& ctx) override {
         ctx.visitor(false, this,
@@ -253,19 +323,18 @@ struct if_statement : public statement {
 
 struct identifier;
 struct tuple_literal;
-struct slice_expression;
-struct integer_literal;
 
 /**
  * Loop over each item in a sequence
  * https://jinja.palletsprojects.com/en/3.0.x/templates/#for
  */
 struct for_statement : public statement {
+    scope_names locals;
+    scope_names filter_captures;
     statement_ptr loopvar; // Identifier | TupleLiteral
     statement_ptr iterable;
     statements body;
     statements default_block; // if no iteration took place
-    bool recursive = false;   // {% for ... recursive %}: the body may call loop(children)
 
     for_statement(statement_ptr&& loopvar, statement_ptr&& iterable, statements&& body,
                   statements&& default_block)
@@ -277,11 +346,8 @@ struct for_statement : public statement {
 
     std::string type() const override { return "For"; }
 
-    flow render_impl(context& ctx, string& out) override;
-
-    // Runs the loop over `iterable_val` (at `depth` 1 for the loop itself, one deeper for each
-    // loop(children) call), appending its output.
-    flow run(context& ctx, value iterable_val, string& out, std::int64_t depth);
+    value execute_impl(context& ctx) override;
+    void render_impl(context&, string&) override;
 
     void visit(context& ctx) override {
         ctx.visitor(false, this,
@@ -295,38 +361,42 @@ struct for_statement : public statement {
 struct break_statement : public statement {
     std::string type() const override { return "Break"; }
 
-    flow render_impl(context&, string&) override { return flow::break_loop; }
+    value execute_impl(context& ctx) override {
+        ctx.flow() = loop_flow::stop;
+        return {};
+    }
 };
 
 struct continue_statement : public statement {
     std::string type() const override { return "Continue"; }
 
-    flow render_impl(context&, string&) override { return flow::continue_loop; }
+    value execute_impl(context& ctx) override {
+        ctx.flow() = loop_flow::next;
+        return {};
+    }
 };
 
 // do nothing
 struct noop_statement : public statement {
     std::string type() const override { return "Noop"; }
 
-    value execute_impl(context&) override { return mk_val<value_undefined>(); }
-
-    flow render_impl(context&, string&) override { return flow::next; }
+    value execute_impl(context&) override { return {}; }
 };
 
 struct set_statement : public statement {
     statement_ptr assignee;
     statement_ptr val;
     statements body;
-    statements filters; // {% set name | filter %}...{% endset %}: applied to the captured text
 
-    // {% set name = ... %}: the name, resolved once with the program.
-    const identifier* assignee_name = nullptr;
-
-    set_statement(statement_ptr&& assignee, statement_ptr&& value, statements&& body);
+    set_statement(statement_ptr&& assignee, statement_ptr&& value, statements&& body)
+        : assignee(std::move(assignee)), val(std::move(value)), body(std::move(body)) {
+        chk_type<expression>(this->assignee);
+        chk_type<expression>(this->val);
+    }
 
     std::string type() const override { return "Set"; }
 
-    flow render_impl(context& ctx, string& out) override;
+    value execute_impl(context& ctx) override;
 
     void visit(context& ctx) override {
         ctx.visitor(
@@ -336,15 +406,11 @@ struct set_statement : public statement {
 };
 
 struct macro_statement : public statement {
+    scope_names locals;
+    scope_names captures;
     statement_ptr name;
     statements args;
     statements body;
-    // The body reads the implicit `varargs` / `kwargs`: extra arguments are collected, not refused.
-    bool uses_varargs = false;
-    bool uses_kwargs  = false;
-    // The body reads `caller`. A macro that collects keyword arguments and never reads it takes a
-    // keyword named caller as an ordinary one.
-    bool uses_caller = false;
 
     macro_statement(statement_ptr&& name, statements&& args, statements&& body)
         : name(std::move(name)), args(std::move(args)), body(std::move(body)) {
@@ -356,34 +422,10 @@ struct macro_statement : public statement {
 
     value execute_impl(context& ctx) override;
 
-    flow render_impl(context& ctx, string&) override {
-        (void)execute_impl(ctx);
-        return flow::next;
-    }
-
     void visit(context& ctx) override {
         ctx.visitor(
             false, this,
             {{"name", {name.get()}}, {"args", stmts_to_ptr(args)}, {"body", stmts_to_ptr(body)}});
-    }
-};
-
-// {% with a = 1, b = 2 %}...{% endwith %}: the values are evaluated outside the block, the names
-// and anything the body assigns live in a scope of their own.
-struct with_statement : public statement {
-    statements targets; // each a name or a tuple of names
-    statements values;
-    statements body;
-
-    with_statement(statements&& targets, statements&& values, statements&& body)
-        : targets(std::move(targets)), values(std::move(values)), body(std::move(body)) {}
-
-    std::string type() const override { return "With"; }
-
-    flow render_impl(context& ctx, string& out) override;
-
-    void visit(context& ctx) override {
-        ctx.visitor(false, this, {{"values", stmts_to_ptr(values)}, {"body", stmts_to_ptr(body)}});
     }
 };
 
@@ -394,9 +436,7 @@ struct comment_statement : public statement {
 
     std::string type() const override { return "Comment"; }
 
-    value execute_impl(context&) override { return mk_val<value_undefined>(); }
-
-    flow render_impl(context&, string&) override { return flow::next; }
+    value execute_impl(context&) override { return {}; }
 };
 
 // Expressions
@@ -412,12 +452,7 @@ struct member_expression : public expression {
     statement_ptr object;
     statement_ptr property;
     bool computed; // true if obj[expr] and false if obj.prop
-    // The property's form, resolved once with the program: obj[a:b:c], obj.0, or obj.prop with
-    // its key built once and only ever read.
-    const slice_expression* slice_property = nullptr;
-    const integer_literal* static_index    = nullptr;
-    const identifier* static_name          = nullptr;
-    value static_key;
+    value static_property;
 
     member_expression(statement_ptr&& object, statement_ptr&& property, bool computed);
 
@@ -466,38 +501,36 @@ struct identifier : public expression {
 
 struct integer_literal : public expression {
     int64_t val;
+    value constant;
 
-    explicit integer_literal(int64_t val) : val(val) {}
+    explicit integer_literal(int64_t val) : val(val), constant(mk_val<value_int>(val)) {}
 
     std::string type() const override { return "IntegerLiteral"; }
 
-    value execute_impl(context&) override { return mk_val<value_int>(val); }
+    value execute_impl(context&) override { return constant; }
 };
 
 struct float_literal : public expression {
     double val;
+    value constant;
 
-    explicit float_literal(double val) : val(val) {}
+    explicit float_literal(double val) : val(val), constant(mk_val<value_float>(val)) {}
 
     std::string type() const override { return "FloatLiteral"; }
 
-    value execute_impl(context&) override { return mk_val<value_float>(val); }
+    value execute_impl(context&) override { return constant; }
 };
 
 struct string_literal : public expression {
     std::string val;
+    value constant;
 
-    explicit string_literal(const std::string& val) : val(val) {}
+    explicit string_literal(const std::string& val)
+        : val(val), constant(mk_val<value_string>(val)) {}
 
     std::string type() const override { return "StringLiteral"; }
 
-    value execute_impl(context&) override { return mk_val<value_string>(val); }
-
-    // Template text: ordinary bytes appended without an intermediate value.
-    flow render_impl(context&, string& out) override {
-        out.append_plain(val);
-        return flow::next;
-    }
+    value execute_impl(context&) override { return constant; }
 };
 
 struct array_literal : public expression {
@@ -526,10 +559,9 @@ struct tuple_literal : public expression {
     std::string type() const override { return "TupleLiteral"; }
 
     value execute_impl(context& ctx) override {
-        std::vector<value> items;
-        items.reserve(val.size());
-        for (const auto& item_stmt : val) { items.push_back(item_stmt->execute(ctx)); }
-        return mk_val<value_tuple>(std::move(items));
+        auto arr = mk_val<value_array>();
+        for (const auto& item_stmt : val) { arr->push_back(item_stmt->execute(ctx)); }
+        return mk_val<value_tuple>(std::move(arr->as_array()));
     }
 };
 
@@ -557,89 +589,22 @@ struct object_literal : public expression {
  * of operations being determined by the operator.
  */
 struct binary_expression : public expression {
-    enum class operation : std::uint8_t {
-        logical_and,
-        logical_or,
-        equal,
-        not_equal,
-        concat,
-        in,
-        not_in,
-        add,
-        subtract,
-        multiply,
-        divide,
-        floor_divide,
-        modulo,
-        less,
-        greater,
-        greater_equal,
-        less_equal,
-        other,
-    };
-
     token op;
     statement_ptr left;
     statement_ptr right;
-    operation kind; // op, classified once with the program
 
     binary_expression(token op, statement_ptr&& left, statement_ptr&& right)
-        : op(std::move(op)), left(std::move(left)), right(std::move(right)),
-          kind(classify(this->op.value)) {
+        : op(std::move(op)), left(std::move(left)), right(std::move(right)) {
         chk_type<expression>(this->left);
         chk_type<expression>(this->right);
-    }
-
-    static operation classify(const std::string& name) {
-        static const std::pair<const char*, operation> names[] = {
-            {"and", operation::logical_and}, {"or", operation::logical_or},
-            {"==", operation::equal},        {"!=", operation::not_equal},
-            {"~", operation::concat},        {"in", operation::in},
-            {"not in", operation::not_in},   {"+", operation::add},
-            {"-", operation::subtract},      {"*", operation::multiply},
-            {"/", operation::divide},        {"//", operation::floor_divide},
-            {"%", operation::modulo},
-            {"<", operation::less},          {">", operation::greater},
-            {">=", operation::greater_equal}, {"<=", operation::less_equal}};
-        for (const auto& [text, which] : names) {
-            if (name == text) return which;
-        }
-        return operation::other;
     }
 
     std::string type() const override { return "BinaryExpression"; }
 
     value execute_impl(context& ctx) override;
 
-    // The operator applied to two evaluated operands (not for and/or).
-    static value combine(operation kind, const std::string& op_text, value left_val,
-                         value right_val, context& ctx);
-
     void visit(context& ctx) override {
         ctx.visitor(false, this, {{"left", {left.get()}}, {"right", {right.get()}}});
-    }
-};
-
-/**
- * a < b < c: comparisons between neighbouring operands, each operand evaluated once, ending at
- * the first false comparison (as Python and Jinja2).
- */
-struct comparison_chain_expression : public expression {
-    statements operands; // one more than the operators
-    std::vector<token> ops;
-    std::vector<binary_expression::operation> kinds;
-
-    comparison_chain_expression(statements&& operands, std::vector<token>&& ops)
-        : operands(std::move(operands)), ops(std::move(ops)) {
-        for (const auto& op : this->ops) kinds.push_back(binary_expression::classify(op.value));
-    }
-
-    std::string type() const override { return "ComparisonChain"; }
-
-    value execute_impl(context& ctx) override;
-
-    void visit(context& ctx) override {
-        ctx.visitor(false, this, {{"operands", stmts_to_ptr(operands)}});
     }
 };
 
@@ -675,20 +640,20 @@ struct filter_expression : public expression {
 };
 
 struct filter_statement : public statement {
-    statements filters; // applied in order to the rendered body
+    statement_ptr filter;
     statements body;
 
-    filter_statement(statements&& filters, statements&& body)
-        : filters(std::move(filters)), body(std::move(body)) {
-        for (const auto& filter : this->filters) chk_type<identifier, call_expression>(filter);
+    filter_statement(statement_ptr&& filter, statements&& body)
+        : filter(std::move(filter)), body(std::move(body)) {
+        chk_type<identifier, call_expression>(this->filter);
     }
 
     std::string type() const override { return "FilterStatement"; }
 
-    flow render_impl(context& ctx, string& out) override;
+    value execute_impl(context& ctx) override;
 
     void visit(context& ctx) override {
-        ctx.visitor(false, this, {{"filters", stmts_to_ptr(filters)}, {"body", stmts_to_ptr(body)}});
+        ctx.visitor(false, this, {{"filter", {filter.get()}}, {"body", stmts_to_ptr(body)}});
     }
 };
 
@@ -729,13 +694,12 @@ struct test_expression : public expression {
     statement_ptr operand;
     bool negate;
     statement_ptr test;
-    // The test's name (`is name` or `is name(args)`) and builtin, resolved once with the program;
-    // an unknown or malformed test fails when the expression runs.
-    const identifier* test_name     = nullptr;
-    const call_expression* test_call = nullptr;
-    const func_handler* handler     = nullptr;
 
-    test_expression(statement_ptr&& operand, bool negate, statement_ptr&& test);
+    test_expression(statement_ptr&& operand, bool negate, statement_ptr&& test)
+        : operand(std::move(operand)), negate(negate), test(std::move(test)) {
+        chk_type<expression>(this->operand);
+        chk_type<identifier, call_expression>(this->test);
+    }
 
     std::string type() const override { return "TestExpression"; }
 
@@ -829,11 +793,11 @@ struct spread_expression : public expression {
 };
 
 struct call_statement : public statement {
+    scope_names locals;
+    scope_names captures;
     statement_ptr call;
     statements caller_args;
     statements body;
-    bool uses_varargs = false; // the block reads the implicit varargs / kwargs
-    bool uses_kwargs  = false;
 
     call_statement(statement_ptr&& call, statements&& caller_args, statements&& body)
         : call(std::move(call)), caller_args(std::move(caller_args)), body(std::move(body)) {
@@ -905,13 +869,32 @@ struct rethrown_exception : public std::exception {
 
 //////////////////////
 
+static void gather_string_parts_recursive(const value& val, value_string& parts) {
+    if (is_val<value_string>(val)) {
+        const auto& str_val = cast_val<value_string>(val)->val_str;
+        parts->val_str.append(str_val);
+    } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
+        std::string str_val = val->as_string().str();
+        parts->val_str.append(str_val);
+    } else if (is_val<value_array>(val)) {
+        const auto& items = cast_val<value_array>(val)->as_array();
+        for (const auto& item : items) { gather_string_parts_recursive(item, parts); }
+    }
+}
+
 struct runtime {
     context& ctx;
 
     explicit runtime(context& ctx) : ctx(ctx) {}
 
-    // The program's output, as one string with its parts' origins.
-    string render(const program& prog);
+    value_string execute(const program& prog);
+
+    static value_string gather_string_parts(const value& val) {
+        if (is_val<value_string>(val)) return std::static_pointer_cast<value_string_t>(val);
+        value_string parts = mk_val<value_string>();
+        gather_string_parts_recursive(val, parts);
+        return parts;
+    }
 
     static std::string debug_dump_program(const program& prog, const std::string& src);
 };

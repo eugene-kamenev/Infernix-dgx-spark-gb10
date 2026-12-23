@@ -73,33 +73,6 @@ int main() {
     failures += require(std::abs(a.mean_nll() - 2.0) < 1e-12, "aggregate computes mean NLL");
     failures += require(std::abs(a.ppl() - std::exp(2.0)) < 1e-12, "aggregate computes perplexity");
 
-    // A log-probability above zero by FP32 rounding is tolerated; an impossible one is refused
-    // before the aggregate changes.
-    const std::vector<float> rounded{-1.0F, 5.0e-4F};
-    infernix::perplexity::ScoreAggregate tolerant;
-    tolerant.add(rounded);
-    failures += require(tolerant.scored_tokens == 2, "a rounded unit log-probability is accepted");
-    const auto before = tolerant;
-    bool refused       = false;
-    try {
-        const std::vector<float> impossible{-1.0F, 0.25F};
-        tolerant.add(impossible);
-    } catch (const std::runtime_error&) {
-        refused = true;
-    }
-    failures += require(refused, "an impossible target log-probability is refused");
-    failures += require(tolerant.scored_tokens == before.scored_tokens &&
-                            tolerant.total_nll == before.total_nll,
-                        "a refused add leaves the aggregate unchanged");
-    failures += require(!infernix::perplexity::is_valid_logprob(std::nanf("")) &&
-                            !infernix::perplexity::is_valid_logprob(INFINITY) &&
-                            infernix::perplexity::is_valid_logprob(0.0),
-                        "log-probability validity covers NaN, infinity and zero");
-    infernix::perplexity::ScoreAggregate huge;
-    const std::vector<float> overflow{-720.0F};
-    huge.add(overflow);
-    failures += require(huge.ppl_overflows() && !std::isfinite(huge.ppl()), "perplexity overflow is explicit");
-
     std::cout << (failures == 0 ? "OK" : "FAIL") << " perplexity_evaluation\n";
     return failures == 0 ? 0 : 1;
 }

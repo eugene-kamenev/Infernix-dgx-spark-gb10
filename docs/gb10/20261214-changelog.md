@@ -1,20 +1,13 @@
 # 2026-12-14 — GB10 Decode Quick-Wins (`GammaDownshift`, Tiered 3+1-bit LM-Head) & Prefill Optimization (`5.91k → 8.02k tok/s`)
 
-> **Terminology note (added 2026-12-16).** In this historical record, "0-TV" means the
-> proposal-law or named-workload check stated in the entry (greedy replay, a Monte-Carlo TVD
-> bound, or a same-hidden LM-head certificate), not universal equality across verification
-> widths or tree shapes. ALDRISE V8.0 §4.4 shows that a width/tree change alters accumulation
-> order; such changes are numerical fast paths and need the quality gate. "bit-identical" is
-> scoped to the named kernel, hidden vector or Op output.
-
-Base commit: `pr/dspark-prefill-dflash2-gb10` (`315e599f9`, branched off `origin/main` `67173a204`).
+Base commit: `pr/dspark16-prefill-dflash2-gb10` (`315e599f9`, branched off `origin/main` `67173a204`).
 Hardware / Toolchain: NVIDIA DGX Spark **GB10 (`sm_121a`, 48 SMs, 24–32 MiB L2, 128 GiB LPDDR5X UMA @ ~235 GB/s sustained)**, CUDA 13.0, Linux aarch64.
 Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, unchanged).
 
 ## Architectural Rationale (GB10 `sm_121a`)
 
 1. **Memory-bandwidth-bound decode (`~235 GB/s` LPDDR5X UMA)**:
-   - **Adaptive `GammaDownshift` (`INFERNIX_ADAPTIVE_GAMMA=1`, exact `0-TV`)**: on high-entropy stretches where the drafter's EMA acceptance falls, stepping the speculative verify width down (`15 → 11 → 7 → 4` for `DSpark`, `7 → 5 → 3` for `DFlash2`) with hysteresis avoids wasting full-width verification bandwidth while preserving exact target sampling (`0-TV`).
+   - **Adaptive `GammaDownshift` (`INFERNIX_ADAPTIVE_GAMMA=1`, exact `0-TV`)**: on high-entropy stretches where the drafter's EMA acceptance falls, stepping the speculative verify width down (`15 → 11 → 7 → 4` for `DSpark16`, `7 → 5 → 3` for `DFlash2`) with hysteresis avoids wasting full-width verification bandwidth while preserving exact target sampling (`0-TV`).
    - **Tiered 3-bit Hot (32K) + 1.008-bit Cold Hadamard-32 + Exact BF16/Q8 Top-64 LM-Head (`INFERNIX_TIERED_LM_HEAD=1` + `--fast-path screened-lm-head`, Apache-2.0)**: shrinks the LM-head screen footprint to ~79 MiB (vs full BF16/Q8 vocab projection), achieving 100% character-for-character identical output at `T=0.0` while lifting decode speed by `+9.6%` to `+10.5%` over exact LM head (`+2.2%` over the 2-bit screen).
 2. **Prefill memory & Tensor Core saturation on 48 SMs / 24 MiB L2**:
    - **Fused `mHC` `inv_rms`-only route (bit-identical)**: eliminates materializing the `[8192, T]` BF16 `normalized` buffer (`67.1 MiB × 160` sub-layers = **`10.74 GiB`** of DRAM writes saved per 8K prefill). Both `combine_inject_vec8_kernel` (`CombineNextNorm::kInvRms`) and `inject_inv_rms_vec8_kernel` write only `inv_rms [4, T]` (`64 KiB`); `hc_down_norm_gates_q8_kernel` (`BN=64`, `cp_async`, 2 CTA/SM, tail-folded `gridX=2`) normalizes in-place in SMEM and fuses `gates` (`SiLU` + `inject`) in the epilogue; `hc_up_collapse_norm` normalizes on the fly in the collapse epilogue.
@@ -35,7 +28,7 @@ Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, u
   - M `src/models/qwen4_exp/program/fast_paths.cpp`, `src/models/qwen4_exp/execution/forward.cpp` — auto-qualified `FastPath::Nvfp4A4Pair` for `FastQ-RHT16`, `pre_norm_buf` `FP32 [S, T]` `inv_rms` wiring, `a4r_fused_ok` enablement.
 - **Recipes, Presets & Docs (`M`/`A`)**:
   - M `presets/_qwen4_35b_common.sh` — enables GB10 decode + prefill optimizations by default for all non-exact `qwen4-35b-a3b-*` recipes (all env-overridable; `qwen4-35b-a3b-exact` pinned off).
-  - M `recipes/qwen4-35b-a3b-*.toml` (all 7 non-exact base recipes + `dspark-experimental.toml`), `recipes/experiments/*.toml`, `presets/experiments/{qwen4-35b-a3b-dflash2-incoai-1m.sh,swift-qwen4-35b-a3b-dspark-32k-1m.sh}`.
+  - M `recipes/qwen4-35b-a3b-*.toml` (all 7 non-exact base recipes + `dspark16-experimental.toml`), `recipes/experiments/*.toml`, `presets/experiments/{qwen4-35b-a3b-dflash2-incoai-1m.sh,swift-qwen4-35b-a3b-dspark16-32k-1m.sh}`.
   - M `recipes/README.md`, `presets/README.md`, A `docs/gb10/20261214-changelog.md`.
 
 ## Measured Performance Comparisons (GB10 `sm_121a`)
@@ -55,8 +48,8 @@ Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, u
 
 | Drafter / Workload | Exact Baseline | + `GammaDownshift` | + Tiered 3+1-bit LM-Head | Combined | Delta |
 |---|---:|---:|---:|---:|---:|
-| `DSpark-32K` — Prose | `69.5 tok/s` | `77.8 tok/s` | — | `77.8 tok/s` | `+11.9%` |
-| `DSpark-32K` — C++20 Code | `83.1 tok/s` | `105.2 tok/s` | — | `105.2 tok/s` | `+26.6%` |
+| `DSpark16-32K` — Prose | `69.5 tok/s` | `77.8 tok/s` | — | `77.8 tok/s` | `+11.9%` |
+| `DSpark16-32K` — C++20 Code | `83.1 tok/s` | `105.2 tok/s` | — | `105.2 tok/s` | `+26.6%` |
 | `DFlash2-IncoAI` — Prose | `98.3 tok/s` | `111.5 tok/s` | — | **`122.9 tok/s`** | **`+25.0%`** |
 | `DFlash2-IncoAI + --lm-head-draft` — Code | `114.4 tok/s` | — | **`125.4 tok/s`** | **`125.4 tok/s`** | **`+9.6%`** |
 | `DFlash2-IncoAI + --lm-head-draft` — Code (`tiered_lm_head_topk`) | `121.8 tok/s` | — | **`128.7 tok/s`** (`+5.7%`, identical `AL=2.32`) | **`167.7 tok/s`** (`EXPERT_TAIL_SKIP=1`, lossy) | `+5.7%` / `+37.7%` |
@@ -77,7 +70,7 @@ Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, u
 
 - **`DFlash2-IncoAI` in `NVFP4` (`mlp/gate+up` 4-bit)**: measured `+3.9%` on Code (`126.5` vs `121.8 tok/s`) but regressed Prose by **`-10.8%`** (`131.5` vs `147.5 tok/s`, `AL 2.36` vs `2.82`); `nsys --cuda-graph-trace=node` confirmed `DFlash2` MLP is only `2.6%` of decode time (`30.3 ms` of `1,158 ms`) → reverted.
 - **Fixed `draft-tokens = 7 + GammaDownshift` vs `draft-tokens = auto`**: Infernix's calibrated `auto` policy beat `7 + GammaDownshift` across all three workloads (`126.5` vs `117.1` Code, `131.5` vs `117.9` Prose, `295.2` vs `265.8` Math) → recipes keep `draft-tokens = "auto"`.
-- **ALDRISE `DSpark` (moved to dedicated branch `feat/aldrise-dspark`)**: `DFlash2-IncoAI` (`525 MB`) outperformed `DSpark-32K` (`2.6 GB`) across every GB10 benchmark (prose `122.9` vs `77.8 tok/s` `+58%`, code `125.4` vs `105.2 tok/s` `+19%`, math `288.6 tok/s`, multi-lane `c=8` `325.7 tok/s`), so the `DSpark` implementation was isolated onto `feat/aldrise-dspark` to keep PR #27 focused and lean.
+- **ALDRISE `DSpark16` (moved to dedicated branch `feat/aldrise-dspark16`)**: `DFlash2-IncoAI` (`525 MB`) outperformed `DSpark16-32K` (`2.6 GB`) across every GB10 benchmark (prose `122.9` vs `77.8 tok/s` `+58%`, code `125.4` vs `105.2 tok/s` `+19%`, math `288.6 tok/s`, multi-lane `c=8` `325.7 tok/s`), so the `DSpark16` implementation was isolated onto `feat/aldrise-dspark16` to keep PR #27 focused and lean.
 - **`qsa_grouped_sparse_kernel` (8 sparse queries/CTA, 8-way warp merge)**: passed all 4 QSA oracles (`bf16`, `int8`, `fp8`, `nvfp4`) and 0 spills, but regressed 8K prefill by **`-9.3%`** (`7.19k` vs `7.93k`) due to larger union block counts across 8 queries and lower occupancy (1 vs 3 CTA/SM) → reverted.
 - **First iteration of `hc_down_norm_gates_q8_kernel` (`BN=128`, 1 CTA/SM, synchronous `LDG.128`)**: added `+47.6 ms` on `mHC down` (`673 us` vs `451 us`) → replaced by `BN=64`, `cp_async`, 2 CTA/SM v2 (`7.97k` @8K, `8.02k` @16K).
 - **`n260_k8192` `r132_t64_k64_a2` for `T > 2048`**: measured `-0.9%` slower at `T=4096` (`6.81k` vs `6.87k`) → reverted.

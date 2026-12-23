@@ -82,9 +82,12 @@ void attention(const CausalAttentionOperands& p, const VqKvCacheView& cache,
 void dispatch(KvCacheStorage storage, const CausalAttentionOperands& p, const VqKvCacheView& cache,
               const VqKvCausalPlan& plan, const KVCacheVqStaging* staging,
               WorkspaceArena& workspace, cudaStream_t stream) {
-    if (storage != KvCacheStorage::Q4KeyVq2Value)
+    if (storage == KvCacheStorage::Vq2)
+        attention<KVCacheVqKeyCodec::Vq2>(p, cache, plan, staging, workspace, stream);
+    else if (storage == KvCacheStorage::Q4KeyVq2Value)
+        attention<KVCacheVqKeyCodec::Q4>(p, cache, plan, staging, workspace, stream);
+    else
         throw std::logic_error("VQ attention on another KV storage");
-    attention<KVCacheVqKeyCodec::Q4>(p, cache, plan, staging, workspace, stream);
 }
 
 } // namespace

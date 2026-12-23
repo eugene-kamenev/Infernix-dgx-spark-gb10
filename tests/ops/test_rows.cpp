@@ -73,44 +73,6 @@ int split_case(const std::vector<std::int32_t>& widths, std::int32_t tokens, std
 
 } // namespace
 
-// join_rows of inputs of `widths` rows placed `shift` elements into their buffers: the exact
-// inverse of split_rows.
-int join_case(const std::vector<std::int32_t>& widths, std::int32_t tokens, std::int32_t shift) {
-    std::int32_t rows = 0;
-    for (const auto w : widths) { rows += w; }
-    std::vector<std::vector<std::uint16_t>> pieces(widths.size());
-    for (std::size_t i = 0; i < widths.size(); ++i)
-        pieces[i] = bit_pattern(static_cast<std::size_t>(widths[i]) * tokens + shift, 0x1357'2468u + i);
-    std::vector<GuardedDeviceBuffer> buffers;
-    std::vector<Tensor> tensors;
-    for (std::size_t i = 0; i < widths.size(); ++i) {
-        buffers.emplace_back(pieces[i].size() * sizeof(std::uint16_t));
-        buffers.back().copy_from_host(pieces[i].data(), pieces[i].size() * sizeof(std::uint16_t));
-        tensors.push_back(Tensor(static_cast<std::uint16_t*>(buffers.back().data()) + shift, DType::BF16,
-                                 {widths[i], tokens}));
-    }
-    std::vector<Tensor*> inputs;
-    for (auto& t : tensors) { inputs.push_back(&t); }
-    GuardedDeviceBuffer device_output(static_cast<std::size_t>(rows) * tokens * sizeof(std::uint16_t));
-    Tensor out(device_output.data(), DType::BF16, {rows, tokens});
-    ops::join_rows(inputs, out, nullptr);
-    cuda_synchronize();
-    std::vector<std::uint16_t> got(static_cast<std::size_t>(rows) * tokens);
-    cudaMemcpy(got.data(), device_output.data(), got.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
-    std::int32_t at = 0;
-    int failures = 0;
-    for (std::size_t i = 0; i < widths.size(); ++i) {
-        for (std::int32_t t = 0; t < tokens; ++t)
-            for (std::int32_t r = 0; r < widths[i]; ++r)
-                if (got[static_cast<std::size_t>(t) * rows + at + r] !=
-                    pieces[i][static_cast<std::size_t>(shift) + static_cast<std::size_t>(t) * widths[i] + r])
-                    ++failures;
-        at += widths[i];
-    }
-    if (failures) std::cout << "FAIL join T=" << tokens << " shift=" << shift << "\n";
-    return failures;
-}
-
 INFERNIX_OP_TEST(rows) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
@@ -128,11 +90,6 @@ INFERNIX_OP_TEST(rows) {
     failures += split_case({7, 9}, 17, 0);
     failures += split_case({64, 64}, 9, 1);
     failures += split_case({5}, 3, 0);
-    // join_rows: the 8-group output projection assembly and a partial-tile width.
-    failures += join_case({1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024}, 1, 0);
-    failures += join_case({1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024}, 5, 0);
-    failures += join_case({7, 9}, 17, 3);
-    failures += join_case({5}, 3, 0);
     std::cout << (failures ? "FAIL" : "OK") << " split_rows\n";
     return failures ? 1 : 0;
 }

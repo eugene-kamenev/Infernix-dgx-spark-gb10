@@ -3,11 +3,10 @@
 #include "parser.h"
 
 #include <algorithm>
-#include <functional>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace jinja {
@@ -18,19 +17,172 @@ static bool is_type(const statement_ptr& ptr) {
     return dynamic_cast<const T*>(ptr.get()) != nullptr;
 }
 
+namespace {
+using names = std::set<std::string>;
+
+class scope_analysis {
+public:
+    void run(program& program) {
+        names bound, captures, locals;
+        collect_locals(program.body, locals);
+        statements_read(program.body, bound, captures);
+        program.locals.assign(locals.begin(), locals.end());
+    }
+
+private:
+    context visitor_context_;
+
+    static void target_names(statement* target, names& output) {
+        if (auto* id = dynamic_cast<identifier*>(target))
+            output.insert(id->val);
+        else if (auto* tuple = dynamic_cast<tuple_literal*>(target)) {
+            for (auto& item : tuple->val) target_names(item.get(), output);
+        }
+    }
+
+    static void collect_locals(const statements& body, names& output) {
+        for (const auto& statement : body) {
+            if (auto* set = dynamic_cast<set_statement*>(statement.get())) {
+                target_names(set->assignee.get(), output);
+                collect_locals(set->body, output);
+            } else if (auto* macro = dynamic_cast<macro_statement*>(statement.get())) {
+                target_names(macro->name.get(), output);
+            } else if (auto* condition = dynamic_cast<if_statement*>(statement.get())) {
+                collect_locals(condition->body, output);
+                collect_locals(condition->alternate, output);
+            } else if (auto* loop = dynamic_cast<for_statement*>(statement.get())) {
+                collect_locals(loop->default_block, output);
+            } else if (auto* filter = dynamic_cast<filter_statement*>(statement.get())) {
+                collect_locals(filter->body, output);
+            }
+        }
+    }
+
+    static void merge(const scope_names& input, const names& bound, names& captures) {
+        for (const auto& name : input)
+            if (!bound.contains(name)) captures.insert(name);
+    }
+
+    void builtin_read(statement* expression, const names& bound, names& captures) {
+        if (auto* call = dynamic_cast<call_expression*>(expression)) {
+            for (auto& argument : call->args) expression_read(argument.get(), bound, captures);
+        }
+    }
+
+    void expression_read(statement* node, const names& bound, names& captures) {
+        if (!node) return;
+        if (auto* id = dynamic_cast<identifier*>(node)) {
+            if (!bound.contains(id->val)) captures.insert(id->val);
+        } else if (auto* member = dynamic_cast<member_expression*>(node)) {
+            expression_read(member->object.get(), bound, captures);
+            if (member->computed) expression_read(member->property.get(), bound, captures);
+        } else if (auto* keyword = dynamic_cast<keyword_argument_expression*>(node)) {
+            expression_read(keyword->val.get(), bound, captures);
+        } else if (auto* filter = dynamic_cast<filter_expression*>(node)) {
+            expression_read(filter->operand.get(), bound, captures);
+            builtin_read(filter->filter.get(), bound, captures);
+        } else if (auto* test = dynamic_cast<test_expression*>(node)) {
+            expression_read(test->operand.get(), bound, captures);
+            builtin_read(test->test.get(), bound, captures);
+        } else if (auto* array = dynamic_cast<array_literal*>(node)) {
+            for (auto& item : array->val) expression_read(item.get(), bound, captures);
+        } else if (auto* tuple = dynamic_cast<tuple_literal*>(node)) {
+            for (auto& item : tuple->val) expression_read(item.get(), bound, captures);
+        } else if (auto* object = dynamic_cast<object_literal*>(node)) {
+            for (auto& [key, value] : object->val) {
+                expression_read(key.get(), bound, captures);
+                expression_read(value.get(), bound, captures);
+            }
+        } else if (auto* output = dynamic_cast<output_statement*>(node)) {
+            expression_read(output->operand.get(), bound, captures);
+        } else {
+            std::vector<statement*> children;
+            visitor_context_.visitor = [&](bool, statement*,
+                                           const std::vector<visitor_pair>& fields) {
+                for (const auto& [name, items] : fields)
+                    children.insert(children.end(), items.begin(), items.end());
+            };
+            node->visit(visitor_context_);
+            for (auto* child : children) expression_read(child, bound, captures);
+        }
+    }
+
+    void closure(const statements& body, const statements& parameters, scope_names& locals_out,
+                 scope_names& captures_out, bool macro) {
+        names bound, captures, locals;
+        if (macro) bound.insert("caller");
+        for (const auto& parameter : parameters) {
+            if (auto* keyword = dynamic_cast<keyword_argument_expression*>(parameter.get())) {
+                expression_read(keyword->val.get(), bound, captures);
+                target_names(keyword->key.get(), bound);
+            } else {
+                target_names(parameter.get(), bound);
+            }
+        }
+        locals = bound;
+        collect_locals(body, locals);
+        statements_read(body, bound, captures);
+        locals_out.assign(locals.begin(), locals.end());
+        captures_out.assign(captures.begin(), captures.end());
+    }
+
+    void statements_read(const statements& body, names& bound, names& captures) {
+        for (const auto& node : body) {
+            if (auto* set = dynamic_cast<set_statement*>(node.get())) {
+                expression_read(set->val.get(), bound, captures);
+                statements_read(set->body, bound, captures);
+                if (auto* member = dynamic_cast<member_expression*>(set->assignee.get()))
+                    expression_read(member->object.get(), bound, captures);
+                else
+                    target_names(set->assignee.get(), bound);
+            } else if (auto* condition = dynamic_cast<if_statement*>(node.get())) {
+                expression_read(condition->test.get(), bound, captures);
+                auto left = bound, right = bound;
+                statements_read(condition->body, left, captures);
+                statements_read(condition->alternate, right, captures);
+                for (const auto& name : left)
+                    if (right.contains(name)) bound.insert(name);
+            } else if (auto* loop = dynamic_cast<for_statement*>(node.get())) {
+                names loop_bound, loop_captures, locals;
+                target_names(loop->loopvar.get(), loop_bound);
+                const auto* selected = dynamic_cast<select_expression*>(loop->iterable.get());
+                expression_read(selected ? selected->lhs.get() : loop->iterable.get(), bound,
+                                captures);
+                names filter_captures;
+                if (selected) expression_read(selected->test.get(), loop_bound, filter_captures);
+                loop->filter_captures.assign(filter_captures.begin(), filter_captures.end());
+                merge(loop->filter_captures, bound, captures);
+                loop_bound.insert("loop");
+                locals = loop_bound;
+                collect_locals(loop->body, locals);
+                loop->locals.assign(locals.begin(), locals.end());
+                statements_read(loop->body, loop_bound, loop_captures);
+                for (const auto& name : loop_captures)
+                    if (!bound.contains(name)) captures.insert(name);
+                auto alternate = bound;
+                statements_read(loop->default_block, alternate, captures);
+            } else if (auto* macro = dynamic_cast<macro_statement*>(node.get())) {
+                closure(macro->body, macro->args, macro->locals, macro->captures, true);
+                target_names(macro->name.get(), bound);
+                merge(macro->captures, bound, captures);
+            } else if (auto* call = dynamic_cast<call_statement*>(node.get())) {
+                expression_read(call->call.get(), bound, captures);
+                closure(call->body, call->caller_args, call->locals, call->captures, false);
+                merge(call->captures, bound, captures);
+            } else if (auto* filter = dynamic_cast<filter_statement*>(node.get())) {
+                builtin_read(filter->filter.get(), bound, captures);
+                statements_read(filter->body, bound, captures);
+            } else {
+                expression_read(node.get(), bound, captures);
+            }
+        }
+    }
+};
+} // namespace
+
 class parser {
     const std::vector<token>& tokens;
     size_t current = 0;
-    // Enclosing loops within the current macro or call body: loop control needs one, as in
-    // Jinja2, where a macro body is a function of its own.
-    size_t loop_depth = 0;
-    // Whether the macro or call body being parsed reads the implicit varargs / kwargs.
-    struct macro_use {
-        bool varargs = false;
-        bool kwargs  = false;
-        bool caller  = false;
-    };
-    std::vector<macro_use> macro_uses_;
 
     std::string source; // for error reporting
 
@@ -40,7 +192,9 @@ public:
     program parse() {
         statements body;
         while (current < tokens.size()) { body.push_back(parse_any()); }
-        return program(std::move(body));
+        program result(std::move(body));
+        scope_analysis().run(result);
+        return result;
     }
 
     // NOTE: start_pos is the token index, used for error reporting
@@ -158,16 +312,13 @@ private:
             expect_identifier("endfor");
             expect(token::close_statement, "Expected %}");
 
-        } else if (name == "break" || name == "continue") {
-            if (loop_depth == 0) {
-                throw parser_exception("'" + name + "' outside loop", source,
-                                       tokens[start_pos].pos);
-            }
+        } else if (name == "break") {
             expect(token::close_statement, "Expected %}");
-            if (name == "break")
-                result = mk_stmt<break_statement>(start_pos);
-            else
-                result = mk_stmt<continue_statement>(start_pos);
+            result = mk_stmt<break_statement>(start_pos);
+
+        } else if (name == "continue") {
+            expect(token::close_statement, "Expected %}");
+            result = mk_stmt<continue_statement>(start_pos);
 
         } else if (name == "call") {
             statements caller_args;
@@ -184,12 +335,7 @@ private:
             expect(token::close_statement, "Expected %}");
 
             statements body;
-            const size_t enclosing_loops = std::exchange(loop_depth, 0);
-            macro_uses_.emplace_back();
             while (!is_statement({"endcall"})) { body.push_back(parse_any()); }
-            const macro_use uses = macro_uses_.back();
-            macro_uses_.pop_back();
-            loop_depth = enclosing_loops;
 
             expect(token::open_statement, "Expected {%");
             expect_identifier("endcall");
@@ -197,22 +343,13 @@ private:
 
             auto call_expr =
                 mk_stmt<call_expression>(start_pos, std::move(callee), std::move(call_args));
-            auto call_stmt = mk_stmt<call_statement>(start_pos, std::move(call_expr),
-                                                     std::move(caller_args), std::move(body));
-            call_stmt->uses_varargs = uses.varargs;
-            call_stmt->uses_kwargs  = uses.kwargs;
-            result                  = std::move(call_stmt);
+            result = mk_stmt<call_statement>(start_pos, std::move(call_expr),
+                                             std::move(caller_args), std::move(body));
 
         } else if (name == "filter") {
-            statements filters;
-            while (true) {
-                auto filter_node = parse_primary_expression();
-                if (is_type<identifier>(filter_node) && is(token::open_paren)) {
-                    filter_node = parse_call_expression(std::move(filter_node));
-                }
-                filters.push_back(std::move(filter_node));
-                if (!is(token::pipe)) break;
-                ++current; // consume the pipe
+            auto filter_node = parse_primary_expression();
+            if (is_type<identifier>(filter_node) && is(token::open_paren)) {
+                filter_node = parse_call_expression(std::move(filter_node));
             }
             expect(token::close_statement, "Expected %}");
 
@@ -222,49 +359,7 @@ private:
             expect(token::open_statement, "Expected {%");
             expect_identifier("endfilter");
             expect(token::close_statement, "Expected %}");
-            result = mk_stmt<filter_statement>(start_pos, std::move(filters), std::move(body));
-
-        } else if (name == "raw") {
-            // The lexer delivers the body as one text token (none when it is empty).
-            expect(token::close_statement, "Expected %}");
-            std::string text;
-            const size_t text_pos = current;
-            if (is(token::text)) text = next().value;
-            expect(token::open_statement, "Expected {%");
-            expect_identifier("endraw");
-            expect(token::close_statement, "Expected %}");
-            if (text.empty()) {
-                result = mk_stmt<noop_statement>(start_pos);
-            } else {
-                result = mk_stmt<string_literal>(text_pos, text);
-            }
-
-        } else if (name == "with") {
-            // each target is a name or a (nested) tuple of names: {% with a, (b, c) = x, y %}
-            statements targets;
-            statements values;
-            const std::function<bool(const statement_ptr&)> names_only =
-                [&names_only](const statement_ptr& target) {
-                    if (dynamic_cast<const identifier*>(target.get())) return true;
-                    const auto* tuple = dynamic_cast<const tuple_literal*>(target.get());
-                    return tuple && std::all_of(tuple->val.begin(), tuple->val.end(), names_only);
-                };
-            while (!is(token::close_statement)) {
-                auto target = parse_assign_target();
-                if (!names_only(target)) throw std::runtime_error("Expected a name in with");
-                expect(token::equals, "Expected = in with");
-                targets.push_back(std::move(target));
-                values.push_back(parse_expression());
-                if (is(token::comma)) ++current;
-            }
-            expect(token::close_statement, "Expected %}");
-            statements body;
-            while (!is_statement({"endwith"})) { body.push_back(parse_any()); }
-            expect(token::open_statement, "Expected {%");
-            expect_identifier("endwith");
-            expect(token::close_statement, "Expected %}");
-            result = mk_stmt<with_statement>(start_pos, std::move(targets), std::move(values),
-                                             std::move(body));
+            result = mk_stmt<filter_statement>(start_pos, std::move(filter_node), std::move(body));
 
         } else if (name == "generation" || name == "endgeneration") {
             // Ignore generation blocks (transformers-specific)
@@ -280,45 +375,23 @@ private:
 
     statement_ptr parse_set_statement(size_t start_pos) {
         // NOTE: `set` acts as both declaration statement and assignment expression
-        auto left           = parse_assign_target();
+        auto left           = parse_expression_sequence();
         statement_ptr value = nullptr;
         statements body;
-        statements filters;
 
         if (is(token::equals)) {
             ++current;
             value = parse_expression_sequence();
         } else {
-            // parsing multiline set here, optionally filtered: {% set name | trim %}
-            while (is(token::pipe)) {
-                ++current; // consume pipe
-                auto filter = parse_primary_expression();
-                if (is(token::open_paren)) filter = parse_call_expression(std::move(filter));
-                filters.push_back(std::move(filter));
-            }
+            // parsing multiline set here
             expect(token::close_statement, "Expected %}");
             while (!is_statement({"endset"})) { body.push_back(parse_any()); }
             expect(token::open_statement, "Expected {%");
             expect_identifier("endset");
         }
         expect(token::close_statement, "Expected %}");
-        auto set = mk_stmt<set_statement>(start_pos, std::move(left), std::move(value),
-                                          std::move(body));
-        set->filters = std::move(filters);
-        return set;
-    }
-
-    // The target of a set: names, attributes (ns.x) and parenthesized groups, comma separated.
-    statement_ptr parse_assign_target() {
-        size_t start_pos = current;
-        statements exprs;
-        exprs.push_back(parse_member_expression(parse_primary_expression()));
-        const bool is_tuple = is(token::comma);
-        while (is(token::comma)) {
-            ++current; // consume comma
-            exprs.push_back(parse_member_expression(parse_primary_expression()));
-        }
-        return is_tuple ? mk_stmt<tuple_literal>(start_pos, std::move(exprs)) : std::move(exprs[0]);
+        return mk_stmt<set_statement>(start_pos, std::move(left), std::move(value),
+                                      std::move(body));
     }
 
     statement_ptr parse_if_statement(size_t start_pos) {
@@ -350,22 +423,15 @@ private:
 
     statement_ptr parse_macro_statement(size_t start_pos) {
         auto name = parse_primary_expression();
+        if (!is_type<identifier>(name))
+            throw parser_exception("Expected a macro name", source, name->pos);
         auto args = parse_args();
         expect(token::close_statement, "Expected %}");
         statements body;
         // Keep going until we hit {% endmacro
-        const size_t enclosing_loops = std::exchange(loop_depth, 0);
-        macro_uses_.emplace_back();
         while (!is_statement({"endmacro"})) { body.push_back(parse_any()); }
-        const macro_use uses = macro_uses_.back();
-        macro_uses_.pop_back();
-        loop_depth = enclosing_loops;
-        auto macro = mk_stmt<macro_statement>(start_pos, std::move(name), std::move(args),
-                                              std::move(body));
-        macro->uses_varargs = uses.varargs;
-        macro->uses_kwargs  = uses.kwargs;
-        macro->uses_caller  = uses.caller;
-        return macro;
+        return mk_stmt<macro_statement>(start_pos, std::move(name), std::move(args),
+                                        std::move(body));
     }
 
     statement_ptr parse_expression_sequence(bool primary = false) {
@@ -383,47 +449,39 @@ private:
     statement_ptr parse_for_statement(size_t start_pos) {
         // e.g., `message` in `for message in messages`
         auto loop_var = parse_expression_sequence(true); // should be an identifier/tuple
-        const auto names_loop = [](const statement_ptr& target) {
-            const auto* name = dynamic_cast<const identifier*>(target.get());
-            return name && name->val == "loop";
+        const auto check_target = [&](const statement_ptr& target) {
+            const auto* id = cast_stmt<identifier>(target);
+            if (!id || id->val == "loop")
+                throw parser_exception(
+                    "Invalid for-loop target: expected an identifier other than loop", source,
+                    target->pos);
         };
-        const auto* targets = dynamic_cast<const tuple_literal*>(loop_var.get());
-        if (names_loop(loop_var) ||
-            (targets && std::any_of(targets->val.begin(), targets->val.end(), names_loop))) {
-            throw parser_exception("Can't assign to special loop variable in for-loop target",
-                                   source, tokens[start_pos].pos);
+        if (const auto* tuple = cast_stmt<tuple_literal>(loop_var)) {
+            for (const auto& target : tuple->val) check_target(target);
+        } else {
+            check_target(loop_var);
         }
         if (!is_identifier("in")) throw std::runtime_error("Expected 'in'");
         ++current; // consume 'in'
 
         // `messages` in `for message in messages`
-        auto iterable  = parse_expression();
-        bool recursive = false;
-        if (is_identifier("recursive")) {
-            ++current; // consume 'recursive'
-            recursive = true;
-        }
+        auto iterable = parse_expression();
         expect(token::close_statement, "Expected %}");
 
         statements body;
         statements alternate;
 
         // Keep going until we hit {% endfor or {% else
-        ++loop_depth;
         while (!is_statement({"endfor", "else"})) { body.push_back(parse_any()); }
-        --loop_depth;
 
-        // The else block runs outside this loop: loop control there is the enclosing loop's.
         if (is_statement({"else"})) {
             ++current; // consume {%
             ++current; // consume 'else'
             expect(token::close_statement, "Expected %}");
             while (!is_statement({"endfor"})) { alternate.push_back(parse_any()); }
         }
-        auto loop = mk_stmt<for_statement>(start_pos, std::move(loop_var), std::move(iterable),
-                                           std::move(body), std::move(alternate));
-        loop->recursive = recursive;
-        return loop;
+        return mk_stmt<for_statement>(start_pos, std::move(loop_var), std::move(iterable),
+                                      std::move(body), std::move(alternate));
     }
 
     statement_ptr parse_expression() {
@@ -490,10 +548,6 @@ private:
         // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in
         // 'banana')))
         auto left = parse_additive_expression();
-        // A chain (a < b < c) compares neighbouring operands, each evaluated once.
-        statements operands;
-        std::vector<token> ops;
-        size_t chain_start = current;
         while (true) {
             token op;
             size_t start_pos = current;
@@ -507,22 +561,10 @@ private:
                 op = next();
             } else
                 break;
-            if (ops.empty()) chain_start = start_pos;
-            auto right = parse_additive_expression();
-            if (ops.empty()) {
-                // a single comparison stays a plain binary expression until a second one follows
-                operands.push_back(std::move(left));
-            }
-            operands.push_back(std::move(right));
-            ops.push_back(op);
+            left = mk_stmt<binary_expression>(start_pos, op, std::move(left),
+                                              parse_additive_expression());
         }
-        if (ops.empty()) return left;
-        if (ops.size() == 1) {
-            return mk_stmt<binary_expression>(chain_start, ops[0], std::move(operands[0]),
-                                              std::move(operands[1]));
-        }
-        return mk_stmt<comparison_chain_expression>(chain_start, std::move(operands),
-                                                    std::move(ops));
+        return left;
     }
 
     statement_ptr parse_additive_expression() {
@@ -547,26 +589,6 @@ private:
         return left;
     }
 
-    // After the test name: does an argument without parentheses follow? As in Jinja2, a name,
-    // string, number or list/dict literal does, unless it is an operator word.
-    bool starts_bare_test_argument() const {
-        const token& t = peek();
-        switch (t.t) {
-        case token::identifier: {
-            static const char* words[] = {"else", "or", "and", "if", "in", "not", "is", "elif"};
-            return std::none_of(std::begin(words), std::end(words),
-                                [&](const char* word) { return t.value == word; });
-        }
-        case token::string_literal:
-        case token::numeric_literal:
-        case token::open_square_bracket:
-        case token::open_curly_bracket:
-            return true;
-        default:
-            return false;
-        }
-    }
-
     statement_ptr parse_test_expression() {
         auto operand = parse_filter_expression();
         while (is_identifier("is")) {
@@ -578,16 +600,8 @@ private:
                 negate = true;
             }
             auto test_id = parse_primary_expression();
-            if (is(token::open_paren)) {
-                test_id = parse_call_expression(std::move(test_id));
-            } else if (starts_bare_test_argument()) {
-                // x is eq 3: one argument without parentheses (a primary with its postfix)
-                const size_t arg_pos = current;
-                statements test_args;
-                test_args.push_back(parse_member_expression(parse_primary_expression()));
-                test_id = mk_stmt<call_expression>(arg_pos, std::move(test_id),
-                                                   std::move(test_args));
-            }
+            // FIXME: tests can also be expressed like this: if x is eq 3
+            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
             operand =
                 mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
@@ -718,11 +732,6 @@ private:
             return mk_stmt<string_literal>(start_pos, val);
         }
         case token::identifier:
-            if (!macro_uses_.empty()) {
-                if (t.value == "varargs") macro_uses_.back().varargs = true;
-                if (t.value == "kwargs") macro_uses_.back().kwargs = true;
-                if (t.value == "caller") macro_uses_.back().caller = true;
-            }
             return mk_stmt<identifier>(start_pos, t.value);
         case token::open_paren: {
             auto expr = parse_expression_sequence();

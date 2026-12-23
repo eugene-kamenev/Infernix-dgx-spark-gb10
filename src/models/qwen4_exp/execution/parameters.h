@@ -7,7 +7,6 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "models/qwen3_5/execution/parameters.h"
-#include "models/qwen4_exp/execution/dspine2_operands.h"
 #include "models/qwen4_exp/model.h"
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -122,10 +121,8 @@ struct DFlash2Parameters {
 
 // The draft head: the text head, or the proposal head's rows and their token ids.
 struct DraftHeadParameters {
-    // The proposal head (q4/q8 [rows, H]); empty = the text head, or (token_ids bound) a DSpine2 drafter that lists
-    // the proposal rows from their screen and scores them with the text head.
-    std::optional<LinearParameters> rows;
-    Tensor token_ids; // I32 [rows]
+    std::optional<LinearParameters> rows; // the proposal head (q4/q8 [rows, H]); empty = text head
+    Tensor token_ids;                     // I32 [rows]
     // The rows' 2-bit screen (q2_g64_fp16 [rows, H]) when the artifact has one (--screen-heads) and the
     // proposal head can be screened: the drafts then come from ops::screened_head_top.
     std::optional<Weight> screen;
@@ -172,14 +169,10 @@ public:
     std::vector<BlockParameters> layers;
     std::optional<MtpParameters> mtp;
     std::optional<DFlash2Parameters> dflash2;
-    std::optional<DSpine2Operands> dspine2; // the DSpine2 drafter of a companion artifact (--spec dspine)
     DraftHeadParameters draft_head;
     std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
 
 private:
-    // The DSpine2 drafter's tables of the target's head and embedding (DSpine2Operands::head_rows ..).
-    void derive_dspine2_tables();
-    DeviceBuffer dspine2_tables_;
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.
     DeviceBuffer scales_;
     DeviceBuffer lossless_scales_;

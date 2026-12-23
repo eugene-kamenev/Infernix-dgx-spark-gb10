@@ -1,6 +1,6 @@
 // Qwen4Exp preemption on the real artifact (design §19.3.13). Skips unless INFERNIX_QWEN4_ARTIFACT
 // names a Qwen4Exp artifact (INFERNIX_QWEN4_NGRAM: its n-gram volume, default <artifact>.ngram).
-// INFERNIX_QWEN4_KV selects the KV storage (bf16, int8, fp8, nvfp4, k8v4, k4v2; default int8);
+// INFERNIX_QWEN4_KV selects the KV storage (bf16, int8, fp8, nvfp4, k8v4, vq2, k4v2; default int8);
 // INFERNIX_QWEN4_EXPERT_A4 (any value) runs NVIDIA FP4-Local's experts with 4-bit activations.
 //
 // Two lanes share a KV pool too small for both requests' full extents: each binds its prompt and
@@ -86,8 +86,7 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    // A fixed pool holds one request's whole context (RX-433).
-    options.max_context          = 2560;
+    options.max_context = 4096;
     // 40 pages of 64 tokens: both prompts bind (2 x 17 pages) but both extents (2 x 26: 1,024 +
     // 600 tokens) do not, so the pool runs out about 190 tokens into the paired runs.
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(2560);
@@ -175,7 +174,7 @@ int run_prompt_pause(const char* artifact, const char* ngram) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    options.max_context          = 62U * 64U; // the pool's (RX-433); the long request's 2,976 tokens fit
+    options.max_context          = 4096;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(62U * 64U);
     options.prefill_chunk        = kChunk;
     const char* kv               = std::getenv("INFERNIX_QWEN4_KV");

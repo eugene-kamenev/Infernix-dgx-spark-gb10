@@ -201,8 +201,6 @@ void bf16_dynamic_grouped_conv_prepare_fused_tma_launch(const Tensor& normalized
         return launch_hidden_tma<2304>(normalized, base, projection, prepared, finish, stream);
     case 2048:
         return launch_hidden_tma<2048>(normalized, base, projection, prepared, finish, stream);
-    case 6656:
-        return launch_hidden_tma<6656>(normalized, base, projection, prepared, finish, stream);
     }
     throw std::logic_error("dynamic grouped conv prepare: unregistered hidden width");
 }

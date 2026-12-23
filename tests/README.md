@@ -113,10 +113,10 @@ profile (`infernix_gdn_replay_fold_wide_w<width>_l<layers>_test`, from `--width 
 48|30`) plus `infernix_gdn_replay_fold_wide_batched_test` (`--batched`). All seven together peak at
 about 17 GB of device memory on an RTX 5090.
 
-The vector-quantized `k4v2` cache has its own suites. `infernix_kv_cache_vq_test`
+The vector-quantized `vq2` and `k4v2` caches have their own suites. `infernix_kv_cache_vq_test`
 compares every stored code, row scale, exact-window slot and tag with independent host encoders
 (`kv_cache_vq_reference.h`), checks untouched bytes, and moves tree-compacted slots between state
-slots. `infernix_vq_attention_test` checks every geometry against an FP64 oracle
+slots. `infernix_vq_attention_test` checks both geometries and both formats against an FP64 oracle
 of the per-query read rule (sinks and keys at most 768 positions before the query as exact INT8-G64
 rows, every other key from its stored codes): grouped decode and verification widths, batched rows with partial valid columns, tree
 masks, prompt chunks with key splits, cached-only calls, stale window slots, and the window a wide
@@ -138,8 +138,8 @@ index queries, pooled keys read back from the paged plane, the raw-key tails exa
 rewriting the last position of a block completed inside a call or a verification commit, as the
 MTP drafter does), chunking invariance, block selection (exact, on a value grid where FP32 scores
 are exact), and attention over decoded `bf16` and `int8` K/V across the dense/selected boundary.
-`--part index|bf16|int8|fp8|nvfp4|k8v4|k4v2` runs one independent part (the index queries and
-pooled keys, one scalar KV storage's attention and fused prepare, or the vector-quantized storage);
+`--part index|bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2` runs one independent part (the index queries and
+pooled keys, one scalar KV storage's attention and fused prepare, or one vector-quantized storage);
 CTest registers one entry per part (`infernix_qsa_<part>_test`), and together they run every case
 of one unsharded invocation.
 
@@ -282,7 +282,7 @@ INFERNIX_TEST_SPECULATIVE=mtp INFERNIX_TEST_BATCH=2 \
   ./build/tests/infernix_qwen3_5_prefix_real_test
 ```
 
-KV choices are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4` and `k4v2`; backend choices are
+KV choices are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, and `k4v2`; backend choices are
 `none`, `mtp`, `dflash`, and `dflash2`, requiring an artifact with the selected component. Batch
 defaults to 2; `INFERNIX_TEST_DRAFT_TOKENS` overrides the default MTP3 or DFlash7 block. The
 DFlash2-specific integration executable, the n-gram lifecycle test (fifth argument) and the hybrid
@@ -469,11 +469,11 @@ INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
 ```
 
 Arguments are K, Graph enabled, optimized head enabled, maximum B, target KV (`bf16`, `int8`,
-`fp8`, `nvfp4`, `k8v4` or `k4v2`), Vision enabled, and extra Device StateImage slots. Defaults are
+`fp8`, `nvfp4`, `k8v4`, `vq2` or `k4v2`), Vision enabled, and extra Device StateImage slots. Defaults are
 `15 1 1 8 bf16 0 3`. An optional eighth argument, a `--draft-tree-nodes` table such as
 `16,12,12,10` or `auto`, runs the fixture through DFlash2 tree verification (with `auto`, the
 same-seed replay check is skipped because the chosen widths follow measured round time); CTest
-runs a table on INT8, K8V4, NVFP4 and K4V2 as `infernix_qwen3_5_dflash2_tree_<kv>_real_test`. Run
+runs a table on INT8, K8V4, NVFP4, VQ2 and K4V2 as `infernix_qwen3_5_dflash2_tree_<kv>_real_test`. Run
 GPU integration tests serially. The
 individual Op suites remain the numerical/state-transition oracle; the fixed Engine fixture does
 not define bit parity across arbitrary floating-point routes.
@@ -498,7 +498,7 @@ per prompt and K; defaults are `int8 16 160 7`. Optional further arguments: the 
 or `dflash` for the 35B-A3B), n-gram copy drafts (`auto` for `--ngram-draft-tokens auto`), the
 streams decoded at once, and a prompt file replacing the six short prompts (whole prompts, each
 ended by a line `<<<END>>>`, such as `bench/decode_quality/copy_prompts.py`'s copy-heavy rewrites).
-CTest runs it on INT8, K8V4, NVFP4 and K4V2, and the block rounds of both drafters, beside
+CTest runs it on INT8, K8V4, NVFP4, VQ2 and K4V2, and the block rounds of both drafters, beside
 15-draft copies and at two streams with the automatic window. `infernix_qwen3_5_dflash_tree_greedy_real_test`
 and its two-stream form run DFlash trees (16 columns at K=7) on the 35B-A3B;
 `infernix_qwen3_5_mtp_tree_greedy_real_test` and its two-stream form run MTP trees (8 columns on a

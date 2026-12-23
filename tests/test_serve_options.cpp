@@ -303,7 +303,7 @@ int main() {
                       "a later tree table did not replace auto");
     for (const auto& tail : std::vector<std::vector<std::string>>{
              {"--draft-tree-nodes", "8"}, // below draft tokens + 2
-             {"--draft-tree-nodes", "65"}, // a model may take fewer: up to 64 columns
+             {"--draft-tree-nodes", "33"},
              {"--draft-tree-nodes", "12,,0"},
              {"--draft-tree-nodes", "12,12,12,12,12,12,12,12,12"},
              {"--draft-tree-nodes", "12x"},
@@ -385,20 +385,16 @@ int main() {
     const ServeOptions k8v4 = parse({"infernix-serve", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == infernix::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
-    {
-        std::string message;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--kv-dtype", "vq2"});
-        } catch (const std::invalid_argument& error) { message = error.what(); }
-        failures += check(message == "invalid kv-dtype: vq2",
-                          "the server did not refuse an unknown --kv-dtype with the formats it takes");
-    }
+    failures += check(parse({"infernix-serve", "model.ninfer", "--kv-dtype", "vq2"}).kv_cache ==
+                          infernix::KvCacheStorage::Vq2,
+                      "--kv-dtype vq2 did not select 2-bit vector KV");
     failures += check(parse({"infernix-serve", "model.ninfer", "--kv-dtype", "k4v2"}).kv_cache ==
                           infernix::KvCacheStorage::Q4KeyVq2Value,
                       "--kv-dtype k4v2 did not select 4-bit K / 2-bit V KV");
     const std::string kv_help = serve_usage_text("infernix-serve");
     failures += check(kv_help.find("nvfp4") != std::string::npos &&
                           kv_help.find("k8v4") != std::string::npos &&
+                          kv_help.find("vq2") != std::string::npos &&
                           kv_help.find("k4v2") != std::string::npos,
                       "serve help omits a production KV storage mode");
 

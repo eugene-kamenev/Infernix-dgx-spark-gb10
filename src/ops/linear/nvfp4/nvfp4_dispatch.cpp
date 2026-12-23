@@ -23,25 +23,13 @@ const std::array kShapes{&kNvfp4N14336K5120, &kNvfp4N16384K5120, &kNvfp4N34816K5
                          &kNvfp4N3072K1536, &kNvfp4N1536K3072, &kNvfp4N4096K3072,
                          &kNvfp4N3072K4096, &kNvfp4N256K3072, &kNvfp4N512K3072,
                          &kNvfp4N768K3072, &kNvfp4N3072K768, &kNvfp4N12288K3072,
-                         &kNvfp4N3072K12288, &kNvfp4N3072K6144,
-                         &kNvfp4N8704K6656, &kNvfp4N6656K4096,
-                         &kNvfp4N39936K6656, &kNvfp4N6656K19968,
-                         &kNvfp4N6656K33280, &kNvfp4N8960K1536,
-                         &kNvfp4N10496K2048, &kNvfp4N1536K2048, &kNvfp4N2048K12288,
-                         &kNvfp4N2048K2048, &kNvfp4N2048K6144, &kNvfp4N2560K2048,
-                         &kNvfp4N4096K6144, &kNvfp4N4224K2048, &kNvfp4N6144K2048,
-                         &kNvfp4N8192K2048};
+                         &kNvfp4N3072K12288, &kNvfp4N3072K6144};
 
 const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPolicy policy) {
-    if (!valid_linear_policy(policy))
+    if (!valid_linear_policy(policy) || column_invariant(policy))
         throw std::invalid_argument("nvfp4 linear: unsupported policy");
-    for (const auto* shape : kShapes) {
-        if (shape->n == n && shape->k == k) {
-            if (column_invariant(policy) && shape->invariant == nullptr)
-                throw std::invalid_argument("nvfp4 linear: unsupported policy");
-            return *shape;
-        }
-    }
+    for (const auto* shape : kShapes)
+        if (shape->n == n && shape->k == k) return *shape;
     throw std::invalid_argument("nvfp4 linear: unsupported shape");
 }
 
@@ -61,22 +49,12 @@ bool nvfp4_single_term_prefill_enabled() noexcept {
 }
 } // namespace
 
-bool nvfp4_linear_column_invariant_route(std::int32_t output_rows,
-                                         std::int32_t input_rows) noexcept {
-    for (const auto* shape : kShapes)
-        if (shape->n == output_rows && shape->k == input_rows) return shape->invariant != nullptr;
-    return false;
-}
-
 std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k,
                                                   LinearPolicy policy, std::int32_t min_tokens,
                                                   std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens)
         throw std::invalid_argument("nvfp4 linear workspace: invalid token interval");
     const auto& shape = resolve_shape(n, k, policy);
-    if (column_invariant(policy)) return 0;
-    if (allows_a4_residual(policy) && shape.residual != nullptr)
-        return shape.residual_bytes(max_tokens);
     const std::size_t a4 = allows_a4(policy) && shape.uses_a4(min_tokens, max_tokens)
                                ? nvfp4_a4_workspace_capacity_bytes(max_tokens, k)
                                : 0;
@@ -94,16 +72,6 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
     validate_nvfp4_weight(weight, "nvfp4 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("nvfp4 linear: T must be positive");
     const auto& shape = resolve_shape(weight.n, weight.k, policy);
-    if (column_invariant(policy)) {
-        shape.invariant(x, weight, out, stream);
-        return;
-    }
-    if (allows_a4_residual(policy) && shape.residual != nullptr) {
-        if (workspace == nullptr)
-            throw std::invalid_argument("nvfp4 A4 residual linear requires caller workspace");
-        shape.residual(x, weight, out, *workspace, stream);
-        return;
-    }
     if (uses_pair(shape, policy, routes, x.ne[1])) {
         if (workspace == nullptr)
             throw std::invalid_argument("nvfp4 A4 pair linear requires caller workspace");

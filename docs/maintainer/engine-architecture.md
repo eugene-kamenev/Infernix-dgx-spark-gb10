@@ -100,27 +100,18 @@ execution units and terminal settlement, and guarantees the ordering of model co
 and user-visible events.
 
 The Scheduler owns execution membership and fairness rules: bounded bypass for fresh admission,
-prefill order, compact decode/control batches, preemption victims and resume opportunities. It
+prefill rotation, compact decode/control batches, preemption victims and resume opportunities. It
 decides using request state and submission order; paused requests wait locally for capacity events.
 
 A lane is a resident request position; the StateImage slot, KV execution row and compact batch row
 are independent identities. After a pause releases its lane, the request is still owned by EngineCore;
 resuming can acquire a different lane.
 
-EngineCore requires one contract of every family's Program beyond its rounds and transactions,
-`runtime::EngineProgramContract` (`src/runtime/contract/program.h`), and `static_assert`s it: maintenance
-outside rounds and its waker, the round thread's CPU placement, the prefix cache's SSD polling, idle
-write-back and resume grid, the periodic save, the expert cache's totals, and what a finished or refused
-request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
-thread, which then runs on a hybrid CPU's fast cores like every round thread its Program does not place;
-Qwen3.5's binding never refuses on its own), so a new family's Program that lacks one fails
-to compile instead of silently losing SSD polling, resizes or a periodic save.
-
 ### 2.3 HybridResourceManager
 
 The `HybridResourceManager` connects the Engine to the Program's prefix index: it asks for an admitted
-request's candidate sources, reclaims by evicting cached Device blocks, prefetches the queued requests'
-Host-only paths (the FIFO head's and the request's behind it), passes the queue for queue holds and publishes the cache statistics. Retention
+request's candidate sources, reclaims by evicting cached Device blocks, prefetches the blocked FIFO
+head's Host-only path, passes the queue for queue holds and publishes the cache statistics. Retention
 policy (the block tree, snapshots, taps and eviction) lives in the Program's index
 ([hybrid prefix cache](hybrid-prefix-cache-spec.md)).
 
@@ -131,45 +122,6 @@ in the Program stores and its index.
 
 The Model owns the config, bindings, Uses, weight backing and read-only resources. A ModelInstance's
 const Parameters borrow these resources, and planning and execution consume the same parameters.
-
-[Dynamic LoRA](../lora.md#dynamic-lora) reuses each supported Program's gate, prompt replay,
-cache keys and per-KV-row selection bytes. The Model binds only the detector from the gate source.
-Native Parameters own the normal adapter factors. Text execution selects call-local projection
-descriptors for homogeneous prompts. During verification the shrink Op writes zero to each inactive
-column of U using the compact sequence's KV row and window width. The graph retains device pointers,
-never a particular request's decision. Dense Qwen uses KV table rows, Qwen4-35B-A3B uses batch slots
-and Nano uses sparse batch table rows. Inkling projects only the attention output and checks
-the lane of each column before adding its term. A disabled or padding column keeps its original bits.
-Stock-only ordinary Qwen3.5-family rounds and stock-only Muse and Nano rounds can bypass adapter
-kernels in separately planned graphs. Muse uses the lane entries in its call words. A trimmed single Muse prompt uses its own
-decision directly. Grouped Muse calls use the lane map. Each family binds the projections listed in the LoRA guide.
-Unsupported projections reject the entire adapter.
-
-A runtime LoRA adapter (`--lora`, [user guide](../lora.md)) follows the same split. The artifact layer reads its
-Hugging Face files (`artifact/safetensors.h`, `artifact/peft_lora.h`: header validation, the configuration's
-refusals, rank and alpha patterns). The Qwen3.5 Model binds its modules to text layers and projections
-(`models/qwen3_5/load/lora.h`) and keeps the binding; the instance's Parameters own the BF16 factor buffer
-(`execution/lora_parameters.h`: the factors in each adapted parent's physical row order, q_proj split per head into
-query and gate rows) and give each adapted input a site (`ops::LoraSite`: A stacked over the input's adapters, and
-the parent's term). Execution runs `ops::lora_shrink` before a projection and passes the term to the projection Op;
-the Ops own the canonical term arithmetic (`include/infernix/ops/lora.h`) in an adapter instance of each kernel,
-and refuse a parent format without one by name. An adapter instance keeps the kernel's own arithmetic (a zero `B`
-returns the no-adapter kernel's bits) and the no-adapter instance is the kernel as it was, so `--lora` changes no
-route and costs nothing without it. Planning counts each site's `U` in the workspace the call uses.
-
-A loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](../looped-qwen.md)) is read and checked by the Qwen3.5 load
-plan (`models/qwen3_5/load/loop.h`). With two or more passes, the text configuration's layers are the adapter's
-visits (each core layer once per pass, then the coda). Each visit has its own KV or Gated DeltaNet state, so every
-store, the prefix cache and Replay work per visit unchanged. The per-pass low-rank updates are a `LoraBinding` over
-the visits, with each pass's gates folded into `B` before the BF16 rounding. The workspace entry, cross-pass mixers and
-LoopCD-Hidden are Ops (`include/infernix/ops/loop.h`). Parameters own the entry and mixer operands, a depth schedule
-for each request depth, and the depth variants' own sites (`execution/lora_parameters.h`: `prepare_loop`,
-`prepare_lora`, which shares equal factor regions between visits and variants). A request runs one depth (its `loop_passes`). A forward's rows must share it
-(`ProgramImpl::select_loop_depth`), so the Engine groups each decode and control round's rows by
-`Program::round_group`. The groups take turns, so no group waits more than one round per other group. CUDA Graphs
-replay only at the depth they were captured at (the default depth); other depths run eagerly. Prefix-cache keys mark
-a shallower depth, and a thinking-off request under LoopCD, so their states never cross. A verification call wider
-than 64 columns runs the loop Ops in 64-column slices, so a row's bytes do not depend on the round's other rows.
 
 Each Program exclusively owns:
 
@@ -195,60 +147,6 @@ before requests are accepted. At runtime only ownership, mappings, frontiers and
 change. Each Program exclusively owns its mutable state and Device allocations; on destruction, the
 Engine worker and pending device work finish first, then the Program, Frontend, Parameters and Model
 are destroyed.
-
-**EngineHost** (`include/infernix/engine.h`). A process that starts several Engines on one artifact
-(the real-model tests) can start them on one host, which keeps what a start would otherwise redo:
-Qwen3.8-Flash-Next's SSD expert tier, its page-locked RAM slots and the expert records they hold
-(`runtime/expert_offload/host_slot_pool.h`). That is a handover, not sharing: while a Program runs,
-the chunks it took are its own, and it gives them back when it ends, from its tier's destructor,
-once nothing reads or writes a slot. Each chunk carries the key whose complete record each slot
-holds by the tier's controller, which execution itself trusts. The next start's RAM plan counts the
-idle chunks as free and pinnable. Its tier takes chunks of exactly the sizes it pins, and its
-startup fill places the keys a fill without the host places, keeping a record already in a free
-slot of its class and reading the others. That knowledge ends at the first round or RAM resize.
-What the tier did not take is released before anything else is page-locked. The host also carries
-the CPU expert team's settled rates, measured on a quiet machine, for each configuration (artifact,
-workers, CPUs, arithmetic, records): a later start of the same configuration takes them instead of
-settling them again. Everything else (the Model, the RAM plan, the VRAM expert cache and its warm
-start, KV, prefix cache, the link and volume probes, graphs) is established per start as without
-the host. On Dense8 a start spends about 7 s page-locking those slots, 11 s reading 51 GiB of
-records and 4-8 s settling the CPU rates, of about 30-34 s.
-For Inkling 2, the Qwen3.5 family's resident models (no offloaded experts, vision ladder, loop
-adapter or MTP expert pool) and Qwen4 (no loop adapter) the host keeps the last Engine's immutable
-Model, its weights in device memory (`runtime/engine/model_shelf.h`): the instance gives it back
-when it ends, after its Program, and the next start whose key matches (architecture, device, every
-file of the artifact and its companions' files by path, size and modification time, and the load
-options that change the device weights: `models::LoadOptions`, on Inkling and Qwen3.5 without
-`--lora` and `--ablate`, and on Inkling without the purpose when no drafter is bound) takes it
-instead of reading and uploading the artifact (about 3 s of an 18-21 GiB model). An Inkling or
-Qwen3.5 start reads its own adapter and sidecar into the Model (host data; their device factors are
-the Parameters' own); a Qwen4 Model holds its sidecar, so `--ablate` stays in its key. Each start
-builds its own Parameters, Program and frontend; its `LoadSummary` reports `weights_reused` and no
-bytes read or uploaded. A Qwen4 start decides the experts' placement (`stream_experts`, the SSD
-tier) from the free memory, so it plans with a kept Model of its key but for that placement counted
-as free (its device weights, host objects and page-locked bytes, `ModelShelf::lease_offloaded`) and
-takes it only when the plan chose the same placement: its RAM plan and expert cache are a fresh
-start's. The lease holds the credited Model from the measurement to the take, so an
-`EngineHost::release()` or another start in between is deferred to the lease's end instead of
-freeing what the plan counted (candidates RX-320). Any start on the host whose key differs, or of another architecture, frees the kept Model
-before it reads the device's free memory, so the device holds one model; Engine::plan and an Engine
-not on the host read the free memory with a kept Model allocated (`EngineHost::release` first).
-
-Mistral 5 Nano uses the same placement lease. The shelf keeps the
-immutable trunk, including its converted weights and Tekken vocabulary.
-The key records the resolved weight set, logit precision, exact or
-reference arithmetic, expert activation choice, drafter, head, vision
-placement and optional stripe. For LoRA the trunk owns the immutable
-factor allocation. The key includes both PEFT files and a digest of
-the configuration bytes the loader parsed. The binding maps checkpoint
-positions to packed projection rows. Each adapted projection shares
-its temporary space with a subsequent shrink and update of the rounded
-output. The split GDP gate has its own destination. The adapter changes
-the target used for verification and leaves the drafter's weights alone.
-Generation without a drafter or vision
-can hand those weights to scoring. A hit creates a fresh frontend,
-Program, expert cache and tier service. No mutable sequence state,
-graph or in-flight transfer survives the handover.
 
 Model code maintains the finite call forms, cross-Op fusion and phase relationships. For example, when
 Q/K are one Q4 parent and gate/V are one Q5 parent, the Attention projection uses two weight
@@ -328,9 +226,6 @@ the pool) and every unit settles back to it, so no unit needs new pages and the 
 never chooses a victim. Admission waits for the extent instead. Without `free-cache-resume` the
 Program likewise splits prefill and publishes and resumes cached state only on the prefill chunk
 grid, and publishes no decode-computed endpoint ([numerical policy](model-quality.md#67-fast-path-registry)).
-Inkling 2 pauses on every route: its replay recomputes the prompt on the prompt route and the reply with decode-route
-calls of up to 16 positions, the bits each position first had, and its decode-route blocks and endpoints are cached
-under keys only resumes ask for ([Inkling 2 design §7.5](inkling2_mini-design.md#75-preemption-and-replay)).
 
 ### 3.2 Outstanding capacity
 
@@ -360,63 +255,18 @@ and the Program. Ingress, consumers and transport interact through queues, atomi
 response events.
 
 A worker cycle first advances context transactions and terminal states and processes
-cancellation, ends a service turn that has served its slice, and while a turn is held under KV
-pressure tries a complete resume of its owner if it is paused. It then acquires unit permits row by
-row for resident requests (the turn's owner first, then a protected recovery, then decisions, then
-original ticket order), uses the remaining headroom to try fresh admission when no turn is held, and
-then executes the runnable control and decode work and one prefill/Replay chunk. A protected resume gets the chunk first; decode batches use the
-actual `B`.
-
-**Prefill order.** Among the other resident prefills and Replays, the chunk goes to the least remaining
-prompt, aged (`Scheduler::next_prefill`): a lane's key is the prompt tokens it still prefills (a Replay
-counts none: it resumes a request that already had its turn) minus half the tokens other lanes
-prefilled while it waited; ties go to the rotation order after the last lane served. The lane closest to
-its first token keeps the chunk, because its key falls by each token it prefills and a waiting lane's by
-half of each, so prompts that arrive together reach their first tokens one after another (T, 2T, ... for
-equal prompts of time T, where a rotation gave them all about N x T), and a short prompt beside a long one
-goes first. A waiting lane outranks any newcomer once other lanes have prefilled twice its remaining
-prompt, which bounds its wait. A prefilling or replaying decision goes ahead of this order unless a lane
-that is not a decision has passed that bound (resource-scheduling §5.4). Only the order of chunks changes:
-each request keeps its own chunk grid, so no output bit depends on it.
-
-**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2, Qwen3.8-Flash-Next and Qwen3.5:
-`prefill_joins`, `advance_prefill_group`) runs the permit's unit with companions: each other prefilling lane
-whose whole remaining prompt is one unit the Program admits joins the permit's prompt call, on a unit
-reservation of its own taken after the cycle's other rows'. A companion never reclaims, pauses or waits for
-capacity, and none joins during a service turn or a hand-over; a Replay, the next-turn pass and a lane
-waiting for its grammar never join. The lanes that complete sample together and commit as one pending
-batch; each lane's prefill time is the whole call's, and prompts admitted in one cycle reach their first
-tokens together instead of one call apart. `EngineOptions::prefill_groups` (`--prefill-groups off`) takes no
-companions: one prompt a call.
-- Inkling 2 admits a unit of any width, the call within the prefill chunk. Its prompt route computes every
-  column from its own inputs, so each lane's bits are its unit alone's (the forward test's prompt lanes case),
-  and a narrow call's time is mostly its fixed part, so the group's first tokens come about when one call's would.
-- Qwen3.8-Flash-Next admits a lane whose unit ends its prompt (its last call, or its pair call with the
-  generation opener's tap), the group within the static arena's 512 columns and below a streamed call's width,
-  without MTP. Each lane's mixers run on its own columns and one MoE runs over all of them, so a layer's routed
-  experts are staged, copied or CPU-served once for the group (Flash-Next design §19.3.57). Where no routed
-  expert job takes its kernel by the call's width (W4A16, GGUF and block-FP8 experts) each lane's bits are its
-  unit alone's on every route (`infernix_qwen4_prefill_group_real_test`); where some do (W4A4 experts,
-  `expert-a4-residual`) groups form only with the request-coupling `prefill-groups` fast path (registered on
-  QAD Dense8's configuration, model-quality 6.7). Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
-  finishes sooner than its calls one after another and the last prompt's first token comes earlier, but the
-  first prompts' come later than alone (§19.3.57).
-- Qwen3.5 (resident models, text prompts, no MTP) admits a lane whose whole remaining prompt is one pass of the
-  prefill chunk, an exact prefix-cache tap inside it only where the pass's pair window takes it (QK-02), the group
-  within the prefill chunk. Each lane's mixer runs on its own columns with its own state (`TextContext::prefill_group`)
-  and one MLP over all of them, so a short call's dense weights are read once for the group: one 64-column prompt
-  call of the 27B took 0.54 of two 32-column calls (0.53 on the 35B-A3B). The MLP's dense kernels go by the call's
-  width (`ops/linear.h`), so groups form only with the request-coupling `prefill-groups` fast path; the last layer
-  runs untrimmed and one head samples every finishing lane. A pair window without room cuts that lane's pass at its
-  tap, as alone, and the lane stays prefilling (`infernix_qwen3_5_prefill_group_real_test`).
+cancellation, and on a capacity event tries a complete resume of the oldest paused request. It then
+acquires unit permits row by row for resident requests (resumes first, then original ticket order),
+uses the remaining headroom to try fresh admission, and then executes the runnable control and decode
+work and one prefill/Replay chunk. A protected resume gets the chunk first; other prefills rotate among
+resident requests, and decode batches use the actual `B`.
 
 The Program's `reserve_units` atomically acquires the typed incremental demand of one call set; the
 Engine calls it row by row to form the runnable subset. One row lacking resources does not stop other
 permitted rows from executing. Ordinary unit settlement releases unused reservations and provisional
 suffixes; a resume permit keeps the reservation still needed for the future rebuild and the first new
-unit. Pressure can evict cached blocks or, in bounded service turns, pause resident requests for the
-turn's owner; admission and fairness details are in the
-[resource scheduling](resource-scheduling-and-context-cache.md#scheduling) document.
+unit. Pressure can evict cached blocks or pause young resident requests; admission and fairness
+details are in the [resource scheduling](resource-scheduling-and-context-cache.md) document.
 
 A resource transaction can interleave with execution of unaffected resident requests, but the
 Program freezes dependencies on the same sequence, source/destination lease, block table and transfer
@@ -432,9 +282,10 @@ at most one prefill unit. Its rendering, tokenization and output session are pre
 their own, never on the worker. It is idle-only internal work, not a priority class.
 
 Admission checks start a bounded scan on events such as the wait queue, capacity release and resource
-transaction completion. Ordinary decode progress by itself does not restart a failed admission scan.
-While admitted requests contend for capacity, fresh admission waits and only the turn's owner pauses
-residents. Ordinary active requests do not reserve the whole remaining generation length.
+transaction completion. Ordinary decode progress by itself does not restart a failed admission scan. A
+failed resume does not close fresh admission; while older resident requests remain, a paused request
+does not blindly pause young borrowers to probe a resume. Ordinary active requests do not reserve the
+whole remaining generation length.
 
 ## 5. Commit and publication
 
@@ -454,14 +305,6 @@ The Program holds physical ownership during the transaction and returns the new 
 state. The source remains valid until the required data has been copied and verified; abort cleans
 up reservations and transfers and does not publish an incomplete destination. Evictions that
 completed safely are kept, and the result must match the final actual occupancy.
-
-No lane is released while a transaction is open. Qwen3.5's bindings and pauses complete in their first poll,
-before terminal requests settle, so its finished requests never wait for one. A Flash-Next vision binding encodes
-over several cycles; a request that finishes meanwhile is completed at once (`finish_held`: its usage fields and
-its prefix publication, which are a terminal lane's endpoint capture and block writes, as a prefill tap of another
-lane makes during the transaction) and its lane is released at the first cycle after the transaction
-(`release_finished`). The publication follows the cache's rules at that moment: the binding's pinned source is not
-evictable room, so under Host-tier pressure an endpoint can be refused that a later finish would have kept.
 
 ### 5.2 Model unit transactions
 
@@ -544,41 +387,20 @@ ends pending context and model transactions, then releases resident/paused resou
 and finally completes every response. Internal state corruption must not be interpreted as a cache
 miss.
 
-Three classes of execution failure are recoverable. `runtime::RecoverableExecutionError`, which a
-Program raises after a stable boundary when a unit's inputs were unavailable rather than its state
-corrupted (Qwen3.8-Flash-Next: an expert record that could not be read, or a host expert service that
-missed its heartbeat); the Engine raises it itself for the capacity contract error
+One class of execution failure is recoverable: `runtime::RecoverableExecutionError`, which a Program
+raises after a stable boundary when a unit's inputs were unavailable rather than its state corrupted
+(Qwen3.8-Flash-Next: an expert record that could not be read, or a host expert service that missed
+its heartbeat). The Engine raises it itself for the capacity contract error
 ([resource scheduling](resource-scheduling-and-context-cache.md) §3), which fires before the unit
-runs. And `DeviceMemoryExhausted` (`core/device.h`, fix sweep FS-01): a CUDA call that found no device
-memory (`cudaErrorMemoryAllocation`: an allocation, a kernel's first launch, which loads its module
-lazily, or a synchronization the driver could not page the work in for), which `CUDA_CHECK` throws
-wherever the call is, so in the middle of a unit. That error is not sticky: the Engine first waits
-for the device's enqueued work (`settle_after_memory_exhausted`) and aborts if the device then reports
-any other error. And `ArenaExhausted` (`core/arena.h`): a workspace arena too small for an allocation,
-which is a planning defect (GitHub #115: a plan that missed a trimmed layer's allocations) and is raised
-wherever the allocation is, also in the middle of a unit. The arena refuses before anything is written past
-it, so only the unit's own lanes hold its partial work; `rethrow_with_context` keeps its kind, and the
-Engine settles the device as for an out-of-memory error, then recovers. Its requests fail with an internal
-error, not a retryable shortage: the same call shape overflows again until the plan is fixed. For all three,
-the Engine fails the requests holding lanes, the paused requests and a
-binding, restore or pause in flight (a paused request's suspended state is released first, as for a
-cancellation), the Program releases the lanes and aborts its context transaction, and queued requests
-keep waiting; an out-of-memory failure reaches its requests as `RequestErrorKind::Unavailable`.
-Qwen3.8-Flash-Next releases the lanes without publishing anything and empties a prefix cache an expert
-fault may have published into. Qwen3.5's execution paths clear a failed unit's lanes as they unwind
-(`clear_execution_failure_lanes`: pending taps dropped, no endpoint), and its recovery releases the
-others as `abort` does and keeps its cache; it refuses while a pending batch exists. The eighth such
-recovery with no successful unit since the first, or a Program that refuses, fails everything instead.
-An `ArenaExhausted` recovery counts toward the eight only when it failed no request: it belongs to the call
-shape of the request that met it, so a client's retries of that request fail as often as they come with no
-other unit succeeding between them, while each consumes a request and cannot repeat on its own; one that
-consumes none (work no request owns) can, and still counts.
-The no-progress watch's heal (YJ-02) uses the same recovery without a binding in flight, which it
-leaves as it is and tries again after another interval (it was tried once and never again). A service or read thread that has itself stopped makes every later unit fail, so the
-Program reports that as an ordinary (fatal) error with its cause. Every other CUDA error is never
-recoverable: the context state is unknown, and `CUDA_CHECK` aborts. Startup turns an out-of-memory
-error into a failed start (a CUDA Graph's, `GraphMemoryExhausted`, first retries with a smaller
-automatic KV capacity).
+runs. The Engine fails the requests holding lanes and the paused requests with it (a paused
+request's suspended state is released first, as for a cancellation), the Program releases the
+lanes, and queued requests keep waiting. Qwen3.8-Flash-Next releases them without publishing
+anything and empties a prefix cache the failed round may have published into; Qwen3.5, whose only
+recoverable error is the Engine's own between units, releases them as `abort` does and keeps its
+cache, and refuses while a pending batch exists. If the Engine is binding or materializing at that
+moment, or the Program refuses, it fails everything instead. A service or read thread that has itself
+stopped makes every later unit fail, so the Program reports that as an ordinary (fatal) error with
+its cause. CUDA errors are never recoverable: the context state is unknown.
 
 Release and cleanup paths are `noexcept`, and a broken ownership invariant or a throw inside one of
 them (a page, extent or reference that a release finds missing, a release that a destructor or abort
@@ -631,11 +453,11 @@ no cached prefix that external requests could hit.
 | Responsibility | Main location |
 |---|---|
 | Public Engine facade | `include/infernix/engine.h`, `src/runtime/engine/engine.cpp` |
-| Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `request_record.h`, `scheduler.h`, `engine_metrics.inl`, `next_turn_prefill.inl` |
-| Instance construction | each family's own start-up sequence: `src/runtime/engine/model_instance.*` (Qwen3.5 family), `qwen4_instance.*`, `inkling2_instance.*`; the steps they share as plain functions, no base class: `instance_common.*` (companion search, prefix-cache signature and restore record, load summary, shared refusals and reports), `engine_plan.*`, `expert_memory.*`, `kv_capacity.*`, `model_shelf.*` |
+| Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `request_record.h`, `scheduler.h`, `engine_metrics.inl` |
+| Instance construction | `src/runtime/engine/model_instance.*` |
 | Engine connection to the prefix cache | `src/runtime/engine/context_cache/` |
 | Model-agnostic prefix index, tap planner and cost model | `src/runtime/prefix_cache/` |
-| Model-agnostic speculative policies and sources (the block drafters' calibrated draft length; the n-gram archive, proposer and tree) | `src/runtime/speculative/` |
+| Model-agnostic speculative policies (the block drafters' calibrated draft length) | `src/runtime/speculative/` |
 | Public request, execution and resource contracts | `src/runtime/contract/` |
 | Model config, binding and read-only data | `src/models/qwen3_5/config.*`, `load/`, `model.*` |
 | Native parameters and fixed model calls | `src/models/qwen3_5/execution/` |
@@ -646,30 +468,6 @@ no cached prefix that external requests could hit.
 | Closed compute and state-transition Ops | `src/ops/`, `include/infernix/ops/` |
 | Input conversion, media acquisition and the HTTP Gateway | `src/product/`, `src/media/decode/`, `src/serve/` |
 | Converter and Python container tools | `tools/convert/`, `tools/artifact/` |
-
-### Source layering
-
-`tools/source_rules/check_source_rules.py` (CTest `infernix_source_rules_check`) keeps the include
-structure that the table above describes:
-
-- An area (`src/<area>`, and `include/infernix` as `include`) includes only the areas its `LAYERS`
-  entry lists. `core` sits under everything; `ops` includes only `core` and the public headers;
-  `runtime` and `models` may use `artifact`, `core` and `ops`; `product`, `serve` and `launcher`
-  never include `runtime` or `models` (they reach a model through the public Engine).
-- In `src/runtime`, only the Engine's model instances (`src/runtime/engine`) include model
-  headers.
-- A model family (`src/models/qwen3_5`, `qwen4`, `inkling2`) includes another family only where
-  `tools/source_rules/source_rules_allowlist.json` lists that include with its reason. The list may
-  only shrink: an entry whose include is gone fails the check until it is removed. Code that two
-  families share and that needs nothing family-specific moves to a shared area instead (the n-gram
-  sources to `src/runtime/speculative`, the BPE tokenizer to `src/text`). Shared model code
-  (`src/models/*.h`, `src/models/ablate`, the DFlash2 drafter's backbone `src/models/dflash2`)
-  includes no family.
-- Every `INFERNIX_TMP_*` name in `src` and `include` is registered in
-  `src/core/temporary_switches.cpp` with the date it reached main, and nothing else reads one from
-  the environment. `check_source_rules.py switches` lists them oldest first.
-
-A new area edge is an architecture change: change `LAYERS` and this section together.
 
 The public C++ interface serves in-repository applications; Infernix does not install or export a C++
 SDK. The v3 container (`.infernix`, or `.ninfer` from NInfer) is the only C++ product artifact; the

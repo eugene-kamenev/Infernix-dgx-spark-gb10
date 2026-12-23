@@ -65,8 +65,7 @@ struct FastPathConfiguration {
     case FastPath::GdnTreeClosedForm:
     case FastPath::QsaBlk8Pool:
     case FastPath::QsaHier64_16:
-    case FastPath::HcI8Residual:
-    case FastPath::Q8DualInt8: return false;
+    case FastPath::HcI8Residual: return false;
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
     case FastPath::ExpertA4ResidualDecode:

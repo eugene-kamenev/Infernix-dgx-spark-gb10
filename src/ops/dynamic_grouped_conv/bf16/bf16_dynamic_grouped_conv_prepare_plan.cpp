@@ -21,12 +21,11 @@ std::size_t bf16_dynamic_grouped_conv_prepare_workspace_capacity_bytes(std::int3
                                                                        std::int32_t max_width,
                                                                        std::int32_t min_batch,
                                                                        std::int32_t max_batch) {
-    if (hidden != 5120 && hidden != 2560 && hidden != 3072 && hidden != 2304 && hidden != 2048 &&
-        hidden != 6656) {
+    if (hidden != 5120 && hidden != 2560 && hidden != 3072 && hidden != 2304 && hidden != 2048) {
         throw std::invalid_argument(
-            "dynamic grouped conv prepare workspace: H must be 5120, 2560, 3072, 2304, 2048 or 6656");
+            "dynamic grouped conv prepare workspace: H must be 5120, 2560, 3072, 2304 or 2048");
     }
-    if (min_width < 2 || max_width > 24 || min_width > max_width || min_batch < 1 ||
+    if (min_width < 2 || max_width > 16 || min_width > max_width || min_batch < 1 ||
         max_batch > 8 || min_batch > max_batch) {
         throw std::invalid_argument("dynamic grouped conv prepare workspace: invalid W/B interval");
     }

@@ -141,12 +141,12 @@ INFERNIX_OP_TEST(prepare_masked_block) {
     }
 
     int failures = 0;
-    for (const int block_size : std::array{2, 7, 16, 24}) {
+    for (const int block_size : std::array{2, 7, 16}) {
         failures += run_case(block_size, 9173 + block_size, 37);
         failures += run_case(block_size, 100000 + block_size,
                              std::numeric_limits<std::int32_t>::max() - (block_size - 1));
     }
-    for (int width = 2; width <= 24; ++width)
+    for (int width = 2; width <= 16; ++width)
         for (int batch : {1, 8})
             for (bool dense : {false, true}) failures += run_batch_case(width, batch, dense);
     failures += run_batch_case(7, 3, false);

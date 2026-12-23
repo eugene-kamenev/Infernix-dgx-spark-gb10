@@ -34,9 +34,6 @@ class LogicalSource:
     weight_divisor: Callable[[], bytes] | None = None
     input_divisor: Callable[[], bytes] | None = None
     input_scale: Callable[[], bytes] | None = None
-    # raw: the source's verbatim byte span (a DQVL v3 VQ blob), read on demand so binding many
-    # multi-GB blobs does not pull them all into memory. None for ordinary tensor sources.
-    raw: Callable[[], memoryview] | None = None
 
     def values(self, begin: int = 0, end: int | None = None) -> torch.Tensor:
         end = prod(self.shape) if end is None else end

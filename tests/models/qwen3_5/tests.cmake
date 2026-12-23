@@ -182,9 +182,9 @@ infernix_add_test(infernix_qwen3_5_dflash2_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_dflash2_real.cpp"
   LIBRARIES infernix_engine)
 
-# DFlash2 tree verification at K=7 over every batch-size route, on the INT8, K8V4, NVFP4 and
+# DFlash2 tree verification at K=7 over every batch-size route, on the INT8, K8V4, NVFP4, VQ2 and
 # K4V2 caches.
-foreach(kv IN ITEMS int8 k8v4 nvfp4 k4v2)
+foreach(kv IN ITEMS int8 k8v4 nvfp4 vq2 k4v2)
   add_test(NAME infernix_qwen3_5_dflash2_tree_${kv}_real_test
     COMMAND infernix_qwen3_5_dflash2_real_test 7 1 1 4 ${kv} 0 3 16,12,12,10)
   list(APPEND infernix_qwen3_5_tree_real_tests infernix_qwen3_5_dflash2_tree_${kv}_real_test)
@@ -220,7 +220,7 @@ add_test(NAME infernix_qwen3_5_dflash_tree_greedy_real_test
 add_test(NAME infernix_qwen3_5_dflash_tree_batch_greedy_real_test
   COMMAND infernix_qwen3_5_dflash2_tree_greedy_real_test int8 16 160 7 dflash 0 2)
 
-foreach(kv IN ITEMS k8v4 nvfp4 k4v2)
+foreach(kv IN ITEMS k8v4 nvfp4 vq2 k4v2)
   add_test(NAME infernix_qwen3_5_dflash2_tree_greedy_${kv}_real_test
     COMMAND infernix_qwen3_5_dflash2_tree_greedy_real_test ${kv})
   list(APPEND infernix_qwen3_5_tree_real_tests infernix_qwen3_5_dflash2_tree_greedy_${kv}_real_test)

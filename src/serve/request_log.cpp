@@ -112,6 +112,8 @@ const char* kv_cache_json_name(infernix::KvCacheStorage storage) {
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case infernix::KvCacheStorage::Vq2:
+        return "vq2";
     case infernix::KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
     }
@@ -255,11 +257,7 @@ Json request_json(const RequestLogContext& context) {
                 {"preserve_thinking",
                  context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
-                {"sampling", sampler_json(context.sampling)},
-                {"tool_loop_guard", context.tool_loop.repeats == 0
-                                        ? Json(nullptr)
-                                        : Json{{"period", context.tool_loop.period},
-                                               {"repeats", context.tool_loop.repeats}}}};
+                {"sampling", sampler_json(context.sampling)}};
 }
 
 Json preparation_json(const RequestLogContext& context) {
@@ -538,7 +536,6 @@ std::string format_server_start_json(
              {"default_thinking_budget", std::move(default_thinking_budget)},
              {"thinking_answer_room", options.thinking_answer_room},
              {"reasoning_loop", reasoning_loop_name(options.reasoning_loop)},
-             {"tool_loop_guard", options.tool_loop_guard},
              {"default_preserve_thinking",
               options.preserve_thinking ? Json(*options.preserve_thinking) : Json(nullptr)},
              {"claude_code_prompt",

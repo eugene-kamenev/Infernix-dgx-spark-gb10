@@ -17,6 +17,8 @@
 namespace infernix::text {
 
 struct TemplateInputRegion {
+    // Descendants inherit whole-value origins; an explicit child region supplies its own origin.
+    // Only an explicitly tagged string has exact source-byte coordinates.
     std::string pointer;
     std::uint32_t tag = 0;
 };
@@ -52,11 +54,6 @@ struct TemplateOutput {
     std::vector<TemplateOutputRegion> regions;
     std::vector<TemplateBoundaryMapping> boundary_mappings;
 };
-
-// The one region of `tag`; none where it was rendered not at all or in several pieces.
-[[nodiscard]] std::optional<ByteSpan> unique_output_region(const TemplateOutput& output, std::uint32_t tag);
-// The output byte at which byte `offset` of the tagged input string was rendered, where that is one place.
-[[nodiscard]] std::optional<std::size_t> source_boundary(const TemplateOutput& output, std::uint32_t tag, std::size_t offset);
 
 // The parsed source is immutable. Every render owns its evaluation context.
 class JinjaTemplate {

@@ -144,8 +144,6 @@ struct ServeOptions {
     // The answer stream's degeneration guard (--content-guard): a long run of one character (a
     // periodic content tail) stops the request. Off by default.
     infernix::ReasoningLoopAction content_guard = infernix::ReasoningLoopAction::Off;
-    // --tool-loop-guard on|off: the cross-turn tool-loop guard (tool_loop_guard.h; off by default).
-    bool tool_loop_guard = false;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
     bool log_colours       = false; // --log-colours on|off: colour the console stats lines

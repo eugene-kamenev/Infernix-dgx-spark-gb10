@@ -1,0 +1,30 @@
+# Experiment: Qwen4-35B-A3B NVFP4 FastQ-RHT16 + DFlash2 companion baseline (262K, 1 lane).
+# Same target, KV dtype, sampling, and n-gram settings with a 262,144-token context window.
+reasoning-effort = "high"
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0.0
+presence-penalty = 0.0
+expert-a4-activations = true
+a8-activations = true
+dry-multiplier = 0.8
+dry-allowed-length = 3
+dry-penalty-last-n = 64
+content-guard = "stop"
+vision = true
+max-context = 262144
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 4096
+default-max-tokens = 65536
+spec = "dflash2"
+draft-model = "models/Qwen4-35B-A3B-Dflash2-Infernix/Qwen4-35B-A3B-DFlash2-Infernix.infernix"
+lm-head-draft = true
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+ngram-residency = "ram"
+host-context-mib = 4096

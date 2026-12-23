@@ -49,9 +49,6 @@ class SsdTier;
 // overwrote after the save fails the promotion like a failed read, so it is never used.
 class SsdTier {
 public:
-    [[nodiscard]] bool manifest_dirty() const noexcept { return false; }
-    [[nodiscard]] std::uint64_t manifest_revision() const noexcept { return 0; }
-    void manifest_committed(std::uint64_t) noexcept {}
     struct Counters {
         std::uint64_t write_bytes        = 0;
         std::uint64_t read_bytes         = 0;

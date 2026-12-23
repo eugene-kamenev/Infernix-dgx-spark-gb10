@@ -24,7 +24,7 @@ namespace {
 
 // The drafter geometry under test (run_geometry): hidden width H, G = H / 16 groups, 4 G rows.
 std::int32_t g_hidden = 0;
-constexpr std::int32_t kMaximumWidth    = 24;
+constexpr std::int32_t kMaximumWidth    = 16;
 std::int32_t g_groups = 0;
 constexpr std::int32_t kTaps            = 2;
 constexpr std::int32_t kSides           = 2;
@@ -242,7 +242,7 @@ int run_geometry(std::int32_t hidden) {
     DeviceBuffer residual_device = to_device(residual_host), norm_device = to_device(norm_host),
                  base_device = to_device(base_host);
     const auto capacity =
-        ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(g_hidden, 2, 24, 1, 8);
+        ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(g_hidden, 2, 16, 1, 8);
     WorkspaceArena workspace(capacity);
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
@@ -250,7 +250,7 @@ int run_geometry(std::int32_t hidden) {
     Tensor base(base_device.p, DType::BF16, {g_hidden, kTaps, kSides});
     const Weight weight = projection_weight.view();
     int failures        = 0;
-    for (int width = 2; width <= 24; ++width) {
+    for (int width = 2; width <= 16; ++width) {
         set_reference_width(reference, base_host, width);
         for (int batch = 1; batch <= 8; ++batch) {
             const std::size_t pe = static_cast<std::size_t>(g_hidden) * width * batch;

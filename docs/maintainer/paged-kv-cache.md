@@ -98,12 +98,8 @@ VQ2 codes; each row has one unbiased FP16 scale
 fixed FMA order specified by [`vq2_codec.cuh`](../../src/ops/kv_cache/vq2_codec.cuh), and ties take the
 smallest pattern index; whether append goes through the block kernel or the warp-per-row kernel for wide
 calls, the same row gets bit-identical codes, so chunk splitting and prefix-cache reuse do not change
-the stored KV. It carries an exact recent-key window (9.3), which belongs to sequence state
+the stored KV. Both carry an exact recent-key window (9.3), which belongs to sequence state
 (StateImage) and is not in the page pool.
-
-A VQ2 profile (VQ2 codes for K too, 132 B a token and KV head) was removed on 2026-12-21: with the same window, on the
-NVFP4 27B its KL from BF16 KV was level with NVFP4's at 4K tokens (the ratio of means 0.81, 95 % 0.61-1.31) and 2.7
-times it at 32K (2.35-3.03), where K4V2 stayed level with NVFP4. Dated measurements in these documents still name it.
 
 `PagedKVStorageLayout` resolves the selected closed profile into the K/V data/scale plane schema; the
 target planner expands that schema per layer and determines plane ordinals. The common pool
@@ -312,6 +308,7 @@ The physical payload per token/head of the D256 Main/MTP profiles is:
 | NVFP4-G16 | 128 B + 16 B | 128 B + 16 B | 288 B |
 | K8V4 | 256 B + 2 B | 128 B + 16 B | 402 B |
 | K4V2 | 128 B + 2 B | 64 B + 2 B | 196 B |
+| VQ2 | 64 B + 2 B | 64 B + 2 B | 132 B |
 
 The K/V code and scale planes have their own dtype, leading extent and group size; they still share
 page-group identity, frontier and lifetime. The capacity curve, the prefix cache's Host copies and
@@ -587,9 +584,9 @@ DFlash/DFlash2 cyclic K/V uses its own `CyclicKVCacheLayerView` and modulo/windo
 page ID, block table or growing reservation. The model config determines its layer count, heads and
 window.
 
-### 9.3 K4V2 exact recent-key window
+### 9.3 VQ2/K4V2 exact recent-key window
 
-For K4V2, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
+For VQ2 and K4V2, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
 window in each StateImage slot: 64 sink slots plus 1024 ring slots (the slot of position \(p\) is
 \(p<64\,?\,p:64+(p\bmod 1024)\)); each slot, KV head and K/V role has one row of rotated INT8-G64 values,
 4 FP16 group scales and a tag. The tag is an FNV-1a hash of (position, the stored code words, the scale
@@ -609,9 +606,12 @@ tiles read synchronously): measured 6-9 % faster at 32-128K visible keys, while 
 tiles are exact rows and 64-key is 3-12 % slower, hence this threshold. The decode/verify kernel instead
 lets a row's first few split CTAs process only the sink and recent tiles (the exactly read pairs), and
 the remaining split CTAs process only the pairs read from codes; each (key, query) pair is counted in
-exactly one CTA, and merge combines all splits. The grouped kernel's key tile is 32 keys: with 64, a
-16-column CTA would need 103296 B of shared memory (130 B of K code per row), above this target's 101376 B
-per-block limit, and an 8-column CTA would lose its second block per SM (13-44 % slower, measured). Codes CTAs read only keys earlier than any
+exactly one CTA, and merge combines all splits. The grouped kernel's key tile is 32 or 64 keys: 64 is
+used only for 16-column CTAs and requires one block's shared memory to fit (vq2's 16 columns fit; k4v2
+has 130 B of K code per row, and 16 columns need 103296 B, above this target's 101376 B per-block limit,
+so it is always 32). Measured, the 64-key tile is 7-11 % faster on vq2 16-column calls with ≤8K keys
+(W=16 relative to INT8 drops from 1.89x to 1.71x, B=1, 2K), but 13-44 % slower on 8-column CTAs because
+each SM fits one fewer block, so it is not used for 8 columns. Codes CTAs read only keys earlier than any
 query's window, so they run in parallel with the append as its programmatic dependent, while window
 CTAs first wait for the append to complete. The tag is self-validating, so trim, rollback, rejected
 drafts or leftover old content only fall back to codes and never read the wrong row. Calls of width at
@@ -623,26 +623,16 @@ destination state slot:
 
 - a batched view's `window` covers all slots, and `window.slots[b]` is the destination slot of compact
   row \(b\); a single-sequence view binds only that sequence's one slot;
-- `zero_slot` zeroes the tags, and `copy_slot` carries all window bytes;
-- a Host snapshot at frontier \(F\) carries only the rows a resume there can read: the 64 sinks and the 769
-  positions before \(F\) (the first query is at \(F\), or \(F-1\) in an MTP layer, whose KV trails the text's by one
-  position). `core/kv_window_image.h` names those rows as runs of bytes, at most two a plane and KV head, and copies
-  them straight between the window and the image's slabs as one batched copy (`CopyBatch`), for the Qwen3.5
-  StateImage, Qwen4's lane image and the paged cache's lane images (Mistral 5 Nano). A restore leaves the slot's
-  other rows as they were: the read rule never reaches them, and a slot is written with its own row and tag before
-  any query reads it. Gathering a layer at a time on the GPU into a staging buffer and copying that was built first
-  and removed (2026-12-21): a 27B resume's first token came 1.72 ms later at 2.7K tokens, 1.33 at 10K and 0.25 at
-  30K than with the whole window copied, as 17 small kernels and copies in turn cost more than the 6 % fewer bytes
-  saved;
+- `zero_slot` zeroes the tags, and `copy_slot` and Host snapshot/restore carry all window bytes;
 - a StateImage Fork copies the source window to the destination with `copy_fork_local` before the first
   write;
 - tree compaction moves the accepted column's slot to the chain position and recomputes the tag
   (zeroing it when the source slot is already invalid).
 
-So every window row a query can read after a prefix-cache hit is byte-identical to the row at the same
-frontier on a miss. The window per slot per layer is \(1088\times H_{kv}\times 536\) B (Qwen3.6/3.8-27B: 17 layers,
-\(H_{kv}=4\), about 39.7 MB) in the Device StateImage slot and in fork transfer work, and
-\(833\times H_{kv}\times 536\) B (about 30.4 MB) in the Host snapshot image.
+So the window restored by a prefix-cache hit is byte-identical to the window at the same frontier on a
+miss. The window per slot per layer is \(1088\times H_{kv}\times 536\) B (Qwen3.6/3.8-27B: 17 layers,
+\(H_{kv}=4\), about 39.7 MB); it occupies the Device StateImage slot and is also counted in the Host
+snapshot image and in fork transfer work.
 
 ---
 
@@ -660,7 +650,7 @@ PagedKVLayerView
 ├── head_dim
 ├── num_kv_heads
 ├── storage
-└── window               K4V2 exact window of this sequence's slot (9.3); empty otherwise
+└── window               VQ2/K4V2 exact window of this sequence's slot (9.3); empty otherwise
 ```
 
 The view contains only one layer's plane tensors and one block-table row. It contains no allocator
@@ -676,7 +666,7 @@ PagedKVBatchLayerView
 ├── block_tables         I32 [Nlogical, C]
 ├── head_dim / num_kv_heads
 ├── storage
-├── window               K4V2 window planes of every StateImage slot, window.slots I32 [B]
+├── window               VQ2/K4V2 window planes of every StateImage slot, window.slots I32 [B]
 └── table_rows[B]        separate Op input
 ```
 

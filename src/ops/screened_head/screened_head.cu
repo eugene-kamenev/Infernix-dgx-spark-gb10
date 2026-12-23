@@ -1180,54 +1180,6 @@ __global__ void __launch_bounds__(kSelectThreads) q8_rescore_kernel(Q8RescorePar
     if (lane == 0) { p.logits[static_cast<std::size_t>(column) * p.vocab_rows + row] = v; }
 }
 
-// BF16 rows: q8_row's mapping over 16-byte chunks of eight BF16 weights.
-template <int Hidden>
-__device__ __forceinline__ float bf16_row(const bf16* head, std::int64_t row, const bf16* x, int lane) {
-    const auto* w = reinterpret_cast<const uint4*>(head + row * Hidden);
-    float sum     = 0.0f;
-#pragma unroll
-    for (int i = 0; i < Hidden / 8 / 32; ++i) {
-        const int chunk = lane + 32 * i;
-        const uint4 wp  = __ldg(w + chunk);
-        const uint4 xp  = __ldcg(reinterpret_cast<const uint4*>(x + chunk * 8));
-        const bf16* wv  = reinterpret_cast<const bf16*>(&wp);
-        const bf16* xv  = reinterpret_cast<const bf16*>(&xp);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { sum = fmaf(__bfloat162float(wv[j]), __bfloat162float(xv[j]), sum); }
-    }
-    return warp_butterfly(sum);
-}
-
-// screened_head_rows' rescore: a warp per (column, entry), every entry (its row is a valid one), compact [cap, T].
-struct RowsRescoreParams {
-    const bf16* x;
-    const void* head; // q8 codes, or BF16 rows
-    const __half* scales;
-    std::int32_t padded_k;
-    std::int32_t columns;
-    std::int32_t cap;
-    const std::int32_t* entries;
-    float* logits;
-};
-
-template <int Hidden, bool Q8>
-__global__ void __launch_bounds__(kSelectThreads) rows_rescore_kernel(RowsRescoreParams p) {
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int e    = static_cast<int>(blockIdx.x) * kSelectWarps + (static_cast<int>(threadIdx.x) >> 5);
-    pdl::enter();
-    if (e >= p.columns * p.cap) { return; }
-    const int column = e / p.cap;
-    const int row    = __ldcg(p.entries + e);
-    const bf16* x    = p.x + static_cast<std::size_t>(column) * Hidden;
-    float v;
-    if constexpr (Q8) {
-        v = q8_row<Hidden>(static_cast<const std::int8_t*>(p.head), p.scales, row, p.padded_k, x, lane);
-    } else {
-        v = bf16_row<Hidden>(static_cast<const bf16*>(p.head), row, x, lane);
-    }
-    if (lane == 0) { p.logits[e] = v; }
-}
-
 struct AuditParams {
     const float* exact_logits;    // [R, T]
     const float* screened_logits; // [R, T] or compact_logits [cap, T]
@@ -1468,10 +1420,7 @@ int screen_grid(int items) {
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
             &per_sm, screen_kernel<Hidden, Tiles, NarrowRing, false, true>, kScreenThreads,
             screen_shared_bytes<Hidden, Tiles, NarrowRing>()));
-        const int wave   = std::max(sms * std::max(per_sm, 1), 1);
-        const int step   = std::max(sms, 1);
-        const int target = wave >= 170 ? wave : ((170 + step - 1) / step) * step;
-        cached_grid      = std::clamp(target, 1, kMaxGrid);
+        cached_grid = std::clamp(sms * std::max(per_sm, 1), 1, kMaxGrid);
     }
     return std::min(cached_grid, items);
 }
@@ -1645,10 +1594,7 @@ int screen_grid_gmem_x(int items) {
         CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, screen_kernel_gmem_x<Hidden, false, true>,
                                                                 kScreenThreads, screen_gmem_shared_bytes<Hidden>()));
-        const int wave   = std::max(sms * std::max(per_sm, 1), 1);
-        const int step   = std::max(sms, 1);
-        const int target = wave >= 170 ? wave : ((170 + step - 1) / step) * step;
-        cached_grid      = std::clamp(target, 1, kMaxGrid);
+        cached_grid = std::clamp(sms * std::max(per_sm, 1), 1, kMaxGrid);
     }
     return std::min(cached_grid, items);
 }
@@ -2362,66 +2308,6 @@ void screened_head_top_fp8(const Tensor& x, const Weight& fp8_head, const Weight
             static_cast<float*>(logprobs_out.data),
             n, policy.rescored, valid_rows);
         CUDA_CHECK(cudaGetLastError());
-    });
-}
-
-void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
-                        std::int32_t valid_rows, std::int32_t ranks, const ScreenedHeadPolicy& policy, Tensor& rows,
-                        Tensor& logits, Tensor& counts, WorkspaceArena& workspace, cudaStream_t stream) {
-    validate_policy(policy);
-    validate_x(x);
-    const std::int32_t hidden = x.ne[0];
-    validate_screen(screen, hidden);
-    const std::int32_t T = x.ne[1], R = screen.n, cap = policy.rescored;
-    const bool rows_bf16 = bf16_head.data != nullptr, list_only = logits.data == nullptr;
-    if (rows_bf16) {
-        require(head.qdata == nullptr && bf16_head.dtype == DType::BF16 && bf16_head.is_contiguous() &&
-                    bf16_head.ne[0] == hidden && bf16_head.ne[1] == R && bf16_head.ne[2] == 1 && aligned16(bf16_head.data),
-                "a BF16 head must be contiguous, aligned rows [R, K] (a BF16 tensor [K, R]) matching the screen");
-    } else if (!list_only) {
-        require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.n == R &&
-                    head.k == hidden && head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= hidden &&
-                    head.qhigh == nullptr && head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
-                "the head must be BF16 rows or a row-split q8_g32_fp16 [R, K] matching the screen");
-    }
-    require(valid_rows >= 1 && valid_rows <= R, "valid_rows must be in [1, R]");
-    require(ranks >= 1 && ranks <= cap, "ranks must be in [1, policy.rescored]");
-    const auto shaped = [&](const Tensor& t, DType dtype, std::int64_t elements) {
-        return t.data != nullptr && t.dtype == dtype && t.is_contiguous() && t.numel() == elements;
-    };
-    require(shaped(rows, DType::I32, static_cast<std::int64_t>(cap) * T) && rows.ne[0] == cap &&
-                (list_only || shaped(logits, DType::FP32, static_cast<std::int64_t>(cap) * T)) &&
-                shaped(counts, DType::I32, T),
-            "rows I32 and logits FP32 (or empty) [policy.rescored, T], counts I32 [T]");
-    auto scope            = workspace.scope();
-    const Scratch scratch = allocate_scratch(workspace, T, cap, hidden);
-    ScreenParams params   = screen_params(x, screen, valid_rows, scratch);
-    params.partials       = nullptr;
-    with_hidden(hidden, [&]<int Hidden>(std::integral_constant<int, Hidden>) {
-        const int grid = run_screen<Hidden, false, false>(params, stream);
-        const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
-                              .grid     = grid,
-                              .margin   = policy.margin,
-                              .ranks    = ranks,
-                              .cap      = cap,
-                              .entries  = static_cast<std::int32_t*>(rows.data),
-                              .counts   = static_cast<std::int32_t*>(counts.data),
-                              .counters = policy.counters};
-        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_list_kernel, list));
-        if (list_only) { return; }
-        const RowsRescoreParams rescore{.x        = static_cast<const bf16*>(x.data),
-                                        .head     = rows_bf16 ? bf16_head.data : head.qdata,
-                                        .scales   = rows_bf16 ? nullptr : static_cast<const __half*>(head.scales),
-                                        .padded_k = rows_bf16 ? hidden : head.padded_shape[1],
-                                        .columns  = T,
-                                        .cap      = cap,
-                                        .entries  = list.entries,
-                                        .logits   = static_cast<float*>(logits.data)};
-        const int warps = T * cap;
-        const auto kernel =
-            rows_bf16 ? rows_rescore_kernel<Hidden, false> : rows_rescore_kernel<Hidden, true>;
-        CUDA_CHECK(pdl::launch_consumer({dim3((warps + kSelectWarps - 1) / kSelectWarps), dim3(kSelectThreads), 0, stream},
-                                        kernel, rescore));
     });
 }
 

@@ -1,0 +1,33 @@
+# EXTENDED (NOT NATIVE) single session on FastQ-RHT16: 1,048,576 tokens (2^20) via rope-yarn-factor 4,
+# one lane, INT8 KV. Use this only when the native 262,144-token window is not enough; the native
+# single-session recipe is qwen3.8-fastq-262k-1lane.toml.
+# The n-gram row cache is 8 GiB here rather than the repo's 16 GiB default: this recipe reserves
+# 13.13 GiB of KV plus FastQ-RHT16's ~70 GiB of weights, so the larger cache would leave little UMA
+# for the prefill workspace and the display. Context beyond the model's native window is YaRN-extended:
+# quality there is not qualified by the artifact's acceptance policy, and the first token of a full
+# window costs several minutes. This extended run was not re-measured on FastQ-RHT16; the measured
+# 262,144-token single-stream numbers are in recipes/README.md.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
+# The repository's serving default. The bare Qwen template defaults to `xhigh`, which multiplies
+# thinking tokens (~8x) and, on a tight --default-max-tokens, can spend the whole budget before the
+# answer; pass --reasoning-effort xhigh (or low) to choose another level per launch/request.
+reasoning-effort = "medium"
+# The repository's FastQ-RHT16 default: routed experts with NVIDIA-calibrated 4-bit activations
+# (A4). It changes the output bits: validate with the quality gate for scored work.
+expert-a4-activations = true
+max-context = 1048576
+rope-yarn-factor = 4
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 8192
+host-context-mib = 4096

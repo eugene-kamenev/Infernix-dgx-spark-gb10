@@ -2,7 +2,6 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
-#include "ops/linear/nvfp4/nvfp4_format.h"
 #include <cuda_bf16.h>
 #include <cmath>
 #include <stdexcept>
@@ -38,14 +37,14 @@ inline Nvfp4A16Operands nvfp4_a16_operands(const Tensor& x, const Weight& w) {
             w.n,
             w.k,
             x.ne[1],
-            nvfp4_a16_alpha(w)};
+            1.0f / w.weight_scale_divisor};
 }
 
 inline Nvfp4A4Operands nvfp4_a4_operands(const Weight& w, Nvfp4A4Workspace x, int tokens,
                                          Nvfp4ScaleLayout layout) {
     const float alpha = x.row_scales != nullptr
-                            ? nvfp4_a16_alpha(w)
-                            : nvfp4_a4_alpha(w);
+                            ? (1.0f / w.weight_scale_divisor)
+                            : (1.0f / (w.input_scale_divisor * w.weight_scale_divisor));
     return {x.codes,
             x.scales,
             static_cast<const std::uint8_t*>(w.qdata),

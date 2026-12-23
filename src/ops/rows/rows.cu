@@ -21,33 +21,6 @@ struct SplitTargets {
     int count;
 };
 
-struct JoinSources {
-    const __nv_bfloat16* data[kMaxOutputs];
-    int begin[kMaxOutputs + 1];
-    int count;
-};
-
-__global__ void join_kernel(JoinSources sources, __nv_bfloat16* __restrict__ out, int rows, int tokens) {
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = blockIdx.y;
-    if (r >= rows || t >= tokens) { return; }
-    // The constants' indices are unrolled so the parameter arrays stay in the parameter bank rather
-    // than copying to local memory (the split kernels' fix below).
-    const __nv_bfloat16* data = sources.data[0];
-    int begin                 = sources.begin[0];
-    int width                 = sources.begin[1] - sources.begin[0];
-#pragma unroll
-    for (int j = 1; j < kMaxOutputs; ++j) {
-        if (j < sources.count && r >= sources.begin[j]) {
-            data  = sources.data[j];
-            begin = sources.begin[j];
-            width = sources.begin[j + 1] - sources.begin[j];
-        }
-    }
-    out[static_cast<std::size_t>(t) * rows + r] =
-        data[static_cast<std::size_t>(t) * width + (r - begin)];
-}
-
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("rows: ") + message); }
 }
@@ -145,24 +118,6 @@ void split_rows(const Tensor& in, std::span<Tensor* const> outs, cudaStream_t st
     }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) { throw std::runtime_error(std::string("split_rows: ") + cudaGetErrorString(error)); }
-}
-
-void join_rows(std::span<const Tensor* const> ins, Tensor& out, cudaStream_t stream) {
-    require(!ins.empty() && ins.size() <= kMaxOutputs, "join needs 1..8 inputs");
-    require(contiguous_bf16(out), "join needs a contiguous BF16 [sum rows, T] output");
-    JoinSources sources{};
-    sources.count    = static_cast<int>(ins.size());
-    sources.begin[0] = 0;
-    for (std::size_t i = 0; i < ins.size(); ++i) {
-        require(contiguous_bf16(*ins[i]) && ins[i]->ne[1] == out.ne[1],
-                "join inputs must be contiguous BF16 [r_i, T]");
-        sources.data[i]      = static_cast<const __nv_bfloat16*>(ins[i]->data);
-        sources.begin[i + 1] = sources.begin[i] + ins[i]->ne[0];
-    }
-    require(sources.begin[ins.size()] == out.ne[0], "join inputs must cover the output rows");
-    CUDA_CHECK(pdl::launch_consumer(
-        {dim3((out.ne[0] + kThreads - 1) / kThreads, out.ne[1]), dim3(kThreads), 0, stream},
-        join_kernel, sources, static_cast<__nv_bfloat16*>(out.data), out.ne[0], out.ne[1]));
 }
 
 void gather_columns(const Tensor& in, const Tensor& columns, Tensor& out, cudaStream_t stream) {

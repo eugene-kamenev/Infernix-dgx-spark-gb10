@@ -6,7 +6,6 @@
 #include "infernix/engine.h"
 #include "serve/prefix_miss.h"
 #include "serve/request.h"
-#include "serve/tool_loop_guard.h"
 #include "serve/serve_options.h"
 
 #include <algorithm>
@@ -141,8 +140,6 @@ struct PreparedRequest {
     // output-overlap figure, and its token ids, for the prefix-miss record; empty otherwise.
     std::vector<std::uint64_t> prompt_4grams;
     std::vector<infernix::TokenId> prompt_ids;
-    // The tool loop the cross-turn guard fired on (--tool-loop-guard; tool_loop_guard.h): repeats 0 when it did not.
-    ToolLoop tool_loop;
     // With idle-time prefill (HybridPrefixCacheOptions::next_turn_prefill_quiet): the request's lowered
     // text conversation, to which run() appends the reply before handing it to
     // Engine::prefill_next_turn. Unset for requests the next turn cannot follow (media, assistant

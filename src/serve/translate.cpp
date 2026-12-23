@@ -40,10 +40,7 @@ std::uint64_t random_seed() {
 }
 
 infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& request,
-                                                     const ServeOptions& server,
-                                                     std::string_view architecture) {
-    const std::int32_t top_k_limit =
-        architecture == "MuseGlimmerForConditionalGeneration" ? 64 : 20;
+                                                     const ServeOptions& server) {
     infernix::SamplingOverrides sampling = server.sampling_overrides;
     if (request.temperature) { sampling.temperature = static_cast<float>(*request.temperature); }
     if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
@@ -76,8 +73,8 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > top_k_limit)) {
-        invalid_sampling("top_k must be in [0," + std::to_string(top_k_limit) + "]", "top_k");
+    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > 20)) {
+        invalid_sampling("top_k must be in [0,20]", "top_k");
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");
@@ -461,7 +458,7 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
     }
     // The content guard is not a thinking feature: an answer can run away with or without reasoning.
     if (request.token_constraint.empty()) { options.execution.thinking.content_guard = server.content_guard; }
-    options.execution.sampling             = resolve_sampling_overrides(request.sampling, server, architecture);
+    options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                     = false;
     // Qwen's Automatic mode uses a lazy tool grammar even for loose parallel auto calls.
     // GenerationRequest classifies only request-driven constraints: Inkling's equivalent

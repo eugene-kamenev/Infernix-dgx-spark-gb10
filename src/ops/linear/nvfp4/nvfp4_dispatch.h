@@ -17,9 +17,6 @@ namespace infernix::ops::detail {
                                                                 std::int32_t min_tokens,
                                                                 std::int32_t max_tokens);
 
-[[nodiscard]] bool nvfp4_linear_column_invariant_route(std::int32_t output_rows,
-                                                       std::int32_t input_rows) noexcept;
-
 void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                     WorkspaceArena* workspace, cudaStream_t stream,
                     LinearRoutes routes = LinearRoutes::Exact);

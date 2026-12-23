@@ -8,7 +8,6 @@
 #include "ops/common/canonical_math.h"
 #include "ops/inkling2/kv_bf16p_piece.cuh"
 #include "ops/inkling2/kv_int8_piece.cuh"
-#include "ops/inkling2/kv_nvfp4_piece.cuh"
 #include "ops/kv_cache/bf16p_codec.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
@@ -33,6 +32,7 @@ __host__ __device__ constexpr KvForm key_form(KvCodec c) {
            : c == KvCodec::Fp8Row || c == KvCodec::Fp8KeyNvfp4V ? KvForm::Fp8
            : c == KvCodec::Nvfp4G16 ? KvForm::Nvfp4
            : c == KvCodec::Bf16Packed ? KvForm::Bf16p
+           : c == KvCodec::Vq2 ? KvForm::Vq2
            : c == KvCodec::Q4KeyVq2V ? KvForm::Q4
                                      : KvForm::Words;
 }
@@ -41,7 +41,7 @@ __host__ __device__ constexpr KvForm value_form(KvCodec c) {
            : c == KvCodec::Fp8Row ? KvForm::Fp8
            : c == KvCodec::Nvfp4G16 || c == KvCodec::Fp8KeyNvfp4V ? KvForm::Nvfp4
            : c == KvCodec::Bf16Packed ? KvForm::Bf16p
-           : c == KvCodec::Q4KeyVq2V ? KvForm::Vq2
+           : c == KvCodec::Vq2 || c == KvCodec::Q4KeyVq2V ? KvForm::Vq2
                                                            : KvForm::Words;
 }
 __host__ __device__ constexpr bool rotated(KvForm f) { return f == KvForm::Vq2 || f == KvForm::Q4; }
@@ -203,16 +203,9 @@ __device__ __forceinline__ uint2 kv_rotated_words(const float (&c)[4], float sca
 }
 
 // vq2 at 128: word w (coordinates 8 w ..) is lanes 2 w (its values 0-3) and 2 w + 1 (4-7); each lane of the pair scans
-// half the 512 scan positions (kKVCacheVq2EncoderTables' order) for the first nearest (strict <), the lower half
-// winning ties: the first nearest overall in the encoders' scan order. With Warps > 1 that many warps hold the same row and share
-// each half (`shared`: their finds), to the same result; warp 0 stores it.
-struct Vq2Find {
-    float distance;
-    int position;
-};
-template <int Warps = 1>
+// half the 512 patterns for the first nearest (strict <), the lower half winning ties: the first nearest overall.
 __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, std::uint8_t* codes, std::uint8_t* side,
-                                              bool value, int warp = 0, Vq2Find (*shared)[32] = nullptr) {
+                                              bool value) {
     constexpr unsigned kAll = 0xFFFFFFFFU;
     float y[4] = {x[0], x[1], x[2], x[3]};
     kv_hadamard128(y, lane, 0x1p-3F);
@@ -233,41 +226,20 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         negative |= (yo < 0.0F ? 1U : 0U) << (4 * (1 - half) + j);
     }
     const bool odd = (__popc(negative) & 1) != 0;
-    // The patterns in the encoders' scan order (DR-501): a word's parity against position p's pattern is its own xor
-    // kv_cache_vq2_position_odd(p).
-    const auto* book  = ops::g_kv_cache_vq2_encoder.magnitude;
-    const auto* signs = ops::g_kv_cache_vq2_encoder.sign;
+    const auto* book = ops::g_kv_cache_vq2_codebook_f32;
     float best       = CUDART_INF_F;
-    constexpr int kShare = kKVCacheVq2Patterns / 2 / Warps;
-    const int first_p    = half * (kKVCacheVq2Patterns / 2) + warp * kShare;
-    int best_p           = first_p;
-    // A pattern's parity against the word from its scan position (one loop: a nested block loop made a prologue
-    // instantiation spill).
-    for (int p = first_p; p < first_p + kShare; ++p) {
+    int best_p       = half * (kKVCacheVq2Patterns / 2);
+    for (int p = half * (kKVCacheVq2Patterns / 2); p < (half + 1) * (kKVCacheVq2Patterns / 2); ++p) {
         const float4 lo = __ldg(reinterpret_cast<const float4*>(book + 8 * p));
         const float4 hi = __ldg(reinterpret_cast<const float4*>(book + 8 * p) + 1);
         const float pattern[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         float norm = __fmul_rn(pattern[0], pattern[0]);
 #pragma unroll
         for (int j = 1; j < 8; ++j) { norm = __fmaf_rn(pattern[j], pattern[j], norm); }
-        const float d = kv_cache_vq2_pattern_distance(A, odd != ops::kv_cache_vq2_position_odd(p), pattern, norm);
+        const float d = kv_cache_vq2_pattern_distance(A, odd, pattern, norm);
         if (d < best) {
             best   = d;
             best_p = p;
-        }
-    }
-    if constexpr (Warps > 1) { // the warps' shares ascend, so the first of the nearest is the half's first
-        shared[warp][lane] = {best, best_p};
-        __syncthreads();
-        best   = shared[0][lane].distance;
-        best_p = shared[0][lane].position;
-#pragma unroll
-        for (int w = 1; w < Warps; ++w) {
-            const Vq2Find find = shared[w][lane];
-            if (find.distance < best) {
-                best   = find.distance;
-                best_p = find.position;
-            }
         }
     }
     const float other_best = __shfl_xor_sync(kAll, best, 1);
@@ -282,16 +254,15 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         const float4 hi = __ldg(reinterpret_cast<const float4*>(book + 8 * p) + 1);
         const float pattern[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         int levels[8];
-        code = kv_cache_vq2_word_code(A, negative, ops::g_kv_cache_vq2_encoder.pattern[p], pattern, __ldg(signs + p),
-                                      levels);
+        code = kv_cache_vq2_word_code(A, negative, p, pattern, levels);
 #pragma unroll
         for (int j = 0; j < 4; ++j) { c[j] = static_cast<float>(levels[4 * half + j]); }
     }
     // A zero row: code 0 (pattern 0, every sign positive) and S = 0, so its words are +0 as the decoder's.
     const float dot = kv_row_dot(y, c);
     const __half s  = __float2half_rn(sigma > 0.0F && dot > 0.0F ? __fdiv_rn(sum_sq, dot) : 0.0F);
-    if (half == 0 && warp == 0) { reinterpret_cast<std::uint16_t*>(codes)[lane >> 1] = static_cast<std::uint16_t>(code); }
-    if (lane == 0 && warp == 0) { *reinterpret_cast<std::uint16_t*>(side) = __half_as_ushort(s); }
+    if (half == 0) { reinterpret_cast<std::uint16_t*>(codes)[lane >> 1] = static_cast<std::uint16_t>(code); }
+    if (lane == 0) { *reinterpret_cast<std::uint16_t*>(side) = __half_as_ushort(s); }
     return kv_rotated_words(c, __half2float(s), value);
 }
 
@@ -430,12 +401,13 @@ __device__ __forceinline__ void kv_decode16(KvForm form, const std::uint8_t* cod
             out[i]         = kv_word(v0 * scale, value) | (kv_word(v1 * scale, value) << 16);
         }
     } else if (form == KvForm::Nvfp4) {
-        if (value) {
-            kv_decode16_nvfp4<true>(codes + 8 * c, side[c], lo, hi);
-        } else {
-            kv_decode16_nvfp4<false>(codes + 8 * c, side[c], lo, hi);
+        const uint2 raw   = *reinterpret_cast<const uint2*>(codes + 8 * c);
+        const float scale = ops::detail::decode_nvfp4_e4m3(side[c]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 p = ops::detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((i < 4 ? raw.x : raw.y) >> (8 * (i & 3))));
+            out[i]         = kv_word(p.x * scale, value) | (kv_word(p.y * scale, value) << 16);
         }
-        return;
     } else {
         const uint4 raw         = *reinterpret_cast<const uint4*>(codes + 16 * c);
         const std::uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};

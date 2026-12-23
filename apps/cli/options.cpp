@@ -65,6 +65,7 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
+    if (text == "vq2") { return KvCacheStorage::Vq2; }
     if (text == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
 }
@@ -189,8 +190,8 @@ std::string usage_text(const char* argv0) {
            " <model.infernix> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|k4v2] [--logits-dtype fp32|bf16]\n"
-           "       [--spec mtp|dflash|dflash2|dspine|auto --draft-tokens "
+           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2] [--logits-dtype fp32|bf16]\n"
+           "       [--spec mtp|dflash|dflash2|auto --draft-tokens "
            "N|auto]\n"
            "       [--draft-model FILE]\n"
            "       [--lm-head-draft] [--spec-min-p P] [--draft-tree-nodes auto|N] [--draft-tree-paths N]\n"
@@ -326,26 +327,24 @@ std::string usage_text(const char* argv0) {
            "                           always keep it in host memory)\n"
            "\n"
            "SPECULATIVE DECODING (off by default)\n"
-           "  --spec mtp|dflash|dflash2|dspine|auto\n"
+           "  --spec mtp|dflash|dflash2|auto\n"
            "                           speculative backend. auto (with --draft-tokens auto):\n"
            "                           the drafter measured fastest for the artifact:\n"
-           "                           Qwen3.8-Flash-Next dflash2/dspine with --draft-model,\n"
-           "                           else mtp; offloaded-expert Qwen3.5 (122B) mtp; other\n"
-           "                           Qwen3.5/3.6 dflash2, then mtp, then dflash, as bundled.\n"
-           "                           dspine: Qwen4-35B-A3B DSpine2 drafter artifact named by\n"
-           "                           --draft-model\n"
+           "                           Qwen3.8-Flash-Next dflash2 with --draft-model, else\n"
+           "                           mtp; offloaded-expert Qwen3.5 (122B) mtp; other\n"
+           "                           Qwen3.5/3.6 dflash2, then mtp, then dflash, as bundled\n"
            "  --draft-tokens N|auto    drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
-           "                           dflash/dflash2/dspine 1-15 (Qwen4Exp dflash2/dspine 1-7)\n"
+           "                           dflash/dflash2 1-15 (Qwen3.8-Flash-Next dflash2 1-7)\n"
            "                             N     every round drafts and verifies N\n"
            "                             auto  mtp: each round picks 0-7 from recent\n"
-           "                                   acceptance; dflash/dflash2/dspine: each round\n"
-           "                                   drafts its whole block (Qwen3.5/3.6 15,\n"
-           "                                   Qwen4Exp 7) and verifies as many as the drafts'\n"
+           "                                   acceptance; dflash/dflash2: each round drafts\n"
+           "                                   its whole block (Qwen3.5/3.6 15, Flash-Next 7)\n"
+           "                                   and verifies as many as the drafts'\n"
            "                                   probabilities favour (Qwen3.5/3.6: where\n"
            "                                   qualified, else the fastest fixed length)\n"
-           "  --draft-model FILE       Qwen4Exp dflash2/dspine (or auto): the DFlash2 or\n"
-           "                           DSpine2 drafter companion artifact (Qwen3.5/3.6\n"
-           "                           artifacts bundle theirs)\n"
+           "  --draft-model FILE       Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
+           "                           drafter's companion artifact (Qwen3.5/3.6 artifacts\n"
+           "                           bundle theirs)\n"
            "  --lm-head-draft          use the optimized proposal head: validated\n"
            "                           +9.540% decode on Qwen3.8-Flash-Next\n"
            "                           artifacts carrying a proposal head, with\n"
@@ -365,14 +364,8 @@ std::string usage_text(const char* argv0) {
            "                           support keep single drafts (with a warning).\n"
            "                           N: a fixed tree of N tokens, draft tokens + 2 to 32 (a\n"
            "                           single draft is draft tokens + 1; 16 suits\n"
-           "                           --draft-tokens 7). Seeded runs repeat exactly only with N.\n"
-           "                           Flash-Next, Qwen4-35B-A3B and Inkling 2: one-request\n"
-           "                           rounds only (auto: the most the branches hold; Inkling 2\n"
-           "                           16); measured no faster than single drafts on\n"
-           "                           Qwen4-35B-A3B and Inkling 2. Muse Glimmer 1.5 always\n"
-           "                           verifies trees with --draft-tokens auto: N, a multiple\n"
-           "                           of 4 in 8-64 (default 64), only bounds them\n"
-           "  --draft-tree-paths N     most branches per tree (2-8, default 8; not Muse)\n"
+           "                           --draft-tokens 7). Seeded runs repeat exactly only with N\n"
+           "  --draft-tree-paths N     most branches per tree (2-8, default 8)\n"
            "  --no-cuda-graph          disable CUDA-graph decode rounds\n"
            "\n"
            "SAMPLING\n"
@@ -655,9 +648,7 @@ Options parse_options(int argc, char** argv) {
             options.sampling.top_p = parse_float(value(arg), "top-p", 0.0F, 1.0F);
         } else if (arg == "--top-k") {
             const std::uint32_t top_k = parse_u32(value(arg), "top-k", true);
-            // The Engine enforces the model's resolved limit (20, or 64 for Muse Glimmer 1.5);
-            // the CLI accepts both so Muse's default top_k=64 is not rejected before the model.
-            if (top_k > 64) { throw std::invalid_argument("--top-k must be in [0,64]"); }
+            if (top_k > 20) { throw std::invalid_argument("--top-k must be in [0,20]"); }
             options.sampling.top_k = static_cast<std::int32_t>(top_k);
         } else if (arg == "--min-p") {
             options.sampling.min_p = parse_float(value(arg), "min-p", 0.0F, 1.0F);

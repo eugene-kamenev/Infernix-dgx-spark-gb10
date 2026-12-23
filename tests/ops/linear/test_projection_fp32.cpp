@@ -541,7 +541,6 @@ INFERNIX_OP_TEST(projection_fp32) {
         quantized_case(infernix::QType::Q8_G32_FP16, 33, 3072, 59, false); // all twelve preload slots
         quantized_case(infernix::QType::Q8_G32_FP16, 1000, 2560, 17, false);
         quantized_case(infernix::QType::Q8_G32_FP16, 248320, 2560, 19, true); // the 8-bit lm_head, sampled rows
-        quantized_case(infernix::QType::Q8_G32_FP16, 248320, 2048, 31, true); // Qwen4's K 2,048 head, sampled rows
         quantized_case(infernix::QType::Q4_G64_FP16, 1000, 2560, 23, false);
         quantized_case(infernix::QType::Q4_G64_FP16, 131072, 2560, 29, true); // the proposal head, sampled rows
     } catch (const std::exception& e) {

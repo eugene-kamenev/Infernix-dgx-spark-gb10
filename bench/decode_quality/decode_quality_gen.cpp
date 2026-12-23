@@ -2,13 +2,11 @@
 // corpus, written as token ids, through the production decode path: DFlash2 with 7 drafts and the
 // optimized proposal head, INT8 KV, CUDA Graph decode (`dflash`: the artifact's DFlash drafter
 // instead, the Qwen3.6-35B-A3B's; `auto` with either: --draft-tokens auto, `drafts=N` its ceiling,
-// else the Engine's); with `dspark`, Inkling 2's bundled DSpark drafter; with
-// `mtp`, Qwen3.8-Flash-Next's: its MTP
+// else the Engine's); with `mtp`, Qwen3.8-Flash-Next's: its MTP
 // drafter with 4 drafts and the optimized proposal head; with `plain`, no speculation (one token per
 // round, the single-column decode kernels). Fast paths run as in infernix-serve; `reproducible`
 // runs the reproducible route (EngineOptions::fast_paths off), `a8` the 8-bit activation route
-// (--a8-activations), `expert-a4` the 4-bit expert activation route (--expert-a4-activations),
-// `chunk=N` the prefill chunk, and `path=NAME` also runs that fast
+// (--a8-activations), and `path=NAME` also runs that fast
 // path whether or not it is qualified (qualification). Qwen3.8-Flash-Next's DFlash2 drafter is a companion artifact:
 // `draft-model=FILE` selects it (`drafts=N`, 1-7, its draft count, also MTP's; `auto` its per-round length;
 // `full-head` drafts with the text head instead of the proposal head). `concurrency=N` (1-8) keeps N
@@ -29,8 +27,8 @@
 //
 // Usage: infernix_decode_quality_gen <artifact> <corpus.txt> <out.txt> <segments> <prompt_tokens>
 //                                  <new_tokens> [ngram | ngram=N] [min-match=M] [tree=auto|N] [prompts]
-//                                  [concurrency=N] [mtp [auto] [min-p=P]] [dflash [auto]] [dspark [auto]]
-//                                  [plain] [reproducible] [a8] [expert-a4] [chunk=N] [path=NAME]...
+//                                  [concurrency=N] [mtp [auto] [min-p=P]] [dflash [auto]] [plain] [reproducible]
+//                                  [a8] [path=NAME]...
 //                                  [draft-model=FILE [drafts=N] [auto] [full-head]] (Qwen3.8-Flash-Next DFlash2)
 //                                  [temperature=T] [logits=fp32|bf16] (the head's logits; bf16 for comparisons)
 //                                  [ngram-volume=FILE] (Qwen3.8-Flash-Next; default <artifact>.ngram)
@@ -58,20 +56,17 @@
 int main(int argc, char** argv) {
     if (argc < 7) {
         std::cerr << "usage: infernix_decode_quality_gen <artifact> <corpus.txt> <out.txt> <segments> "
-                     "<prompt_tokens> <new_tokens> [ngram] [mtp [auto] [min-p=P]] [dspark [auto]] [plain] "
-                     "[reproducible] [a8] [expert-a4] [chunk=N] [path=NAME]... "
-                     "[kv=bf16|int8|fp8|nvfp4|k8v4|k4v2] [logits=fp32|bf16]\n";
+                     "<prompt_tokens> <new_tokens> [ngram] [mtp [auto] [min-p=P]] [plain] [reproducible] [a8] [path=NAME]... "
+                     "[kv=bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2] [logits=fp32|bf16]\n";
         return 2;
     }
     try {
         const auto segments      = static_cast<std::uint32_t>(std::stoul(argv[4]));
         const auto prompt_tokens = static_cast<std::uint32_t>(std::stoul(argv[5]));
         const auto new_tokens    = static_cast<std::uint32_t>(std::stoul(argv[6]));
-        bool ngram = false, mtp = false, dflash = false, dspark = false, plain = false, reproducible = false,
-             draft_auto = false, full_head = false, tree_auto = false, prompt_records = false, ngram_auto = false,
-             a8 = false, expert_a4 = false;
+        bool ngram = false, mtp = false, dflash = false, plain = false, reproducible = false, draft_auto = false,
+             full_head = false, tree_auto = false, prompt_records = false, ngram_auto = false, a8 = false;
         std::uint32_t ngram_drafts = 15, ngram_min_match = 12, tree_nodes = 0;
-        std::uint32_t prefill_chunk = 4096;
         std::vector<std::string> paths;
         std::string ngram_volume, route_trace, draft_model;
         std::uint32_t drafts = 7;
@@ -103,8 +98,6 @@ int main(int argc, char** argv) {
                 mtp = true;
             } else if (flag == "dflash") {
                 dflash = true;
-            } else if (flag == "dspark") {
-                dspark = true;
             } else if (flag == "auto") {
                 draft_auto = true;
             } else if (flag.starts_with("min-p=")) {
@@ -115,10 +108,6 @@ int main(int argc, char** argv) {
                 reproducible = true;
             } else if (flag == "a8") {
                 a8 = true;
-            } else if (flag == "expert-a4") {
-                expert_a4 = true;
-            } else if (flag.starts_with("chunk=")) {
-                prefill_chunk = static_cast<std::uint32_t>(std::stoul(flag.substr(6)));
             } else if (flag.starts_with("ngram-volume=")) {
                 ngram_volume = flag.substr(13);
             } else if (flag.starts_with("route-trace=")) {
@@ -154,6 +143,8 @@ int main(int argc, char** argv) {
                     kv = infernix::KvCacheStorage::Nvfp4Group16;
                 } else if (name == "k8v4") {
                     kv = infernix::KvCacheStorage::Fp8KeyNvfp4Value;
+                } else if (name == "vq2") {
+                    kv = infernix::KvCacheStorage::Vq2;
                 } else if (name == "k4v2") {
                     kv = infernix::KvCacheStorage::Q4KeyVq2Value;
                 } else {
@@ -162,8 +153,8 @@ int main(int argc, char** argv) {
                 }
             } else {
                 std::cerr << "unknown option " << flag
-                          << " (ngram, ngram=N, min-match=M, tree=auto|N, prompts, mtp, dflash, dspark, auto, min-p=P, "
-                             "plain, reproducible, a8, expert-a4, chunk=N, path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
+                          << " (ngram, ngram=N, min-match=M, tree=auto|N, prompts, mtp, dflash, auto, min-p=P, "
+                             "plain, reproducible, a8, path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
                              "ngram-volume=FILE, route-trace=FILE, kv=NAME, logits=fp32|bf16)\n";
                 return 2;
             }
@@ -172,16 +163,16 @@ int main(int argc, char** argv) {
             std::cerr << "segments, prompt_tokens and new_tokens must be positive\n";
             return 2;
         }
-        if (plain && (mtp || dflash || dspark || ngram)) {
-            std::cerr << "plain decoding drafts nothing (no mtp, dflash, dspark or ngram)\n";
+        if (plain && (mtp || dflash || ngram)) {
+            std::cerr << "plain decoding drafts nothing (no mtp, dflash or ngram)\n";
             return 2;
         }
-        if (static_cast<int>(mtp) + static_cast<int>(dflash) + static_cast<int>(dspark) > 1) {
-            std::cerr << "mtp, dflash and dspark are drafters: choose one\n";
+        if (mtp && dflash) {
+            std::cerr << "mtp and dflash are two drafters: choose one\n";
             return 2;
         }
-        if ((a8 || expert_a4) && reproducible) {
-            std::cerr << "a8/expert-a4 are approximate: the reproducible route refuses them\n";
+        if (a8 && reproducible) {
+            std::cerr << "a8 (--a8-activations) is approximate: the reproducible route refuses it\n";
             return 2;
         }
 
@@ -200,14 +191,13 @@ int main(int argc, char** argv) {
         }
 #endif
         options.max_concurrency                   = concurrency;
-        options.prefill_chunk                     = prefill_chunk;
+        options.prefill_chunk                     = 4096;
         options.speculative.backend      = dflash ? infernix::SpeculativeBackend::DFlash
                                                   : infernix::SpeculativeBackend::DFlash2;
         // `auto` without `drafts=N` leaves the ceiling to the Engine (the drafter's whole block).
         options.speculative.draft_tokens = draft_auto && !drafts_set && !mtp ? 0U : drafts;
         options.speculative.proposal_head         = full_head ? infernix::ProposalHead::Full : infernix::ProposalHead::Optimized;
 #if !defined(INFERNIX_DECODE_QUALITY_NINFER)
-        if (dspark) { options.speculative.backend = infernix::SpeculativeBackend::DSpark; }
         // Qwen3.8-Flash-Next's DFlash2 companion artifact (--draft-model) and --draft-tokens auto.
         options.speculative.draft_model       = draft_model;
         options.speculative.draft_tokens_auto = !mtp && draft_auto;
@@ -257,12 +247,11 @@ int main(int argc, char** argv) {
         }
         if (plain) { options.speculative = {}; }
 #if defined(INFERNIX_DECODE_QUALITY_NINFER)
-        if (reproducible || a8 || expert_a4 || dspark || !paths.empty() || !route_trace.empty()) {
+        if (reproducible || a8 || !paths.empty() || !route_trace.empty()) {
             std::cerr << "fast-path and route-trace options are not available in NInfer\n";
             return 2;
         }
 #else
-        if (expert_a4) { options.expert_a4_activations = true; }
         // Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): the per-round expert routes for
         // tools/expert_cache_replay (host_tier.py, replay.py).
         options.route_trace_path = route_trace;

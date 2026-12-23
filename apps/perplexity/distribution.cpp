@@ -156,12 +156,8 @@ ReferenceWindow ReferenceReader::next() {
 
 std::optional<ReferenceWindow> ReferenceReader::try_next() {
     ReferenceWindow window;
-    if (ended_) { return std::nullopt; }
     window.stream_index = read_pod<std::uint32_t>(in_, path_);
-    if (window.stream_index == kEndMarker) {
-        verify_end();
-        return std::nullopt;
-    }
+    if (window.stream_index == kEndMarker) { return std::nullopt; }
     window.target_begin = read_pod<std::uint64_t>(in_, path_);
     window.target_end   = read_pod<std::uint64_t>(in_, path_);
     window.input_hash   = read_pod<std::uint64_t>(in_, path_);
@@ -176,21 +172,11 @@ std::optional<ReferenceWindow> ReferenceReader::try_next() {
     return window;
 }
 
-void ReferenceReader::verify_end() {
-    if (in_.peek() != std::ifstream::traits_type::eof()) {
-        throw std::runtime_error("top-token reference has bytes after its end marker: " + path_.string());
-    }
-    if (in_.bad()) { throw std::runtime_error("cannot read top-token reference: " + path_.string()); }
-    ended_ = true;
-}
-
 void ReferenceReader::finish() {
-    if (ended_) { return; }
     if (read_pod<std::uint32_t>(in_, path_) != kEndMarker) {
         throw std::runtime_error("top-token reference has more windows than this run: " +
                                  path_.string());
     }
-    verify_end();
 }
 
 PositionDivergence position_divergence(std::span<const float> reference_logprobs,
@@ -199,22 +185,14 @@ PositionDivergence position_divergence(std::span<const float> reference_logprobs
     if (reference_logprobs.empty() || reference_logprobs.size() != evaluated_logprobs.size()) {
         throw std::logic_error("divergence needs one evaluated log-probability per top token");
     }
-    if (!is_valid_logprob(reference_target)) {
-        throw std::runtime_error("divergence received an invalid reference target log-probability " +
-                                 std::to_string(reference_target));
-    }
-    if (!is_valid_logprob(evaluated_target)) {
-        throw std::runtime_error("divergence received an invalid evaluated target log-probability " +
-                                 std::to_string(evaluated_target));
-    }
     double kl             = 0.0;
     double reference_mass = 0.0;
     double evaluated_mass = 0.0;
     for (std::size_t index = 0; index < reference_logprobs.size(); ++index) {
         const double reference = reference_logprobs[index];
         const double evaluated = evaluated_logprobs[index];
-        if (!is_valid_logprob(reference) || !is_valid_logprob(evaluated)) {
-            throw std::runtime_error("divergence received an invalid log-probability");
+        if (!std::isfinite(reference) || !std::isfinite(evaluated)) {
+            throw std::runtime_error("divergence received a non-finite log-probability");
         }
         const double probability = std::exp(reference);
         kl += probability * (reference - evaluated);

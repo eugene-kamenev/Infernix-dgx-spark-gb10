@@ -1,0 +1,31 @@
+# Experiment: Swift-Qwen4-35B-A3B NVFP4A16 FastQ-RHT16 + DFlash2-IncoAI long-context drafter (1M, 1 lane).
+# Artifact: AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6 converted with qwen4_35b_a3b_nvfp4a16_fastq_rht16.
+# Download: hf download agostino-code/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix \
+#             --local-dir models/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix
+reasoning-effort = "high"
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0.0
+presence-penalty = 0.0
+a8-activations = true
+dry-multiplier = 0.8
+dry-allowed-length = 3
+dry-penalty-last-n = 64
+content-guard = "stop"
+vision = true
+max-context = 1048576
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 4096
+default-max-tokens = 65536
+spec = "dflash2"
+draft-model = "models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "ram"
+host-context-mib = 4096

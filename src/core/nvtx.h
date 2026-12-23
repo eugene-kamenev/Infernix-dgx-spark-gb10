@@ -95,8 +95,6 @@ enum class Name : std::size_t {
     ResidencyAfterRound,
     TierBeginRound,
     TierUses,
-    MuseLayer,
-    MuseMlp,
     Count,
 };
 
@@ -225,8 +223,6 @@ enum class Name : std::size_t {
         "residency.after_round",
         "tier.begin_round",
         "tier.uses",
-        "muse.layer",
-        "muse.mlp",
     });
     static_assert(names.size() == static_cast<std::size_t>(Name::Count));
     static const auto handles = [] {

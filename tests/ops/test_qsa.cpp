@@ -882,7 +882,7 @@ std::vector<std::vector<char>> attended_tokens(int r, int width, int start, cons
     return attended;
 }
 
-// ------------------------------------------------------------- the vector-quantized storage (k4v2)
+// ------------------------------------------------------------- vector-quantized storages (vq2, k4v2)
 
 // The exact window's slot tag (ops/kv_cache/kv_window.cuh): FNV-1a over the row's code words and its
 // FP16 scale bits, finalized and forced odd.
@@ -907,7 +907,7 @@ int window_slot(int position) {
 }
 
 // Coordinate i of a stored code row, as the signed integer the codec multiplies by the row scale:
-// Q4 for keys (128 bytes of nibbles), VQ2 for values (64 bytes, 16-bit word codes: pattern, seven signs, even parity).
+// VQ2 (64 bytes, 16-bit word codes: pattern, seven signs, even parity) or Q4 (128 bytes of nibbles).
 int vq_code(const std::uint8_t* row, bool q4, int i) {
     if (q4) {
         static constexpr int kLevels[8] = {4, 12, 21, 30, 40, 52, 66, 87};
@@ -1063,7 +1063,7 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
     const auto wvs_after = download<std::uint16_t>(dwvs, wvs.size());
     const auto wt_after  = download<std::int32_t>(dwtags, wtags.size());
 
-    const std::string tag = std::string("qsa_attention k4v2 ") + c.name;
+    const std::string tag = std::string("qsa_attention ") + (q4 ? "k4v2 " : "vq2 ") + c.name;
     std::vector<double> ref(got.size());
     for (int r = 0; r < rows; ++r) {
         const int start = c.starts[r], keys = start + width;
@@ -1210,7 +1210,7 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
     synchronize("attention");
     const auto got = t::from_device_bf16(dout, static_cast<std::size_t>(kD) * kHeads * columns);
     const std::string tag = std::string("qsa_attention ") + storage_name(storage) + " " + c.name;
-    const bool is_vq      = storage == KvCacheStorage::Q4KeyVq2Value;
+    const bool is_vq      = storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
     // The prompt kernel's alternate variant: VQ storages keep identical reduction bits between
     // Stages=1 and Stages=2; SplitD changes FP32 reduction order and is qualified directly against the
     // FP64 oracle below alongside the default variant.
@@ -1506,7 +1506,7 @@ void test_prompt_variants(KvCacheStorage storage, int start, std::uint32_t seed)
     const std::string tag = std::string("qsa_attention ") + storage_name(storage) + " prompt W=4096 from " +
                             std::to_string(start);
     expect(finite_c && finite_s, tag + ": finite output");
-    if (storage == KvCacheStorage::Q4KeyVq2Value) {
+    if (storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value) {
         std::size_t first_difference = elements;
         for (std::size_t i = 0; i < elements && first_difference == elements; ++i) {
             if (combined[i] != split[i]) { first_difference = i; }
@@ -2195,8 +2195,9 @@ void run_index_part() {
     g_index_geometry.original_positions = 262144;
     for (const int columns : {1, 64}) { test_index_query(columns, 300U + columns, 1048575); }
     g_index_geometry = kGeometry;
-    expect(!ops::qsa_prepare_supports(KvCacheStorage::Q4KeyVq2Value),
-           "qsa_prepare: k4v2 keeps the composed prepare");
+    expect(!ops::qsa_prepare_supports(KvCacheStorage::Vq2) &&
+               !ops::qsa_prepare_supports(KvCacheStorage::Q4KeyVq2Value),
+           "qsa_prepare: the vector-quantized storages keep the composed prepare");
     g_index_geometry.yarn_factor        = 4.0F;
     g_index_geometry.original_positions = 4096;
     test_prepare(KvCacheStorage::Int8Group64, 601);
@@ -2802,14 +2803,14 @@ void run_vq_part(KvCacheStorage storage) {
 INFERNIX_OP_TEST(qsa) {
     // --part selects one independent part, so CTest runs them concurrently: `index` (index queries,
     // pooled keys, the YaRN prepare), one KV storage (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`:
-    // attention and the fused prepare) or the vector-quantized storage (`k4v2`). Each case
+    // attention and the fused prepare) or one vector-quantized storage (`vq2`, `k4v2`). Each case
     // keeps its seed, so the parts together run exactly the cases of one unsharded invocation.
     std::string part = "all";
     if (argc == 3 && std::string(argv[1]) == "--part") {
         part = argv[2];
     } else if (argc != 1) {
         std::fprintf(stderr,
-                     "usage: infernix_qsa_test [--part index|bf16|int8|fp8|nvfp4|k8v4|k4v2]\n");
+                     "usage: infernix_qsa_test [--part index|bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2]\n");
         return 2;
     }
     const std::array<std::pair<const char*, KvCacheStorage>, 5> scalar_storages{{
@@ -2819,7 +2820,7 @@ INFERNIX_OP_TEST(qsa) {
         {"nvfp4", KvCacheStorage::Nvfp4Group16},
         {"k8v4", KvCacheStorage::Fp8KeyNvfp4Value},
     }};
-    const bool known = part == "all" || part == "index" || part == "k4v2" ||
+    const bool known = part == "all" || part == "index" || part == "vq2" || part == "k4v2" ||
                        std::any_of(scalar_storages.begin(), scalar_storages.end(),
                                    [&](const auto& entry) { return part == entry.first; });
     if (!known) {
@@ -2838,6 +2839,7 @@ INFERNIX_OP_TEST(qsa) {
             if (selected(name)) { run_storage_part(storage, prepare_seed); }
             prepare_seed += 10;
         }
+        if (selected("vq2")) { run_vq_part(KvCacheStorage::Vq2); }
         if (selected("k4v2")) { run_vq_part(KvCacheStorage::Q4KeyVq2Value); }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

@@ -6,15 +6,6 @@
 
 namespace infernix {
 
-std::byte* host_device_address(const std::byte* host) noexcept {
-    cudaPointerAttributes attributes{};
-    if (cudaPointerGetAttributes(&attributes, host) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    return attributes.type == cudaMemoryTypeHost ? static_cast<std::byte*>(attributes.devicePointer) : nullptr;
-}
-
 bool CopyBatch::pending(const void* destination, std::size_t bytes) const {
     if (bytes == 0) { return false; }
     const auto begin = reinterpret_cast<std::uintptr_t>(destination), end = begin + bytes;
@@ -27,7 +18,7 @@ bool CopyBatch::pending(const void* destination, std::size_t bytes) const {
 void CopyBatch::add(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) { return; }
     const auto begin = reinterpret_cast<std::uintptr_t>(destination), end = begin + bytes;
-    if (!distinct_ && pending(destination, bytes)) { flush(); }
+    if (pending(destination, bytes)) { flush(); }
     destinations_.push_back(destination);
     sources_.push_back(source);
     sizes_.push_back(bytes);
@@ -41,7 +32,6 @@ void CopyBatch::flush() {
     std::size_t first         = 0;
     CUDA_CHECK(cudaMemcpyBatchAsync(destinations_.data(), sources_.data(), sizes_.data(), sizes_.size(), &attributes,
                                     &first, 1, stream_));
-    ++calls_;
     destinations_.clear();
     sources_.clear();
     sizes_.clear();

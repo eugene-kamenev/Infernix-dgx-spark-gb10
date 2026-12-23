@@ -363,15 +363,6 @@ quantize_nvfp4_terms_k16_packed(const uint4 packed0, const uint4 packed1, float 
     for (int pair = 0; pair < 8; ++pair) { values[pair] = bf16x2_bits_to_float2(represented[pair]); }
     if constexpr (Rht16) { rht16_inplace(values); }
 
-    // The reciprocal quotient's scale and codes must be bit-identical to quantize_nvfp4_k16:
-    // that encoder computes max over the unscaled values, then input_scale * max as the scale,
-    // and multiplies each value by input_scale * (1 / scale). The generic term loop below
-    // multiplies by the divisor first and would round differently.
-    if constexpr (Terms == 1 && Reciprocal) {
-        terms[0] = quantize_nvfp4_k16_packed<true, Rht16>(packed0, packed1, input_scale_divisor);
-        return;
-    }
-
     float2 remainder[8];
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {
@@ -435,54 +426,6 @@ __device__ __forceinline__ void quantize_nvfp4_terms_k16(const __nv_bfloat16* so
     const uint4 packed1 = load_vec<uint4>(source + 8);
     quantize_nvfp4_terms_k16_packed<Terms, Reciprocal, Rht16>(packed0, packed1,
                                                                input_scale_divisor, terms);
-}
-
-// The A4 residual profile over a group's represented BF16 words (nvfp4_column_terms.cuh): one
-// K16 group as a sum of NVFP4 terms, each term encoding what the earlier ones left.
-template <int Terms>
-__device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (&represented)[8],
-                                                           float input_scale_divisor,
-                                                           Nvfp4QuantizedK16 (&terms)[Terms]) {
-    float2 remainder[8];
-#pragma unroll
-    for (int pair = 0; pair < 8; ++pair) {
-        const float2 value = bf16x2_bits_to_float2(represented[pair]);
-        remainder[pair]    = make_float2(__fmul_rn(value.x, input_scale_divisor),
-                                         __fmul_rn(value.y, input_scale_divisor));
-    }
-#pragma unroll
-    for (int term = 0; term < Terms; ++term) {
-        float max_abs = 0.0F;
-#pragma unroll
-        for (int pair = 0; pair < 8; ++pair) {
-            max_abs = fmaxf(max_abs, fabsf(remainder[pair].x));
-            max_abs = fmaxf(max_abs, fabsf(remainder[pair].y));
-        }
-        Nvfp4QuantizedK16 quantized{};
-        quantized.scale =
-            __nv_cvt_float_to_fp8(__fdiv_rn(max_abs, 6.0F), __NV_SATFINITE, __NV_E4M3);
-        terms[term] = quantized;
-        if (quantized.scale == 0) { continue; }
-        const float scale = decode_nvfp4_e4m3(quantized.scale);
-        float2 quotients[8];
-#pragma unroll
-        for (int pair = 0; pair < 8; ++pair) {
-            quotients[pair] = make_float2(__fdiv_rn(remainder[pair].x, scale),
-                                          __fdiv_rn(remainder[pair].y, scale));
-        }
-        pack_nvfp4_e2m1x16(quotients, terms[term].codes_lo, terms[term].codes_hi);
-        if (term + 1 == Terms) { break; }
-        // Code * scale is exact in FP32 (two and four significant bits), so each remainder rounds
-        // once, in the subtraction.
-#pragma unroll
-        for (int pair = 0; pair < 8; ++pair) {
-            const std::uint32_t word = pair < 4 ? terms[term].codes_lo : terms[term].codes_hi;
-            const float2 code =
-                decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(word >> (8 * (pair & 3))));
-            remainder[pair].x = __fsub_rn(remainder[pair].x, __fmul_rn(code.x, scale));
-            remainder[pair].y = __fsub_rn(remainder[pair].y, __fmul_rn(code.y, scale));
-        }
-    }
 }
 
 } // namespace infernix::ops::detail

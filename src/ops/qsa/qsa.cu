@@ -557,11 +557,11 @@ struct KVTile<KvCacheStorage::Fp8KeyNvfp4Value, Stages> : StagePlanes<kHeadDim, 
     }
 };
 
-// The vector-quantized storage (k4v2; ops/kv_cache/q4_lloyd_codec.cuh, vq2_codec.cuh): every tile
+// Vector-quantized storages (vq2, k4v2; ops/kv_cache/vq2_codec.cuh, q4_lloyd_codec.cuh): every tile
 // token's K and V become INT8-G64 rows of the rotated vectors in the INT8 tile's planes, so scores and
 // values then read exactly like INT8. A row is its exact window row (a window slot whose tag matches
 // the stored codes, or the call's staged row) when the query reads the key exactly
-// (vq_exact_key), and its codes decoded otherwise: level c (K) or codebook entry c (V) with the
+// (vq_exact_key), and its codes decoded otherwise: codebook entry c (VQ2) or level c (Q4) with the
 // row scale S as all four group scales, S * c exactly. Behind the INT8 planes each stage holds the
 // paged code rows, their FP16 row scales, the window tags and one keep flag per row.
 enum class VqKey : unsigned char { Vq2, Q4 };
@@ -612,6 +612,8 @@ struct VqTile {
 };
 
 template <int Stages>
+struct KVTile<KvCacheStorage::Vq2, Stages> : VqTile<VqKey::Vq2> {};
+template <int Stages>
 struct KVTile<KvCacheStorage::Q4KeyVq2Value, Stages> : VqTile<VqKey::Q4> {};
 
 // Copies one scale row of `Bytes` (2: a plain load, which cp.async cannot do; 8 or 16: cp.async).
@@ -660,7 +662,8 @@ constexpr int kAttentionWarps   = kAttentionThreads / 32;
 // serially in token order) and the in-order value fold, under the fixed split partition.
 template <KvCacheStorage Storage, int Group, bool Exact, int Stages>
 __global__ void __launch_bounds__(kAttentionThreads,
-                                  (AttentionShared<Storage, Group, Stages>::kBytes <= 50176)
+                                  (AttentionShared<Storage, Group, Stages>::kBytes <= 50176 &&
+                                   Storage != KvCacheStorage::Vq2)
                                       ? 2
                                       : 1)
     attention_kernel(const bf16* __restrict__ q, int heads, int kv_heads, PagedKVLayerView kv, QsaPageSpaces spaces,
@@ -1004,11 +1007,12 @@ __global__ void __launch_bounds__(kAttentionThreads,
                 const int j = c / 64, role = (c / 32) % 2, w = c % 32;
                 if (st[Tile::kKeep + 2 * j + role] != 0) { continue; }
                 uint2 codes8;
-                if (role == 0) {
+                if (role == 0 && Tile::kKey == VqKey::Q4) {
                     codes8 = kv_cache_q4_decode_word(
                         reinterpret_cast<const std::uint32_t*>(st + Tile::kKeyCodes + j * Tile::kKeyCodeBytes)[w]);
                 } else {
-                    const unsigned char* codes = st + Tile::kValueCodes + j * Tile::kValueCodeBytes;
+                    const unsigned char* codes =
+                        role ? st + Tile::kValueCodes + j * 64 : st + Tile::kKeyCodes + j * Tile::kKeyCodeBytes;
                     codes8 = kv_cache_vq2_decode_word(reinterpret_cast<const std::uint16_t*>(codes)[w], codebook);
                 }
                 *reinterpret_cast<uint2*>(st + (role ? Tile::kValues : 0) + j * kHeadDim + 8 * w) = codes8;
@@ -2009,7 +2013,7 @@ struct Workspace {
 };
 
 bool vector_quantized(KvCacheStorage storage) {
-    return storage == KvCacheStorage::Q4KeyVq2Value;
+    return storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
 }
 
 // Whether a call of `columns` columns stages its window rows: vector-quantized storage with a window,
@@ -2481,6 +2485,9 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         break;
     case KvCacheStorage::Fp8KeyNvfp4Value:
         launch_storage.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>();
+        break;
+    case KvCacheStorage::Vq2:
+        launch_storage.template operator()<KvCacheStorage::Vq2>();
         break;
     case KvCacheStorage::Q4KeyVq2Value:
         launch_storage.template operator()<KvCacheStorage::Q4KeyVq2Value>();

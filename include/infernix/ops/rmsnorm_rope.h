@@ -11,7 +11,7 @@ namespace infernix::ops {
  * Apply plain per-head RMSNorm followed by full-head split-half 1-D RoPE in place.
  *
  * The pair profile is q BF16 [128,32,W,B], k BF16 [128,8,W,B], q_norm_weight and
- * k_norm_weight BF16 [128], and positions I32 [W,B], with W=2..24 and B=1..8. For each head and
+ * k_norm_weight BF16 [128], and positions I32 [W,B], with W=2..16 and B=1..8. For each head and
  * physical token, the complete mathematical operation is
  *
  *   inv       = 1 / sqrt(sum_d x[d]^2 / 128 + 1e-6)
@@ -45,8 +45,7 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, Tensor& x,
 // No intermediate BF16 normalization boundary is introduced. theta=1e7 with factor=1 delegates
 // to the original exact implementation; no allocation or mutable state.
 void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
-                  const PreparedRope& prepared, Tensor& q, Tensor& k, cudaStream_t stream,
-                  float epsilon = 1.0e-6F);
+                  const PreparedRope& prepared, Tensor& q, Tensor& k, cudaStream_t stream);
 void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, const PreparedRope& prepared,
                   Tensor& x, cudaStream_t stream);
 

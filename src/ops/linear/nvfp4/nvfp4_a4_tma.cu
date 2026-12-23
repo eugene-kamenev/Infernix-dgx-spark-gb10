@@ -55,17 +55,11 @@ void launch_nvfp4_a4_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
     case 6144:
         launch<6144, 64, 3>(p, output, stream);
         return;
-    case 6656:
-        launch<6656, 64, 3>(p, output, stream);
-        return;
     case 12288:
         launch<12288, 64, 3>(p, output, stream);
         return;
     case 17408:
         launch<17408, 64, 3>(p, output, stream);
-        return;
-    case 19968:
-        launch<19968, 64, 3>(p, output, stream);
         return;
     }
     throw std::invalid_argument("NVFP4 TMA linear: unsupported geometry");

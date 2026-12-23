@@ -295,7 +295,6 @@ struct PrefixIndexStats {
     std::uint64_t held_device_evictions   = 0;
     std::uint64_t held_snapshot_losses    = 0;
     std::uint64_t held_host_refusals      = 0;
-    std::uint64_t host_move_refusals      = 0;
     // SSD tier (§5.7): free slabs; snapshots whose image is only on the SSD; Host copies given up
     // because the SSD holds them (images and blocks); SSD copies given up (dead blocks, backups of
     // Host-resident images, SSD-only snapshots lost).
@@ -330,8 +329,6 @@ public:
     PrefixCacheIndex& operator=(const PrefixCacheIndex&) = delete;
 
     [[nodiscard]] const PrefixIndexConfig& config() const noexcept { return config_; }
-    [[nodiscard]] std::uint64_t hold_revision() const noexcept { return 0; }
-    [[nodiscard]] std::uint64_t availability_revision() const noexcept { return 0; }
 
     // Replaces the machine model used by choose() and snapshot valuation. Existing priorities
     // are refreshed.
@@ -516,10 +513,6 @@ public:
     // evicting like begin_snapshot_host_fill but no retained snapshot valued above `claim` (the
     // new snapshot's estimate_priority). Absent when they cannot be freed.
     [[nodiscard]] std::optional<HostImageReservation> reserve_host_image(bool tail, double claim);
-    // Whether reserve_host_image would have the slabs now. Evicts nothing.
-    [[nodiscard]] bool has_host_image_room(bool tail, double claim) const {
-        return config_.host_slabs != 0 && host_room_possible(config_.image_slabs + (tail ? 1U : 0U), kNoId, claim);
-    }
     // Returns a reservation's slabs to the free list; the reservation is left empty.
     void release_host_image(HostImageReservation&& reservation) noexcept;
     // Publishes a snapshot whose image and tail already landed in `image`'s slabs: Host Resident,

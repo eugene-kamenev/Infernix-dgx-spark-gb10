@@ -44,9 +44,10 @@ INFERNIX_OP_TEST(softmax_attention) {
                 storage     = name == "all" ? std::nullopt
                                             : std::optional(infernix::test::parse_kv_cache_storage(name));
                 causal_only = true;
-                if (storage == infernix::KvCacheStorage::Q4KeyVq2Value)
+                if (storage == infernix::KvCacheStorage::Vq2 ||
+                    storage == infernix::KvCacheStorage::Q4KeyVq2Value)
                     throw std::invalid_argument(
-                        "k4v2 attention is qualified by infernix_vq_attention_test");
+                        "vq2 and k4v2 attention is qualified by infernix_vq_attention_test");
             } else if (argument == "--geometry" && i + 1 < argc) {
                 geometry = argv[++i];
             } else if (argument == "--columns" && i + 1 < argc) {

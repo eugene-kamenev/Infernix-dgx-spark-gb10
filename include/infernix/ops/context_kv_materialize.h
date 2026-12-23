@@ -42,17 +42,14 @@ struct ContextKVMaterializeExecutionEnvelope {
  * caches (one per entry of `layers`).
  *
  * context is contiguous BF16 [H,W,B] with H=5120 (Qwen3.8-27B's DFlash2), H=2560
- * (Qwen3.8-Flash-Next's), H=3072 (Qwen3.5-122B-A10B's), H=2304 (Inkling 2 Mini's) or H=2048 (Qwen4-35B-A3B's),
- * positions is contiguous device I32
+ * (Qwen3.8-Flash-Next's) or H=3072 (Qwen3.5-122B-A10B's), positions is contiguous device I32
  * [W,B], and counts and state_slots
  * are contiguous device I32 [B]. The registered domains are context blocks W=1..64,B=1..8 and
  * single-request prefill B=1,W=1..2048. W is the physical context width, independent of the draft
  * width and the device-selected committed prefix. Each layer view contains
- * independent RowSplit Q8_G32_FP16 key/value weights [128 * KV,H], a BF16 key norm weight [128], and
- * (H=6656, Muse Glimmer 1.5's: NVFP4 BlockScale [1024,H] rows of one parent, the value rows following the key rows)
- * a D128 cyclic cache of KV heads (KV = 8, or 2 for Qwen4-35B-A3B's drafter; every layer the same) of capacity 2048 (DFlash2's), 4096 or 8192 (a DSpine drafter's) with BF16
- * K and FP16 V. All caches share capacity, padded capacity and lane capacity. rope_theta is finite
- * and above 1 (1e7 for Qwen3.8-27B's and
+ * independent RowSplit Q8_G32_FP16 key/value weights [1024,H], a BF16 key norm weight [128], and
+ * a capacity-2048 D128/H8 cyclic cache with BF16 K and FP16 V. All caches share padded
+ * capacity and lane capacity. rope_theta is finite and above 1 (1e7 for Qwen3.8-27B's and
  * Qwen3.5-122B-A10B's drafters, 1e4 for Qwen3.8-Flash-Next's).
  *
  * For every layer l, row b, and i in [0,counts[b]), the complete operation is
@@ -66,8 +63,7 @@ struct ContextKVMaterializeExecutionEnvelope {
  *   k[j+64]  = n[j+64] * cos(angle(j)) + n[j]    * sin(angle(j))
  *
  * K is stored as BF16 and V as FP16_RNE from represented BF16 v_raw at absolute position
- * positions[i,b] modulo the capacity in lane state_slots[b]. Columns i>=counts[b] have no state
- * effect.
+ * positions[i,b] modulo 2048 in lane state_slots[b]. Columns i>=counts[b] have no state effect.
  * Existing cache values outside the addressed rows and all read-only inputs are unchanged. The Op
  * emits no raw K/V and owns no logical frontier, commit, rollback, request identity, or persistent
  * allocation.
@@ -83,21 +79,15 @@ struct ContextKVMaterializeExecutionEnvelope {
 void context_kv_materialize(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     std::span<const ContextKVMaterializeLayerView> layers, float rope_theta,
-    ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
-    float epsilon = 1.0e-6F); // the formula's 1e-6 (Muse Glimmer 1.5's drafter: 1e-5)
+    ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Return transient capacity for every registered W in the inclusive interval at the exact batch
- * size, layer count, K/V head count (8 or 2) and weight format (Q8 or NVFP4), covering every valid count envelope and its selected route.
+ * size and layer count, covering every valid count envelope and its selected route.
  */
 [[nodiscard]] std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers,
-                                                                          std::int32_t kv_heads,
                                                                           std::int32_t batch_size,
                                                                           std::int32_t min_width,
-                                                                          std::int32_t max_width,
-                                                                          QType qtype = QType::Q8_G32_FP16);
-
-[[nodiscard]] std::size_t context_kv_materialize_workspace_capacity_bytes(
-    std::int32_t layers, std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width);
+                                                                          std::int32_t max_width);
 
 } // namespace infernix::ops

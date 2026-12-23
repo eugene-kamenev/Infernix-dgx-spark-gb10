@@ -30,7 +30,6 @@ add_library(infernix_serve STATIC
   http_server.cpp
   openai_responses_http.cpp
   serve_options.cpp
-  tool_loop_guard.cpp
   stop_control.cpp
 )
 infernix_internal_includes(infernix_serve)

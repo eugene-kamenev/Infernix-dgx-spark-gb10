@@ -29,8 +29,6 @@ struct AttentionConfig {
     std::uint32_t kv_heads = 0;
     std::uint32_t head_dim = 0;
 
-    bool operator==(const AttentionConfig&) const = default;
-
     [[nodiscard]] std::uint32_t query_width() const noexcept { return heads * head_dim; }
     [[nodiscard]] std::uint32_t key_width() const noexcept { return kv_heads * head_dim; }
 };
@@ -214,40 +212,16 @@ struct DFlash2Config {
     bool screened_head      = false;
     bool ggml_head          = false;
 
-    // Rows a feature column holds past its taps: none for DFlash2; a DSpine2 drafter's round geometry
-    // (dspine2_round_config) adds the final hidden and the index queries.
-    std::uint32_t extra_feature_rows = 0;
-
-    // The feature width: the target hidden width per tapped layer, then the extra rows.
+    // The feature width: the target hidden width per tapped layer.
     [[nodiscard]] std::uint32_t feature_width(std::uint32_t hidden) const noexcept {
-        return hidden * static_cast<std::uint32_t>(target_layer_ids.size()) + extra_feature_rows;
+        return hidden * static_cast<std::uint32_t>(target_layer_ids.size());
     }
 };
-
-// Tencent's DSpine2 drafter (docs/maintainer/dspine2.md), from a companion artifact (--spec dspine --draft-model):
-// its mathematics is fixed (tools/convert/dspine2.py refuses any other form); the hidden width, vocabulary, token
-// embedding and head are the target's. Only Qwen4-35B-A3B's geometry runs it (40 layers, QSA layers 3, 7, ..., 39,
-// GDN layers 34 and 38, 4 index heads of 128, budget 2,048 in blocks of 4).
-struct DSpine2Config {
-    float rms_norm_eps = 1e-6F;
-    // The pass-1 candidates the tail rescores (64, 128 or 256; 256 needs a screened head. The
-    // official checkpoint uses 1,024; the screened-head op caps the listed form at 256).
-    std::uint32_t candidates = 128;
-    // The context ring's positions a lane. A proposal reads the last three committed positions; the ring keeps 64 so
-    // that a prefill group or join of up to 64 columns runs as one call.
-    static constexpr std::uint32_t kRing = 64;
-};
-
-// The Program's DFlash2 round geometry of a DSpine2 drafter: a block of 7 drafts, causal, a ring of kRing positions of
-// feature columns (one layer, one head, two halves of ops::kDSpine2FeatureRows), tapping the mixer inputs of layers
-// 20, 24, 28, 32, 34, 36 and 38.
-[[nodiscard]] DFlash2Config dspine2_round_config(const DSpine2Config& drafter);
 
 struct Config {
     TextConfig text;
     bool mtp = false;                // the MTP drafter is bound (--spec mtp)
     std::optional<DFlash2Config> dflash2; // the DFlash2 drafter is bound (--spec dflash2 --draft-model)
-    std::optional<DSpine2Config> dspine2; // the DSpine2 drafter is bound (--spec dspine --draft-model)
     std::uint32_t proposal_rows = 0; // rows of the bound proposal head (--lm-head-draft), else 0
     // LoadOptions::mtp_expert_pool: the MTP drafter's routed experts are pinned in host memory and its draft steps
     // route among those held by this many device slots (runtime/expert_offload/drafter_pool.h);
@@ -265,8 +239,5 @@ struct Config {
 // records the target identity it was converted for, tools/convert/qwen4_exp.py), checked against
 // the target's text config.
 [[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target);
-
-// The DSpine2 drafter of a companion artifact (tools/convert/dspine2.py), checked against the target's text config.
-[[nodiscard]] DSpine2Config parse_dspine2_config(const artifact::Directory& companion, const TextConfig& target);
 
 } // namespace infernix::models::qwen4_exp

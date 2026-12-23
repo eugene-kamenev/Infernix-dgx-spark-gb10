@@ -52,10 +52,10 @@ void require_cut(const MtpDraftCut& cut, std::int32_t kept, std::int32_t execute
 }
 
 // One log-probability per bin of the shipped table; the rates the tests quote are those bins' rates.
-constexpr float kRateFloorLogprob = -3.00F;  //  0.258
-constexpr float kRateMidLogprob   = -0.40F;  //  0.544
-constexpr float kRateGoodLogprob  = -0.25F;  //  0.615
-constexpr float kRateTopLogprob   = -0.005F; //  0.984
+constexpr float kRateFloorLogprob = -3.00F;  //  0.12
+constexpr float kRateMidLogprob   = -0.30F;  //  0.51
+constexpr float kRateGoodLogprob  = -0.10F;  //  0.66
+constexpr float kRateTopLogprob   = -0.005F; //  0.96
 
 // The chain the device runs: body j runs, and body j + 1 only while steps 0..j's product clears
 // `threshold` (launch_graph_gate_product clears the conditional handle below it). Step i's value sits
@@ -103,18 +103,18 @@ struct Rng {
 
 // The shipped table, read from the header: the rates the tests below quote really are its rates.
 void check_table() {
-    require(graph_gate_rate(kRateFloorLogprob, kMtpCumulativeBins) == 0.258F, "the cheapest bin is 0.258");
-    require(graph_gate_rate(kRateMidLogprob, kMtpCumulativeBins) == 0.544F, "the middle bin is 0.544");
-    require(graph_gate_rate(kRateGoodLogprob, kMtpCumulativeBins) == 0.615F, "the good bin is 0.615");
-    require(graph_gate_rate(kRateTopLogprob, kMtpCumulativeBins) == 0.984F, "the top bin is 0.984");
-    require(kMtpCumulativeBase == 0.35F, "the continuation threshold starts at 0.35");
+    require(graph_gate_rate(kRateFloorLogprob, kMtpCumulativeBins) == 0.12F, "the cheapest bin is 0.12");
+    require(graph_gate_rate(kRateMidLogprob, kMtpCumulativeBins) == 0.51F, "the middle bin is 0.51");
+    require(graph_gate_rate(kRateGoodLogprob, kMtpCumulativeBins) == 0.66F, "the good bin is 0.66");
+    require(graph_gate_rate(kRateTopLogprob, kMtpCumulativeBins) == 0.96F, "the top bin is 0.96");
+    require(kMtpCumulativeBase == 0.40F, "the continuation threshold starts at 0.40");
 }
 
 // Where the continuation cut lands, and which steps a gated chain paid for. The cut step is dropped
 // even though it ran: its acceptance is conditioned on the chain being cut there and was measured
 // net-negative to verify (mtp_gating.h) — kept stopping at the cut is the regression guard.
 void check_continuation_cut() {
-    // 0.615, then 0.615 * 0.615 = 0.378225, then 0.2326: the gate stops the chain on step 2, which ran but
+    // 0.66, then 0.66 * 0.66 = 0.4356, then 0.2875: the gate stops the chain on step 2, which ran but
     // is not verified, so the round verifies steps 0..1.
     const std::vector<float> chain{kRateGoodLogprob, kRateGoodLogprob, kRateGoodLogprob, kRateGoodLogprob};
     require_cut(mtp_cumulative_cut(chain.data(), 1, 4, kMtpCumulativeBase, kMtpCumulativeBins, true), 2, 3,
@@ -123,10 +123,10 @@ void check_continuation_cut() {
     // so the executed count is the drafted count even though the host cuts at the same place.
     require_cut(mtp_cumulative_cut(chain.data(), 1, 4, kMtpCumulativeBase, kMtpCumulativeBins, false), 2, 4,
                 "an ungated chain ran every step it drafted");
-    // The request-adapted threshold (the 0.25 floor) leaves this chain's cut at step 2: 0.615^3 is
-    // 0.2326, so the same two drafts are verified.
-    require_cut(mtp_cumulative_cut(chain.data(), 1, 4, 0.25F, kMtpCumulativeBins, true), 2, 3,
-                "the adapted threshold keeps a chain cut at step 2");
+    // The request-adapted threshold (the 0.25 floor) moves the cut later: 0.66 to the 4th is 0.19, so
+    // the chain is cut on step 3 and verifies three drafts.
+    require_cut(mtp_cumulative_cut(chain.data(), 1, 4, 0.25F, kMtpCumulativeBins, true), 3, 4,
+                "the adapted threshold cuts one step later");
     // A threshold above every product cuts at step 0, which always ran and is never verified.
     require_cut(mtp_cumulative_cut(chain.data(), 1, 4, 0.9F, kMtpCumulativeBins, true), 0, 1,
                 "a chain cut on its first step verifies nothing");
@@ -934,8 +934,7 @@ void check_dual_chain_trees_and_r1_cost_gate() {
         require(row.depth[c] <= row.main_depth, "every live tree node satisfies depth <= main_depth");
     }
     build_dual_chain_tree_row(row, 15, 20);
-    require(row.nodes <= infernix::ops::kSpeculativeTreeMaxNodes && row.main_depth == 15 &&
-                row.nodes == 16 + kMaxDualChainSideLen,
+    require(row.nodes <= infernix::ops::kSpeculativeTreeMaxNodes && row.main_depth == 15 && row.nodes == 16 + 8,
             "dual-chain side length clamped cleanly");
 
     // 4. R1 MoE cost gate: admits strong multi-token structural chains, rejects weak/expensive branches.

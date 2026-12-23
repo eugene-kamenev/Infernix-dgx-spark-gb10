@@ -103,9 +103,12 @@ void dispatch(const Tensor& k, const Tensor& v, const Tensor& positions, const C
             launch_for<KVCacheAppendD256Kv2, Codec, Mode, MultiBatch>(k, v, positions, cache,
                                                                       metadata, window, stream);
     };
-    if (cache.storage != KvCacheStorage::Q4KeyVq2Value)
+    if (cache.storage == KvCacheStorage::Vq2)
+        run.template operator()<KVCacheVqKeyCodec::Vq2>();
+    else if (cache.storage == KvCacheStorage::Q4KeyVq2Value)
+        run.template operator()<KVCacheVqKeyCodec::Q4>();
+    else
         throw std::logic_error("vector-quantized append on another KV storage");
-    run.template operator()<KVCacheVqKeyCodec::Q4>();
 }
 
 template <bool MultiBatch, typename CacheView, typename Metadata>

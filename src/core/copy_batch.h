@@ -19,24 +19,15 @@
 
 namespace infernix {
 
-// The address the device reaches Host memory at `host` by, the operand a batch names it with; null for memory the
-// driver does not map.
-[[nodiscard]] std::byte* host_device_address(const std::byte* host) noexcept;
-
 class CopyBatch {
 public:
-    // Distinct: the caller guarantees no two copies write the same bytes, so overlap is not tracked.
-    enum class Destinations : std::uint8_t { MayOverlap, Distinct };
-    explicit CopyBatch(cudaStream_t stream, Destinations destinations = Destinations::MayOverlap) noexcept
-        : stream_(stream), distinct_(destinations == Destinations::Distinct) {}
+    explicit CopyBatch(cudaStream_t stream) noexcept : stream_(stream) {}
     CopyBatch(const CopyBatch&)            = delete;
     CopyBatch& operator=(const CopyBatch&) = delete;
 
     void add(void* destination, const void* source, std::size_t bytes);
     // Enqueues the pending copies on the stream; nothing when none are pending.
     void flush();
-    // Driver calls made: each flush with copies pending.
-    [[nodiscard]] std::uint32_t calls() const noexcept { return calls_; }
 
 private:
     // Whether a pending copy writes any of [destination, destination + bytes).
@@ -48,8 +39,6 @@ private:
     };
 
     cudaStream_t stream_;
-    bool distinct_ = false;
-    std::uint32_t calls_ = 0;
     std::vector<void*> destinations_;
     std::vector<const void*> sources_;
     std::vector<std::size_t> sizes_;

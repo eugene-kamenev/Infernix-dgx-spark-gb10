@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <exception>
-#include <functional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -18,27 +17,18 @@ struct Interrupted {
     std::exception_ptr error;
 };
 
-// Appends one JSON Pointer reference token: "~" and "/" are escaped as "~0" and "~1".
-void append_pointer_component(std::string& pointer, std::string_view component) {
-    pointer += '/';
-    for (const char c : component) {
-        if (c == '~')
-            pointer += "~0";
-        else if (c == '/')
-            pointer += "~1";
-        else
-            pointer += c;
-    }
+std::string pointer_component(std::string value) {
+    jinja::string_replace_all(value, "~", "~0");
+    jinja::string_replace_all(value, "/", "~1");
+    return value;
 }
 
-using Tags = std::unordered_map<std::string, std::uint32_t>;
-
-// `pointer` holds the input's JSON Pointer while it is converted; it is only maintained when the
-// render tags input regions.
-jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, const Tags& tags,
-                     bool literal, const std::function<void()>& poll) {
-    if (poll) poll(); // a large unused context is copied element by element: stay cancellable
+jinja::value convert(const nlohmann::ordered_json& input, const std::string& pointer,
+                     const std::unordered_map<std::string, std::uint32_t>& tags, bool literal,
+                     std::uint32_t inherited_origin = 0) {
     using namespace jinja;
+    const auto found  = tags.find(pointer);
+    const auto origin = found == tags.end() ? inherited_origin : found->second;
     value result;
     if (input.is_null())
         result = mk_val<value_none>();
@@ -53,35 +43,30 @@ jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, 
     } else if (input.is_number_integer())
         result = mk_val<value_int>(input.get<std::int64_t>());
     else if (input.is_string())
-        result = mk_val<value_string>(string(input.get_ref<const std::string&>(), 0, literal));
+        result = mk_val<value_string>(string(input.get<std::string>(), 0, literal));
     else if (input.is_array()) {
-        auto array        = mk_val<value_array>();
-        const auto prefix = pointer.size();
-        array->val_arr.reserve(input.size());
+        auto array = mk_val<value_array>();
         for (std::size_t i = 0; i < input.size(); ++i) {
-            if (!tags.empty()) append_pointer_component(pointer, std::to_string(i));
-            array->push_back(convert(input[i], pointer, tags, literal, poll));
-            pointer.resize(prefix);
+            array->push_back(
+                convert(input[i], pointer + "/" + std::to_string(i), tags, literal, origin));
         }
         result = std::move(array);
     } else if (input.is_object()) {
-        auto object       = mk_val<value_object>();
-        const auto prefix = pointer.size();
-        object->val_obj.reserve(input.size());
+        auto object = mk_val<value_object>();
         for (const auto& item : input.items()) {
-            if (!tags.empty()) append_pointer_component(pointer, item.key());
-            object->insert(mk_val<value_string>(string(item.key(), 0, literal)),
-                           convert(item.value(), pointer, tags, literal, poll));
-            pointer.resize(prefix);
+            auto key = string(item.key(), 0, literal);
+            if (origin) key.tag(origin, false);
+            object->insert(mk_val<value_string>(std::move(key)),
+                           convert(item.value(), pointer + "/" + pointer_component(item.key()),
+                                   tags, literal, origin));
         }
         result = std::move(object);
     } else
         throw std::invalid_argument("Unsupported template JSON value");
-    if (!tags.empty()) {
-        if (const auto it = tags.find(pointer); it != tags.end()) {
-            result->origin = it->second;
-            if (is_val<value_string>(result)) result->val_str.tag(it->second);
-        }
+    if (origin) {
+        result->origin = origin;
+        if (is_val<value_string>(result))
+            cast_val<value_string>(result)->val_str.tag(origin, found != tags.end());
     }
     return result;
 }
@@ -90,15 +75,15 @@ jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, 
 
 struct JinjaTemplate::Impl {
     std::string source_name;
-    std::shared_ptr<const std::string> source;
+    std::string source;
     jinja::program program;
 
     Impl(std::string text, std::string name) : source_name(std::move(name)) {
         try {
             unicode_internal::utf8_codepoints(text, "chat template");
             auto tokens   = jinja::lexer().tokenize(text);
-            source        = std::make_shared<const std::string>(std::move(tokens.source));
-            tokens.source = *source;
+            source        = std::move(tokens.source);
+            tokens.source = source;
             program       = jinja::parse_from_tokens(tokens);
         } catch (const std::exception& error) {
             throw std::invalid_argument(source_name + ": " + error.what());
@@ -115,33 +100,29 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
     if (options.checkpoint) options.checkpoint();
     try {
         jinja::context context(impl_->source);
-        auto& state        = context.state();
-        state.current_time = options.timestamp;
-        std::size_t steps  = 0;
+        context.current_time = options.timestamp;
+        std::size_t steps    = 0;
         if (options.checkpoint) {
-            state.checkpoint = [&] {
+            context.checkpoint = [&] {
                 if ((++steps & 255) != 0) return;
                 try {
                     options.checkpoint();
                 } catch (...) { throw Interrupted{std::current_exception()}; }
             };
         }
-        Tags tags;
+        std::unordered_map<std::string, std::uint32_t> tags;
         for (const auto& region : options.regions) tags.emplace(region.pointer, region.tag);
-        std::string pointer;
         for (const auto& item : input.items()) {
             const bool literal =
                 std::find(options.control_variables.begin(), options.control_variables.end(),
                           item.key()) == options.control_variables.end();
-            pointer.clear();
-            if (!tags.empty()) append_pointer_component(pointer, item.key());
-            context.set_val(item.key(), convert(item.value(), pointer, tags, literal, state.checkpoint));
+            context.set_val(item.key(), convert(item.value(), "/" + pointer_component(item.key()),
+                                                tags, literal));
         }
-        const jinja::string rendered = jinja::runtime(context).render(impl_->program);
+        jinja::runtime runtime(context);
+        const auto rendered = jinja::runtime::gather_string_parts(runtime.execute(impl_->program));
         TemplateOutput result;
-        result.text.reserve(rendered.byte_size());
-        for (const auto& part : rendered.parts) {
-            if (state.checkpoint) state.checkpoint(); // output assembly of a large render
+        for (const auto& part : rendered->val_str.parts) {
             const auto begin = result.text.size();
             if (part.collapsed_source_end) {
                 result.boundary_mappings.push_back(
@@ -159,7 +140,7 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                 result.regions.push_back(
                     {part.origin, begin, result.text.size(), part.source_offset});
         }
-        if (state.checkpoint) {
+        if (context.checkpoint) {
             try {
                 options.checkpoint();
             } catch (...) { throw Interrupted{std::current_exception()}; }
@@ -170,37 +151,6 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
     } catch (const std::exception& error) {
         throw std::invalid_argument(impl_->source_name + ": " + error.what());
     }
-}
-
-std::optional<ByteSpan> unique_output_region(const TemplateOutput& output,
-                                                   std::uint32_t tag) {
-    std::optional<ByteSpan> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag) continue;
-        if (result) return std::nullopt;
-        result = ByteSpan{region.begin, region.end};
-    }
-    return result;
-}
-
-std::optional<std::size_t> source_boundary(const TemplateOutput& output, std::uint32_t tag,
-                                           std::size_t offset) {
-    std::optional<std::size_t> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag || !region.source_offset) continue;
-        const auto begin = *region.source_offset;
-        if (offset < begin || offset - begin > region.end - region.begin) continue;
-        const auto mapped = region.begin + offset - begin;
-        if (result && *result != mapped) return std::nullopt;
-        result = mapped;
-    }
-    for (const auto& mapping : output.boundary_mappings) {
-        if (mapping.tag != tag || offset < mapping.source_begin || offset > mapping.source_end)
-            continue;
-        if (result && *result != mapping.offset) return std::nullopt;
-        result = mapping.offset;
-    }
-    return result;
 }
 
 } // namespace infernix::text

@@ -38,7 +38,7 @@ constexpr std::string_view kTekkenSplitPattern =
 
 void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pipeline) {
     const char* name = pipeline == TokenizerPipeline::Qwen     ? "Qwen"
-                       : pipeline == TokenizerPipeline::Inkling ? "Inkling" : pipeline == TokenizerPipeline::MuseGlimmer ? "Muse Glimmer"
+                       : pipeline == TokenizerPipeline::Inkling ? "Inkling"
                                                                 : "Tekken";
     const auto require = [name](bool valid, const char* field) {
         if (!valid) {
@@ -57,7 +57,7 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
                 "normalizer");
     }
     const std::string_view split_pattern = pipeline == TokenizerPipeline::Qwen     ? kQwenSplitPattern
-                                           : (pipeline == TokenizerPipeline::Inkling || pipeline == TokenizerPipeline::MuseGlimmer) ? kInklingSplitPattern
+                                           : pipeline == TokenizerPipeline::Inkling ? kInklingSplitPattern
                                                                                     : kTekkenSplitPattern;
     if (root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
@@ -76,7 +76,7 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
                 "pre_tokenizer.ByteLevel");
     }
     if (root.contains("decoder")) { require(type(root["decoder"], "ByteLevel"), "decoder"); }
-    if (pipeline != TokenizerPipeline::MuseGlimmer && root.contains("post_processor") && !root["post_processor"].is_null()) {
+    if (root.contains("post_processor") && !root["post_processor"].is_null()) {
         require(type(root["post_processor"], "ByteLevel"), "post_processor");
     }
     if (model.contains("dropout") && !model["dropout"].is_null()) {
@@ -87,7 +87,7 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
     }
     require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
     // Each pipeline's own BPE: Qwen and Tekken merge every word, Inkling emits a word that is itself a token whole.
-    const bool ignore_merges = pipeline == TokenizerPipeline::Inkling || pipeline == TokenizerPipeline::MuseGlimmer;
+    const bool ignore_merges = pipeline == TokenizerPipeline::Inkling;
     require(model.value("ignore_merges", Json(ignore_merges)) == Json(ignore_merges), "model.ignore_merges");
 }
 
@@ -721,8 +721,7 @@ std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
 std::size_t word_end(TokenizerPipeline pipeline, std::string_view text, std::size_t begin) {
     switch (pipeline) {
     case TokenizerPipeline::Qwen: return qwen_word_end(text, begin);
-    case TokenizerPipeline::Inkling:
-    case TokenizerPipeline::MuseGlimmer: return inkling_word_end(text, begin);
+    case TokenizerPipeline::Inkling: return inkling_word_end(text, begin);
     case TokenizerPipeline::Tekken: return tekken_word_end(text, begin);
     }
     throw std::invalid_argument("Tokenizer: unknown pipeline");
@@ -1021,10 +1020,8 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     }
     added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
                                       vocab_metadata.occupied_ids, vocab_token_to_id_);
-    if (pipeline_ != TokenizerPipeline::MuseGlimmer) {
-        merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                                   vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
-    }
+    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
+                               vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;
         if (!content.empty()) {
@@ -1051,7 +1048,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, vocab_token_to_id_);
     byte_token_ids_         = load_byte_token_ids(vocab_token_to_id_);
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
-    if (pipeline_ == TokenizerPipeline::Inkling || pipeline_ == TokenizerPipeline::MuseGlimmer) { // model.ignore_merges (validate_pipeline)
+    if (pipeline_ == TokenizerPipeline::Inkling) { // model.ignore_merges (validate_pipeline)
         whole_words_.reserve(vocab_token_to_id_.size());
         for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
             if (valid_token_ids_[index] && !added_token_ids[index]) {

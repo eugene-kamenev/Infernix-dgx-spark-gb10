@@ -25,5 +25,4 @@ target_sources(infernix_ops PRIVATE
 
 target_sources(infernix_nvfp4_non_rdc PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_linear_swiglu_a4_tma.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_rounded_mlp_fused.cu"
 )

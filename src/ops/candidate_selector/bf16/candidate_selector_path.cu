@@ -27,7 +27,7 @@ struct DeviceArgs {
     float* confidence; // [K, B] or null: the selected rank's temperature-1 softmax
     float softcap = 0; // > 0: each edge becomes softcap * tanh(edge / softcap) (a softcap after the correction)
     bool couple_draws = false; // the drafts are verified by equality with sample()'s draws (couple_mode)
-    float draft_temp_cap = 0;  // > 0: 0-TV proposal-temp cap (target law unchanged; width/tree equality not claimed)
+    float draft_temp_cap = 0;  // > 0: 0-TV proposal temp cap (T_draft = min(T, cap)) on uncoupled sampled rows
 };
 
 struct alignas(16) SelectorShared {

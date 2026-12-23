@@ -11,10 +11,6 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                                     const SelectorWorkspace& workspace, float edge_softcap, bool couple_draws,
                                     float draft_temp_cap, cudaStream_t stream);
 
-void candidate_selector_lattice_launch(const Tensor& candidate_ids, const Tensor& unary_scores, const Tensor& projected_hidden,
-                                       const Tensor& anchors, const Tensor& predecessor_codebook, const Tensor& successor_codebook,
-                                       const Tensor& base_positions, const SamplingConfig* configs, Tensor& law, cudaStream_t stream);
-
 // Lattice plus per-row tree build; workspace must hold the lattice route's edges.
 void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scores,
                                     const Tensor& projected_hidden, const Tensor& anchors,

@@ -24,9 +24,6 @@ void refuse(bool condition, const char* what) {
 bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemochonk::is_nemochonk(reader); }
 
 EngineOptions normalize_nemochonk_options(EngineOptions options) {
-    if (options.ban_cjk) {
-        throw std::invalid_argument("--ban-cjk applies to Qwen4Exp artifacts only; NemoChonk's sampler has no such mask");
-    }
     refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
     refuse((options.speculative.backend != SpeculativeBackend::None &&
             options.speculative.backend != SpeculativeBackend::Mtp) ||
@@ -57,9 +54,9 @@ NemoChonkInstance::NemoChonkInstance(std::unique_ptr<models::nemochonk::Model> s
                        const auto& vc        = *model->config().vision;
                        const std::uint32_t m = vc.max_image_size / (vc.patch_size * vc.spatial_merge_size);
                        const std::uint32_t native_max = m * m;
-                      return options.vision_max_merged_tokens > 0
-                                 ? std::min(options.vision_max_merged_tokens, native_max)
-                                 : native_max;
+                       return options.vision_max_merged_tokens > 0
+                                  ? std::min(options.vision_max_merged_tokens, native_max)
+                                  : native_max;
                    }(),
                    .grammar_cache_bytes = options.grammar_cache_bytes}),
       capacity(options.max_context) {}

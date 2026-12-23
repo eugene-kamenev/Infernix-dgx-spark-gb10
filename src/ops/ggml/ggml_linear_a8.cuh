@@ -445,53 +445,49 @@ inline int warp_budget(int sms, int tiles) {
 }
 
 struct Device {
-    int id    = 0;
     int sms   = 0;
     int limit = 0; // opt-in shared memory per block
 };
 
 inline Device device() {
-    thread_local std::vector<Device> cache;
-    int current = 0;
-    CUDA_CHECK(cudaGetDevice(&current));
-    for (const Device& d : cache) {
-        if (d.id == current) { return d; }
-    }
-    Device out{current, 0, 0};
-    CUDA_CHECK(cudaDeviceGetAttribute(&out.sms, cudaDevAttrMultiProcessorCount, current));
-    CUDA_CHECK(cudaDeviceGetAttribute(&out.limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, current));
-    cache.push_back(out);
-    return out;
+    static const Device d = [] {
+        Device out{0, 0};
+        int current = 0;
+        CUDA_CHECK(cudaGetDevice(&current));
+        CUDA_CHECK(cudaDeviceGetAttribute(&out.sms, cudaDevAttrMultiProcessorCount, current));
+        CUDA_CHECK(cudaDeviceGetAttribute(&out.limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, current));
+        return out;
+    }();
+    return d;
 }
 
 // Lets `kernel` take up to the device's opt-in shared memory (once per kernel and thread).
 template <class Kernel>
-void allow_shared(Kernel kernel, const Device& dev) {
-    thread_local std::vector<std::pair<const void*, int>> done;
-    const std::pair<const void*, int> key{reinterpret_cast<const void*>(kernel), dev.id};
+void allow_shared(Kernel kernel, int limit) {
+    thread_local std::vector<const void*> done;
+    const void* key = reinterpret_cast<const void*>(kernel);
     if (std::find(done.begin(), done.end(), key) != done.end()) { return; }
-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dev.limit));
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, limit));
     done.push_back(key);
 }
 
-// `kernel`'s resident CTAs per SM at `threads` threads and `shared` bytes (cached per thread and device).
+// `kernel`'s resident CTAs per SM at `threads` threads and `shared` bytes (cached per thread).
 template <class Kernel>
-int resident(Kernel kernel, int threads, std::size_t shared, int device) {
+int resident(Kernel kernel, int threads, std::size_t shared) {
     struct Entry {
         const void* kernel;
         int threads;
         std::size_t shared;
-        int device;
         int resident;
     };
     thread_local std::vector<Entry> cache;
     const void* key = reinterpret_cast<const void*>(kernel);
     for (const Entry& e : cache) {
-        if (e.kernel == key && e.threads == threads && e.shared == shared && e.device == device) { return e.resident; }
+        if (e.kernel == key && e.threads == threads && e.shared == shared) { return e.resident; }
     }
     int count = 0;
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&count, kernel, threads, shared));
-    cache.push_back({key, threads, shared, device, count});
+    cache.push_back({key, threads, shared, count});
     return count;
 }
 
@@ -503,7 +499,7 @@ Shape choose_shape(Kernel kernel, int tiles, int units, int slot_bytes, const De
         if (shared > static_cast<std::size_t>(dev.limit)) { continue; }
         const int per_cta = s.warps / s.split;
         const int ctas    = (tiles + per_cta - 1) / per_cta;
-        if (ctas <= resident(kernel, 32 * s.warps, shared, dev.id) * dev.sms) { return s; }
+        if (ctas <= resident(kernel, 32 * s.warps, shared) * dev.sms) { return s; }
     }
     return kManyWaves;
 }
@@ -516,7 +512,7 @@ void launch_mma(Kernel kernel, A8Group g, const Columns& in, int slot_bytes, int
     int tiles = 0;
     for (int i = 0; i < g.count; ++i) { tiles += (g.rows[i] + 15) / 16; }
     const Device dev = device();
-    allow_shared(kernel, dev);
+    allow_shared(kernel, dev.limit);
     const int units   = (in.k / 32 + kUnitSlices - 1) / kUnitSlices;
     const Shape shape = choose_shape(kernel, tiles, units, slot_bytes, dev);
     require(shape.stages * slot_bytes >= nt * kPartialBytesPerTile, "a warp's ring holds its partial sums");

@@ -41,7 +41,6 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
         INFERNIX_SLIDING_WINDOW_ATTENTION_TOKEN_CASE(14);
         INFERNIX_SLIDING_WINDOW_ATTENTION_TOKEN_CASE(15);
         INFERNIX_SLIDING_WINDOW_ATTENTION_TOKEN_CASE(16);
-        INFERNIX_SLIDING_WINDOW_ATTENTION_TOKEN_CASE(24);
 #undef INFERNIX_SLIDING_WINDOW_ATTENTION_TOKEN_CASE
     default:
         throw std::invalid_argument("sliding_window_attention: unsupported T");
@@ -49,75 +48,6 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 }
 
 } // namespace
-
-namespace {
-
-template <bool PaddedToPacked>
-__global__ void __launch_bounds__(256)
-sliding_window_pad_bf16_kernel(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst,
-                               int rows, int heads, int tokens, int padded, int batch) {
-    const int from_t = PaddedToPacked ? padded : tokens;
-    const int to_t   = PaddedToPacked ? tokens : padded;
-    const std::int64_t total =
-        static_cast<std::int64_t>(rows) * heads * to_t * batch;
-    const std::int64_t index =
-        static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= total) { return; }
-    std::int64_t lane = index;
-    const int d = static_cast<int>(lane % rows);
-    lane /= rows;
-    const int h = static_cast<int>(lane % heads);
-    lane /= heads;
-    const int t = static_cast<int>(lane % to_t);
-    const int b = static_cast<int>(lane / to_t);
-    const std::int64_t src_index =
-        d + static_cast<std::int64_t>(rows) *
-                (h + static_cast<std::int64_t>(heads) * (t + static_cast<std::int64_t>(from_t) * b));
-    if (PaddedToPacked || t < tokens) {
-        dst[index] = src[src_index];
-    } else {
-        dst[index] = __float2bfloat16(0.0F);
-    }
-}
-
-__global__ void __launch_bounds__(256)
-sliding_window_pad_positions_kernel(const std::int32_t* __restrict__ src, std::int32_t* __restrict__ dst,
-                                    int tokens, int padded, int batch) {
-    const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (index >= padded * batch) { return; }
-    const int t = index % padded;
-    const int b = index / padded;
-    dst[index] = src[(t < tokens ? t : tokens - 1) + tokens * b];
-}
-
-} // namespace
-
-void sliding_window_pad_bf16_launch(const void* src, void* dst, int rows, int heads, int tokens,
-                                    int padded, int batch, bool padded_to_packed, cudaStream_t stream) {
-    const std::int64_t total = static_cast<std::int64_t>(rows) * heads *
-                               (padded_to_packed ? tokens : padded) * batch;
-    if (total <= 0) { return; }
-    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
-    if (padded_to_packed) {
-        sliding_window_pad_bf16_kernel<true><<<blocks, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), rows, heads,
-            tokens, padded, batch);
-    } else {
-        sliding_window_pad_bf16_kernel<false><<<blocks, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), rows, heads,
-            tokens, padded, batch);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void sliding_window_pad_positions_launch(const std::int32_t* src, std::int32_t* dst, int tokens,
-                                         int padded, int batch, cudaStream_t stream) {
-    const int total = padded * batch;
-    if (total <= 0) { return; }
-    sliding_window_pad_positions_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        src, dst, tokens, padded, batch);
-    CUDA_CHECK(cudaGetLastError());
-}
 
 SlidingWindowAttentionPlan
 sliding_window_attention_resolve_plan(std::uint32_t window, SlidingWindowMask mask,
@@ -132,9 +62,9 @@ sliding_window_attention_resolve_plan(std::uint32_t window, SlidingWindowMask ma
           (geometry.query_heads == 16 && geometry.kv_heads == 2))) {
         throw std::invalid_argument("sliding_window_attention plan: unsupported head geometry");
     }
-    if (tokens < 1 || tokens > 24 || batch < 1 || batch > 8) {
+    if (tokens < 1 || tokens > 16 || batch < 1 || batch > 8) {
         throw std::invalid_argument(
-            "sliding_window_attention plan: T must be 1..24 and B must be 1..8");
+            "sliding_window_attention plan: T must be 1..16 and B must be 1..8");
     }
     if (envelope.min_context > envelope.max_context) {
         throw std::invalid_argument("sliding_window_attention plan: invalid envelope");
@@ -142,10 +72,7 @@ sliding_window_attention_resolve_plan(std::uint32_t window, SlidingWindowMask ma
     // Keep enough independent KV-head CTAs for small batches, but limit repeated Q loads,
     // FP32 partial writes and merge traffic as the batch/query block grows.
     const int direct_context_limit = window == 2048 && tokens > 8 && batch >= 6 ? 128 : 96;
-    // The direct-output form keeps the whole score/accumulator live in registers; its wide-T
-    // instantiations spill (T=17..22). Wide blocks always take the split-KV route, whose output is
-    // the same after the merge.
-    const bool direct = tokens <= 16 && envelope.max_context <= static_cast<std::uint32_t>(direct_context_limit);
+    const bool direct = envelope.max_context <= static_cast<std::uint32_t>(direct_context_limit);
     constexpr int key_block          = 32;
     const int reduce_warps           = 4;
     const std::uint32_t context_rows = std::min(envelope.max_context, window - 1u);
@@ -236,14 +163,11 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                     static_cast<__nv_bfloat16*>(out.data)));
                 CUDA_CHECK(cudaGetLastError());
             };
-            if constexpr (Tokens > 16) {
-                partial.template operator()<false>();
-            } else if (direct) {
+            if (direct) {
                 partial.template operator()<true>();
                 return;
-            } else {
-                partial.template operator()<false>();
             }
+            partial.template operator()<false>();
             const auto reduce = [&]<int ReduceWarps>() {
                 constexpr int Rows = QH * Tokens;
                 const dim3 grid((Rows + ReduceWarps - 1) / ReduceWarps, 1, q.ne[3]);

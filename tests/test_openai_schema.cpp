@@ -1187,21 +1187,20 @@ int test_stream_response() {
         .name = "Edit", .arguments_json = R"({"file_path":"/tmp/probe.cpp"})"});
     tool_outcome.finish_reason                 = infernix::FinishReason::StopToken;
     const std::vector<std::string> tool_events = tool_stream.finish(tool_outcome);
-    const Json role_delta                      = parse_sse(tool_events[0]);
-    const Json tool_delta                      = parse_sse(tool_events[1]);
+    const Json tool_delta                      = parse_sse(tool_events[0]);
     failures += check(
-        role_delta["choices"][0]["delta"]["role"] == "assistant" &&
+        tool_delta["choices"][0]["delta"]["role"] == "assistant" &&
             tool_delta["choices"][0]["delta"].contains("tool_calls") &&
             tool_delta["choices"][0]["delta"]["tool_calls"][0]["id"].get<std::string>().starts_with(
             "call_") &&
             tool_delta["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "Edit" &&
-            parse_sse(tool_events[2])["choices"][0]["finish_reason"] == "tool_calls",
+            parse_sse(tool_events[1])["choices"][0]["finish_reason"] == "tool_calls",
         "stream encoder owns stable OpenAI tool-call shape");
     OpenAIChatStream interrupted(identity(), false);
     (void)interrupted.start();
     tool_outcome.finish_reason = infernix::FinishReason::OutputLimit;
     const auto partial_events  = interrupted.finish(tool_outcome);
-    failures += check(parse_sse(partial_events[2])["choices"][0]["finish_reason"] == "length",
+    failures += check(parse_sse(partial_events[1])["choices"][0]["finish_reason"] == "length",
                       "streamed completed call hid a later truncation");
 
     // A constrained call streams as it is generated: its first chunk opens it (id, type, name), later

@@ -6,8 +6,6 @@
 
 namespace infernix::runtime {
 
-enum class ReserveMode : std::uint8_t { Reclaim, FreeOnly };
-
 // Physical quantities are sampled from stores, never a scheduler-owned occupancy ledger.
 struct ContextResourceUsage {
     std::uint32_t state_slots                                                   = 0;

@@ -261,7 +261,7 @@ struct Harness {
                                                  static_cast<std::size_t>(l) * di * (r - 1) * rows * 2,
                                              DType::BF16, {di, r - 1, rows}));
         }
-        // k4v2: the exact window of every attention layer and row, zeroed (no tag matches).
+        // vq2/k4v2: the exact window of every attention layer and row, zeroed (no tag matches).
         window_geometry = q4::prefix::kv_window_geometry(c, storage, false, static_cast<std::uint32_t>(rows));
         if (window_geometry.present()) {
             window_backing = DeviceBuffer(window_geometry.bytes());

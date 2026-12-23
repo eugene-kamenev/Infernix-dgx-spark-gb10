@@ -331,14 +331,6 @@ route may ship and what it must show. 6.1 defines the routes and how a fast path
 6.8 record the paths and the exact-route changes with their evidence. The model-level quality
 standard a path is certified against is under revision and is not published here.
 
-**Terminology in this record.** "bit-identical" means the named comparison's outputs (an Op, a
-kernel, a hidden vector, or a named replay) have equal bits; it is not a promise that two different
-verification widths, tree shapes, artifacts or engine builds produce the same hidden state.
-"0-TV" means the proposal-law equivalence, greedy replay, or Monte-Carlo TVD bound stated with the
-claim, not universal equality across verification widths. ALDRISE V8.0 §4.4 shows that changing a
-verifier width changes accumulation order, so width/tree changes are numerical fast paths and need
-the qualification this section defines.
-
 ### 6.1 The reproducible route and the fast paths
 
 - **The reproducible route** (called the exact route until 2026-10-21; the dated records below keep
@@ -397,7 +389,7 @@ the qualification this section defines.
   kernels on every model, so an exact-route change leaves it unchanged. A faster route that couples
   requests or falls below an Op's criterion is a fast path instead. Prompt
   attention on the exact route runs P×V in FP16 for every
-  KV format; until 2026-10-13 NVFP4, K8V4 and VQ2 KV (VQ2 removed 2026-12-21) defaulted to their 8-bit forms, which are now
+  KV format; until 2026-10-13 NVFP4, K8V4 and VQ2 KV defaulted to their 8-bit forms, which are now
   the prompt-pv8 fast path. The fast INT8 and NVFP4 prompt kernels, measured when adopted, remain
   part of the exact route.
 - **The fast paths** (`infernix::FastPath`) are routes whose arithmetic differs from the exact
@@ -496,7 +488,7 @@ heads, 16-bit activations, Q4 gate/up), **35B-A3B** (16 heads, 16-bit activation
 Qwen3.8-Flash-Next **Dense8** (Q8 dense, 4-bit experts: NVIDIA, uncensored and Swift NVFP4
 Dense8), **IQ3_S** (GGUF dense, 16-bit experts: every GGUF import), **FP8** (BF16 dense, 16-bit
 experts: the official FP8 import), **recipe A** (BF16 dense, 4-bit experts) and **recipe C** (FP8
-dense, 16-bit experts). "Every format" is BF16, INT8, FP8, NVFP4, K8V4 and K4V2 KV. The
+dense, 16-bit experts). "Every format" is BF16, INT8, FP8, NVFP4, K8V4, VQ2 and K4V2 KV. The
 groupwise 27B and the 35B-A3B became request-invariant on the reproducible route in 2026-10 (6.1), so
 their request-coupling paths are listed like the others (since 2026-10-22). The NVFP4 27B variants select identical paths (each startup's
 `fast paths |` line, 2026-10-18).
@@ -1111,7 +1103,7 @@ without `preemption`).
   - NVFP4 (fast kernel, over more than 768 visible keys) and K8V4: probabilities against each
     tile's own row maximum and decoded V under a per-tile power-of-two shift are rounded to E4M3,
     on block-scaled E4M3 Tensor Cores with FP32 accumulation.
-  - K4V2: the VQ prompt kernel's integer form over the tile's INT8 V rows.
+  - VQ2 and K4V2: the VQ prompt kernel's integer form over the tile's INT8 V rows.
 - **Op qualification:** each form has its own named criterion in the attention suite
   (`attention_criterion` with 8-bit P×V).
 - **History.** Until 2026-10-13 NVFP4, K8V4 and VQ2 KV ran these forms by default, adopted on
@@ -1138,7 +1130,7 @@ without `preemption`).
   is under a fifth of its cap (largest INT8 at 2-4K, 1.1e-3 against 5.8e-3). An earlier partial
   run (INT8 KV, 896 and 3,584 tokens only) gave KL excess 4.7e-5 (bound 3.7e-4).
 
-  NVFP4, K8V4 and K4V2 KV select no decode fast path, and prompt-pv8 changes only prompt
+  NVFP4, K8V4, VQ2 and K4V2 KV select no decode fast path, and prompt-pv8 changes only prompt
   kernels, so the prefill criteria decide them. INT8 KV also runs `decode-split64`, so the pair
   needs the decode criteria too, and it **fails** them. Under the first, NLL-based decode gate:
   NLL excess 2.4e-3 with bound 1.19e-2 against a 1.55e-3 budget. Under the KL decode gate,
@@ -1503,7 +1495,7 @@ without `preemption`).
   161.6 → 146.6 / 150.5) follow `--draft-tokens auto`, whose rounds averaged 2.29-3.02 tokens in
   identical configurations, and are not a measurement of the path.
 
-**`fp8-a8-pair`: two E4M3 activation terms in recipe C's FP8 projections (recipe C with BF16, FP8, NVFP4, K8V4 or K4V2 KV).**
+**`fp8-a8-pair`: two E4M3 activation terms in recipe C's FP8 projections (recipe C with BF16, FP8, NVFP4, K8V4, VQ2 or K4V2 KV).**
 - **What changes:** prefill-width calls of Flash-Next's row-FP8 dense problems carry each 16-bit
   activation as two E4M3 terms on the 8-bit Tensor Core path, admitted per problem where faster
   than the exact route (cold L2, graph): [16384, 2560] from T = 33, [13312, 2560] from 97,
@@ -1556,7 +1548,7 @@ without `preemption`).
   | NVFP4 | 3.7e-4 (2.3e-3) | 5.3e-4 (3.2e-3) | -5.1e-3 | 1.15 | passes |
   | K4V2 | 1.8e-3 (3.3e-3) | 2.0e-3 (4.3e-3) | 7.1e-3 | 0.93 | passes |
 
-  `fp8-a8-pair` is registered on FP8, NVFP4, K8V4 and K4V2 (FP8's TV bound, 0.96 of its
+  `fp8-a8-pair` is registered on FP8, NVFP4, K8V4, VQ2 and K4V2 (FP8's TV bound, 0.96 of its
   budget, is the closest margin), and since 2026-10-21 on BF16: against the precise reference its
   prefill gate beside `expert-a4-residual` passes (quick corpus, 896 and 7,168 tokens: KL excess bound
   4.5e-4, top-1 1.6e-3, p99.9 KL ratio 1.03), its decode gate (MTP at concurrency 2) was a near pass at

@@ -1072,7 +1072,6 @@ private:
         result.content                         = std::move(request->content);
         result.reasoning                       = std::move(request->reasoning);
         result.constraint                      = request->output.constraint_observation();
-        result.ablation_gate                   = std::move(request->ablation_gate);
         result.tool_calls                      = request->output.take_tool_calls();
         result.tool_call_parse                 = request->output.tool_call_parse_diagnostics();
         result.reasoning_tokens                = request->output.reasoning_tokens();
@@ -1269,9 +1268,6 @@ private:
         request->generation_timings = finished.timings;
         request->speculative_stats  = std::move(finished.speculative);
         request->constrained_draws  = std::move(finished.constrained_draws);
-        if constexpr (requires { finished.ablation_gate; }) {
-            request->ablation_gate = std::move(finished.ablation_gate);
-        }
         if constexpr (requires { finished.expert_cache; }) { request->expert_cache = finished.expert_cache; }
         if constexpr (requires { finished.cache_created_prompt_tokens; }) {
             request->cache_created_prompt_tokens = finished.cache_created_prompt_tokens;

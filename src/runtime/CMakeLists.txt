@@ -5,7 +5,6 @@ add_library(infernix_runtime_support STATIC
   engine/public_types.cpp
   prefix_cache/block_hash.cpp
   prefix_cache/host_slab_store.cpp
-  prefix_cache/paged_cache.cpp
   prefix_cache/persist_file.cpp
   prefix_cache/prefix_index.cpp
   prefix_cache/prefix_index_host.cpp
@@ -17,7 +16,6 @@ add_library(infernix_runtime_support STATIC
   prefix_cache/fp32_row_codec.cpp
   prefix_cache/source_policy.cpp
   prefix_cache/tap_planner.cpp
-  speculative/ngram.cpp
 )
 infernix_internal_includes(infernix_runtime_support)
 target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infernix::json)
@@ -30,8 +28,6 @@ add_library(infernix_engine STATIC
   engine/qwen4_exp_instance.cpp
   engine/nemochonk_instance.cpp
   engine/inkling2_instance.cpp
-  engine/muse_glimmer_instance.cpp
-  engine/muse_glimmer_link_shim.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )

@@ -24,7 +24,7 @@ namespace {
 
 // The drafter geometry under test (run_profile): hidden width H and G = H / 16 groups.
 std::int32_t g_hidden = 0;
-constexpr std::int32_t kMaximumWidth = 24;
+constexpr std::int32_t kMaximumWidth = 16;
 std::int32_t g_groups = 0;
 constexpr std::int32_t kTaps         = 2;
 constexpr std::int32_t kSides        = 2;
@@ -211,12 +211,12 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows) {
     DeviceBuffer base_device       = to_device(base_kernel);
     DeviceBuffer delta_device      = to_device(finish_delta);
     const std::size_t capacity     = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        g_hidden, input_rows, 2, 24, 1, kMaximumBatch);
+        g_hidden, input_rows, 2, 16, 1, kMaximumBatch);
 
     Tensor base(base_device.p, DType::BF16, {g_hidden, kTaps, kSides});
     const Weight weight = projection_weight.view();
     int failures        = 0;
-    for (int width = 2; width <= 24; ++width)
+    for (int width = 2; width <= 16; ++width)
         for (int batch_size = 1; batch_size <= 8; ++batch_size) {
             const std::size_t bytes =
                 static_cast<std::size_t>(g_hidden) * width * batch_size * sizeof(std::uint16_t);

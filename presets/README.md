@@ -1,87 +1,146 @@
-# Model launchers
+# Launcher presets
 
-There is one launcher per downloadable model, and each launcher reads the matching TOML recipe in
-[`../recipes/`](../recipes/README.md). The pattern follows
-[Wallawalla47's Infernix repository](https://github.com/Wallawalla47/Infernix): the script selects the
-artifact, its companion drafter and the published model settings, then runs `infernix-serve`.
-
-| Download selection | Launcher | Recipe |
-|---|---|---|
-| `qwen38fn` | [`qwen38fn.sh`](qwen38fn.sh) | [`qwen38fn.toml`](../recipes/qwen38fn.toml) |
-| `qwen4` | [`qwen4-35b-a3b.sh`](qwen4-35b-a3b.sh) | [`qwen4-35b-a3b.toml`](../recipes/qwen4-35b-a3b.toml) |
-| `inkling2` | [`inkling2-mini.sh`](inkling2-mini.sh) | [`inkling2-mini.toml`](../recipes/inkling2-mini.toml) |
-| `nemochonk-nano` | [`nemochonk-nano.sh`](nemochonk-nano.sh) | [`nemochonk-nano.toml`](../recipes/nemochonk-nano.toml) |
-| `muse-glimmer` | [`muse-glimmer.sh`](muse-glimmer.sh) | [`muse-glimmer-1.5-30b.toml`](../recipes/muse-glimmer-1.5-30b.toml) |
-
-`qwen38fn` is the download name for Qwen3.8-Flash-Next. Companion artifacts (the Qwen4 DSpine2 and
-DFlash2-IncoAI drafters, its optional LoRA, the Inkling 2 Mini DFlash2 drafter and the shared Qwen3.8
-n-gram volume) are selected by their target model's download and launcher.
-
-Run `./install.sh --model NAME` to build and download one selection, then run its launcher. The
-launchers expect `build-native/apps/infernix-serve` and the default `models/` tree. `MODELS_DIR=/data/models`
-selects another root; `BINARY=/path/to/infernix-serve` selects another binary, and
-`MODEL`, `NGRAM`, `DRAFT` and `RECIPE` override resolved files. Every launcher checks the binary,
-artifact, companion files and recipe before starting, passes `--help` through to `infernix-serve`,
-and forwards extra server options after its name.
+Scripts that start `infernix-serve` directly, one per recipe in [`../recipes/`](../recipes/README.md),
+with the Qwen3.8-Flash-Next **FastQ-RHT16** artifact (and Qwen4-35B-A3B and Inkling 2 Mini) on DGX
+Spark GB10. They do not build and do not download anything: build `infernix-serve` first and place the
+artifact where the defaults expect it (or set `MODEL`/`NGRAM`).
 
 ```bash
-./tools/download_models.sh --qwen38fn
-./presets/qwen38fn.sh
-
-# Qwen4-35B-A3B: 8 lanes, 262K context, 524K shared FP8 KV pool, DSpine2, --ban-cjk
-./presets/qwen4-35b-a3b.sh
-
-# Same, with the optional Multilingual-Fix lm_head LoRA (off by default)
-QWEN4_LORA=1 ./presets/qwen4-35b-a3b.sh
-QWEN4_LORA=/data/adapters/qwen4/peft QWEN4_LORA_SCALE=0.8 ./presets/qwen4-35b-a3b.sh
-
-# DSpine2 alternative to the default DFlash2-IncoAI drafter (the artifact comes with --qwen4)
-QWEN4_SPEC=dspine ./presets/qwen4-35b-a3b.sh
-
-# NemoChonk-Nano-95B-A7B-Preview: 8 lanes, 262K context, 524K shared FP8 KV pool, vision, MTP + n-gram
-./presets/nemochonk-nano.sh
-
-# Muse Glimmer 1.5 30B: 4 lanes, 1M context, INT8 KV, DFlash2, vision
-./presets/muse-glimmer.sh
-
-# Inkling 2 Mini: Eugene's single window (1 lane, 1,048,576 tokens, INT8 KV, DFlash2)
-./presets/inkling2-mini.sh
+ninja -C build-native infernix-serve
+./presets/qwen3.8-fastq-262k-1lane.sh
 ```
 
-All presets listen on `127.0.0.1:8080` unless `HOST`/`PORT` or `--host`/`--port` are passed. The
-Qwen4 preset's `QWEN4_LORA` is optional and off by default; `ban-cjk = true` stays in the recipe in
-both modes (66,541 of 248,077 tokens excluded), so Chinese/Japanese/Korean output is impossible. With
-a LoRA adapter on `lm_head` the preset drops `--fast-path screened-lm-head`; the runtime refuses that
-combination. `QWEN4_SPEC` overrides the recipe's speculative backend.
+Every script accepts extra `infernix-serve` options after its name and passes them through:
 
-## Benchmark evidence and limits
+```bash
+PORT=8000 ./presets/qwen3.8-fastq-262k-4lane.sh --reasoning-effort medium
+./presets/qwen3.8-fastq-exact.sh --greedy --host 0.0.0.0 --port 8000
+```
 
-The numbers below were measured on this host with llama-benchy 0.4.0 against the
-`v1.0.0-318-gb7a70514f-dirty` build on 2026-12-21: pp2048/tg128/depth 0, concurrency 1/2/4 (plus 8 for
-Qwen4), two runs, server default temperature 1.0, `gpt2` tokenizer fallback. Decode throughput at
-temperature 1.0 varies with the sampled drafts (run-to-run c1 means of 118.8–134.4 tok/s on the same
-  Qwen4 config), so treat small differences as unresolved; see [`../recipes/README.md`](../recipes/README.md)
-  for the full table and the earlier Qwen3.8 evidence.
+| Script | Recipe | Use |
+|---|---|---|
+| `qwen3.8-fastq-262k-1lane.sh` | `qwen3.8-fastq-262k-1lane.toml` | one session at the full native 262,144-token window (fastest single stream) |
+| `qwen3.8-fastq-1m-1lane.sh` | `qwen3.8-fastq-1m-1lane.toml` | one session at the YaRN-extended 1,048,576-token window |
+| `qwen3.8-fastq-524k-2lane.sh` | `qwen3.8-fastq-524k-2lane.toml` | two sessions at the YaRN-extended 524,288-token window |
+| `qwen3.8-fastq-262k-4lane-524k-pool.sh` | `qwen3.8-fastq-262k-4lane-524k-pool.toml` | four lanes at the native window sharing one 524K-token KV pool, general mixed serving |
+| `qwen3.8-fastq-262k-4lane.sh` | `qwen3.8-fastq-262k-4lane.toml` | four sessions, each at the full native window |
+| `qwen3.8-fastq-262k-8lane-nvfp4.sh` | `qwen3.8-fastq-262k-8lane-nvfp4.toml` | eight subagent sessions, NVFP4 KV |
+| `qwen3.8-fastq-exact.sh` | `qwen3.8-fastq-exact.toml` | deterministic reference route: BF16 KV, no fast paths, no speculation |
 
-- **Qwen3.8-Flash-Next (`qwen38fn`)**: keeps Eugene's 4-lane native-window profile with
-  `decode-share = 0`; the recorded official-tokenizer llama-benchy A/B measured c1 89.7 / c2 101.7 /
-  c4 146.8 generated tok/s. The artifact is not present in this checkout, so it was not re-run today.
-- **Qwen4-35B-A3B**: DFlash2-IncoAI is the default drafter (direct auto T=1: c1 122.2, c2 163.3,
-  c4 247.1, c8 **288.5 tg**; DSpine2 119.2/155.4/204.3/269.5), and it was faster in decode on all
-  four practical test prompts. `QWEN4_SPEC=dspine` selects the DSpine2 artifact automatically for
-  the accepted-length mode: Tencent's card reports mean accepted length 4.02 vs IncoAI 3.14; our
-  full-block GB10 check measured 3.67 vs 3.05 at ~2K and 3.47 vs 3.38 at 32K. DSpine2's fixed
-  multi-row width 4 + proposal cap measured c4 224.7 vs 209.5 tg and c8 **273.3 vs 250.0 tg**
-  (+7.3% / +9.3% over the old D-Cut policy) when that drafter is selected; `QWEN4_DSPINE_CANDIDATES=256`
-  is the opt-in accepted-length setting. The fast-path bundle plus
-  `--fast-path hc-i8-residual --fast-path qsa-blk8-pool` raised prefill from about 6.1k to 6.9k tok/s.
-- **NemoChonk-Nano**: the recipe now carries PR #32's latest sampling alignment; measured c1 3,421 pp /
-  77.1 tg, c2 3,525 / 123.4, c4 3,542 / 168.2.
-- **Muse Glimmer**: the calibrated MLP now runs its static A4 route at every width; CLI prefill on
-  the 2,370-token prompt at `prefill-chunk = 512` measured **2.02k tok/s vs 1.03k** with the old
-  A16 fallback (+~95%), and **2.23–2.25k** with the fused M2 MLP (+~11–12% over split-A4). The
-  recipe keeps `prefill-chunk = 512` and decode was too noisy to claim. M2 fused-vs-split-A4 is
-  not bit-signed (PPL 6.27646 vs 6.28103); the official A4 quality gate remains open.
-- **Inkling 2 Mini**: no current llama-benchy result for the selected single-window configuration; the
-  artifact is not present in this checkout. Its launch values are Eugene's validated recipe and are not
-  claimed as a benchmark winner here.
+The binary listens on `127.0.0.1:8080` by default. Set `HOST`/`PORT` (or pass `--host`/`--port`) to
+change it. `_qwen3_8_common.sh` is the shared launcher and is not meant to be run on its own.
+
+## Qwen3.8-Flash-Next abliterated (uncensored, Huihui)
+
+The `qwen3.8-uncensored-*.sh` launchers run the Huihui-abliterated NVIDIA FP4-Local conversion
+(`wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix`, three parts) with the same
+recipes, serving profiles and shared n-gram volume as the FastQ launchers above:
+
+| Script | Recipe | Use |
+|---|---|---|
+| `qwen3.8-uncensored-262k-1lane.sh` | `qwen3.8-fastq-262k-1lane.toml` | one session at the full native 262,144-token window |
+| `qwen3.8-uncensored-1m-1lane.sh` | `qwen3.8-fastq-1m-1lane.toml` | one session at the YaRN-extended 1,048,576-token window |
+| `qwen3.8-uncensored-524k-2lane.sh` | `qwen3.8-fastq-524k-2lane.toml` | two sessions at the YaRN-extended 524,288-token window |
+| `qwen3.8-uncensored-262k-4lane-524k-pool.sh` | `qwen3.8-fastq-262k-4lane-524k-pool.toml` | four lanes at the native window sharing one 524K-token KV pool |
+| `qwen3.8-uncensored-262k-4lane.sh` | `qwen3.8-fastq-262k-4lane.toml` | four sessions, each at the full native window |
+| `qwen3.8-uncensored-262k-8lane-nvfp4.sh` | `qwen3.8-fastq-262k-8lane-nvfp4.toml` | eight subagent sessions, NVFP4 KV |
+| `qwen3.8-uncensored-exact.sh` | `qwen3.8-fastq-exact.toml` | deterministic reference route: BF16 KV, no fast paths, no speculation |
+
+Download it once with `./tools/download_models.sh --uncensored`. The artifact is the bit-exact NVIDIA
+FP4-Local checkpoint with Huihui's abliteration (the card measures +0.21 % perplexity, KL 0.018 and
+95.2 % top-1 agreement against the non-abliterated conversion). It has no guardrails: it answers
+requests the aligned model declines, and its output is unfiltered. `MODEL`/`NGRAM` override the
+defaults; the shared Qwen3.8 n-gram now lives in
+`models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/`. The orcarouter uncensored
+conversion or another drive can be selected with those overrides.
+
+## Qwen4-35B-A3B (NVFP4 FastQ-RHT16)
+
+The `qwen4-35b-a3b-*.sh` launchers run the NVFP4 FastQ-RHT16 artifact (one `.infernix` file plus its
+own 20.5 GB n-gram volume) with the native 1,048,576-token context:
+
+| Script | Recipe | Use |
+|---|---|---|
+| `qwen4-35b-a3b-262k-1lane.sh` | `qwen4-35b-a3b-262k-1lane.toml` | one session at 262,144 tokens, the artifact launcher's default window |
+| `qwen4-35b-a3b-1m-1lane.sh` | `qwen4-35b-a3b-1m-1lane.toml` | one session at the full native 1,048,576-token window |
+| `qwen4-35b-a3b-1m-2lane.sh` | `qwen4-35b-a3b-1m-2lane.toml` | two sessions at the full native 1,048,576-token window |
+| `qwen4-35b-a3b-1m-4lane.sh` | `qwen4-35b-a3b-1m-4lane.toml` | four sessions at the full native 1,048,576-token window |
+| `qwen4-35b-a3b-524k-2lane.sh` | `qwen4-35b-a3b-524k-2lane.toml` | two sessions at 524,288 tokens each |
+| `qwen4-35b-a3b-262k-4lane-524k-pool.sh` | `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | four lanes at 262,144 tokens sharing one 524K-token KV pool |
+| `qwen4-35b-a3b-262k-8lane-524k-pool.sh` | `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | eight lanes at 262,144 tokens sharing one 524K-token KV pool |
+| `qwen4-35b-a3b-exact.sh` | `qwen4-35b-a3b-exact.toml` | deterministic reference route: BF16 KV, no fast paths, no speculation |
+
+Download the target artifact with `./tools/download_models.sh --qwen4` and the default `DFlash2-IncoAI`
+drafter with `hf download agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix --local-dir models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix`.
+All non-exact Qwen4 recipes enable `--vision`, `DFlash2-IncoAI` (`--lm-head-draft`), `expert-a4-activations`,
+and `a8-activations`, keep the ~19 GiB n-gram table in RAM, use the chat template bundled in the artifact,
+and default `reasoning-effort` to `high`. They share
+[`_qwen4_35b_common.sh`](_qwen4_35b_common.sh), which resolves the artifact under
+`models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/` and enables the GB10 decode + prefill optimizations by
+default (all env-overridable; pinned off for `qwen4-35b-a3b-exact.sh`):
+`INFERNIX_DRAFT_EXPERT_PRUNE=0.10`, `INFERNIX_ADAPTIVE_GAMMA=1`, `INFERNIX_TIERED_LM_HEAD=1`
+(`--fast-path screened-lm-head`, `INFERNIX_TMP_SCREENED_VERIFY=0`), `INFERNIX_PREFILL_MOE_A4_TERMS=1`,
+and `INFERNIX_PREFILL_NVFP4_A4_TERMS=1`. See [`../recipes/README.md`](../recipes/README.md) and
+[`../docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for measured performance
+comparisons and reproducible benchmark commands. Set `MODELS_DIR`, `MODEL_DIR`, `MODEL`, `NGRAM`, `BINARY`,
+`HOST`, `PORT` to override.
+
+## Inkling 2 Mini
+
+| Script | Recipe | Use |
+|---|---|---|
+| `inkling2-mini-1m-4lane.sh` | `inkling2-mini-1m-4lane.toml` | four sessions at the full native 1,048,576-token window (~66 GiB KV) |
+| `inkling2-mini-524k-8lane.sh` | `inkling2-mini-524k-8lane.toml` | eight sessions at 524,288 tokens (~66 GiB KV) |
+| `inkling2-mini-1m-single.sh` | `inkling2-mini-1m-single.toml` | one session at 1,048,576 tokens (~16.5 GiB), leaving the rest of the memory free |
+
+```bash
+./tools/download_models.sh --inkling2
+./presets/inkling2-mini-1m-single.sh
+```
+
+They share [`_inkling2_common.sh`](_inkling2_common.sh), which resolves the artifact and its DFlash2
+drafter under `models/Inkling-2-Mini-Infernix/` and exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`. Set
+`MODEL_DIR`/`MODEL`/`DRAFT` to point elsewhere, or `BINARY`, `HOST`, `PORT`.
+
+## NemoChonk-Nano-95B-A7B-Preview (NVFP4 / MXFP4)
+
+| Script | Recipe | Use |
+|---|---|---|
+| `nemochonk-nano-fast.sh` | `nemochonk-nano-fastest.toml` | eight lanes at 262,144 max context (512K shared block-paged prefix KV pool), `--vision` (Pixtral + Mistral3 `patch_merge`), 16,384 prefill chunks, adaptive MTP + SuffixAutomaton n-gram |
+
+```bash
+./tools/download_models.sh --nemochonk-nano
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
+```
+
+Resolves `models/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix`
+and exports the GB10 fast-path defaults (`INFERNIX_PREFILL_NVFP4_A4_TERMS=1`,
+`INFERNIX_PREFILL_MOE_MASS_CAP=0.20`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
+`INFERNIX_DRAFT_EXPERT_PRUNE=0.15`). Set `MODELS_DIR`/`MODEL_DIR`/`MODEL`/`RECIPE`/`BINARY`/`HOST`/`PORT` to override.
+
+## Environment
+
+| Variable | Default |
+|---|---|
+| `MODELS_DIR` | `models/` (repository root) |
+| `MODEL` | `${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix` |
+| `NGRAM` | `${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram` |
+| `BINARY` | `build-native/apps/infernix-serve` |
+| `HOST` | the binary's default (`127.0.0.1`) |
+| `PORT` | the binary's default (`8080`) |
+| `INFERNIX_DRAFT_EXPERT_PRUNE` | `0.10` (`0.0` for `qwen3.8-fastq-exact.sh`) |
+| `EXPERT_TAIL_SKIP` | `0` (off; passed as `--expert-tail-skip` when non-zero) |
+
+The `qwen3.8-uncensored-*.sh` launchers default `MODEL` to the Huihui artifact (part 1 of 3 under
+`models/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix/`) and `NGRAM` to the shared volume;
+the other variables and the `expert-a4-activations`/exact-route behavior of the recipes apply unchanged.
+
+The launchers export `INFERNIX_DRAFT_EXPERT_PRUNE` (the repository's default draft-expert pruning on
+GB10) and pin it to `0` for the qwen3.8-fastq-exact route, because the prune is a fast path that would
+leave that route. The five fast recipes enable `expert-a4-activations` (the repository's FastQ-RHT16
+default, which changes the output bits; validate with the quality gate for scored work);
+`qwen3.8-fastq-exact` stays on 16-bit activations. `tools/run_server.sh fastq` resolves its paths from `/opt/etc/models` instead; if you use that
+layout, set `MODEL=`/`NGRAM=` here.
+
+The scripts change to the repository root before launching, so the recipes' repository-relative
+`chat-template` path resolves regardless of where you run them from.

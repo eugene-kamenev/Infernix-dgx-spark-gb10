@@ -169,7 +169,7 @@ public:
     // reserves the slabs (nothing when none could be reserved: the capture is skipped) and the
     // events the lane's next writes to each group wait on (staged_events, layer order).
     [[nodiscard]] std::optional<std::uint64_t> open_staged_capture(bool tail, double claim);
-    void capture_group(std::uint64_t staged, std::uint32_t group, std::uint32_t lane, std::uint32_t frontier,
+    void capture_group(std::uint64_t staged, std::uint32_t group, std::uint32_t lane,
                        std::optional<DeviceKVPageHandle> tail_page, cudaStream_t producer);
     [[nodiscard]] std::span<const cudaEvent_t> staged_events(std::uint64_t staged) const;
     // Every group copied; `capture` as `capture` takes it (claim and tail as opened). Published when
@@ -252,14 +252,12 @@ private:
         bool tail = false;
         std::vector<cudaEvent_t> events; // decoder layers, then MTP; each recorded once its group is copied
         std::uint32_t copied = 0;        // groups copied
-        std::uint32_t frontier = 0;      // the groups' (each copy's the same)
     };
     // The image's segments, as HostImage takes them.
     [[nodiscard]] std::vector<std::byte*> image_segments(const runtime::prefix_cache::HostImageReservation& image) const;
     // Group g's copy-out (its layer's planes of a tail page first) on the transfer stream.
-    void copy_capture_group(std::uint32_t group, std::uint32_t lane, std::uint32_t frontier,
-                            const HostImage& destination, std::byte* tail_record, std::uint32_t tail_group,
-                            std::optional<DeviceKVPageHandle> tail_page);
+    void copy_capture_group(std::uint32_t group, std::uint32_t lane, const HostImage& destination,
+                            std::byte* tail_record, std::uint32_t tail_group, std::optional<DeviceKVPageHandle> tail_page);
     struct PendingWrite {
         std::vector<runtime::prefix_cache::NodeRef> nodes;
         cudaEvent_t done = nullptr;

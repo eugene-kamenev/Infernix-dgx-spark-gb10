@@ -1,14 +1,12 @@
 #pragma once
 
-// Hysteresis-guarded adaptive verify-width downshift for the DFlash2 block drafter.
+// Hysteresis-guarded adaptive verify-width downshift for block drafters (DFlash2 / DSpark16).
 //
-// A wide draft block (e.g. gamma=7 for DFlash2) amortizes target decode
+// A wide draft block (e.g. gamma=15 for DSpark16 or gamma=7 for DFlash2) amortizes target decode
 // bandwidth on structured code/math where 4-15 drafts are accepted per round, but wastes target
 // MoE/projection work on high-entropy prose where 0-1 drafts are accepted. This controller narrows
 // only the verified prefix width for single-sequence flat rounds while keeping the drafter's full
-// proposal pass unchanged, preserving the target sampling law. "0-TV" here is the proposal-law
-// sense; different verify widths are numerical fast-path choices and are not claimed to share
-// hidden-state or output bits.
+// proposal pass unchanged, preserving 0-TV exact verification semantics.
 
 #include <algorithm>
 #include <cstdint>

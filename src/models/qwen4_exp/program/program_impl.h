@@ -24,7 +24,6 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "models/qwen4_exp/execution/dflash2.h"
-#include "models/qwen4_exp/execution/dspine2.h"
 #include "models/qwen4_exp/execution/forward.h"
 #include "runtime/speculative/draft_length.h"
 #include "text/script_ban.h"
@@ -476,8 +475,8 @@ struct MtpIo {
 // tokens' or layer walk's context positions [window], its count and its lane. Everything before `ids`
 // is uploaded per proposal.
 struct DFlash2Io {
-    std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, gate = 0, ids = 0, positions = 0, drafts = 0,
-                confidence = 0, candidates = 0,
+    std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, ids = 0, positions = 0, drafts = 0, confidence = 0,
+                candidates = 0,
                 q = 0, verify_candidates = 0, verify_q = 0, context_positions = 0, context_count = 0, context_slot = 0,
                 words = 0;
 };
@@ -524,10 +523,7 @@ struct DeviceLayout {
     // (every column of a decode or verification round) then a call region (a prefill call's or layer
     // walk's last window), and their bytes; the context ring of every lane, the drafter's io and its
     // configuration.
-    // dspine2: the rounds' drafter is DSpine2 (docs/maintainer/dspine2.md), in its round geometry.
-    bool dflash2 = false, dspine2 = false;
-    std::uint32_t dspine2_candidates = 0;
-    std::int32_t verify_rows         = 1;
+    bool dflash2 = false;
     std::int32_t dflash_k = 0, dflash_round_columns = 0, dflash_columns = 0;
     std::size_t dflash_features = 0, dflash_ring = 0;
     CyclicKVCacheLayout dflash_ring_layout;
@@ -674,8 +670,6 @@ public:
         // DFlash2: the context ring holds every position below this one (state_tokens at every
         // settled point, except after a resume from a tap inside a prefill layer walk).
         std::uint32_t dflash_frontier = 0;
-        // DSpine2: the positions up to dflash_frontier the ring holds without a gap.
-        std::uint32_t dflash_run = 0;
         // Draft-length policy (design 11.3): conditional acceptance of each draft position.
         std::array<double, 8> mtp_accept{};
         std::uint64_t mtp_policy_rounds = 0;
@@ -718,15 +712,15 @@ public:
             throw std::invalid_argument("Qwen4Exp: MTP needs 1..7 draft tokens");
         }
         // Verification widths up to 8 keep the dense routes column-invariant (design 11.3).
-        if ((config.dflash2 || config.dspine2) && (o.dflash2_draft_tokens == 0 || o.dflash2_draft_tokens > 7 || config.mtp)) {
-            throw std::invalid_argument("Qwen4Exp: DFlash2/DSpine2 needs 1..7 draft tokens and no MTP drafter");
+        if (config.dflash2 && (o.dflash2_draft_tokens == 0 || o.dflash2_draft_tokens > 7 || config.mtp)) {
+            throw std::invalid_argument("Qwen4Exp: DFlash2 needs 1..7 draft tokens and no MTP drafter");
         }
         // Its drafts are verified with their laws (sparse acceptance, which serves one token domain).
-        if ((config.dflash2 || config.dspine2) &&
+        if (config.dflash2 &&
             !sparse_acceptance(public_tokens, 1 + std::max(static_cast<std::int32_t>(o.ngram_draft_tokens),
                                                           static_cast<std::int32_t>(o.dflash2_draft_tokens)),
                                static_cast<std::int32_t>(o.max_concurrency))) {
-            throw std::invalid_argument("Qwen4Exp: DFlash2/DSpine2 needs the sparse acceptance's token domain");
+            throw std::invalid_argument("Qwen4Exp: DFlash2 needs the sparse acceptance's token domain");
         }
         DeviceLayout d;
         d.lanes         = static_cast<std::int32_t>(o.max_concurrency);
@@ -739,29 +733,18 @@ public:
             constexpr auto grid = static_cast<std::int32_t>(kGdnGrid);
             d.chunk             = std::max(grid, d.chunk / grid * grid);
         }
-        d.mtp_k              = d.mtp ? static_cast<std::int32_t>(o.mtp_draft_tokens) : 0;
-        d.dspine2            = config.dspine2.has_value();
-        d.dflash2            = config.dflash2.has_value() || d.dspine2;
-        d.dspine2_candidates = d.dspine2 ? config.dspine2->candidates : 0U;
-        d.dflash_k           = d.dflash2 ? static_cast<std::int32_t>(o.dflash2_draft_tokens) : 0;
-        d.dflash2_config     = d.dspine2 ? std::optional<DFlash2Config>(dspine2_round_config(*config.dspine2))
-                                         : config.dflash2;
-        d.max_width          = 1 + std::max({static_cast<std::int32_t>(o.ngram_draft_tokens), d.mtp_k, d.dflash_k});
-        d.verify_rows        = o.pair_speculation ? static_cast<std::int32_t>(o.max_concurrency) : 1;
+        d.mtp_k         = d.mtp ? static_cast<std::int32_t>(o.mtp_draft_tokens) : 0;
+        d.dflash2       = config.dflash2.has_value();
+        d.dflash_k      = d.dflash2 ? static_cast<std::int32_t>(o.dflash2_draft_tokens) : 0;
+        d.dflash2_config = config.dflash2;
+        d.max_width     = 1 + std::max({static_cast<std::int32_t>(o.ngram_draft_tokens), d.mtp_k, d.dflash_k});
         d.columns       = std::max(d.chunk, d.lanes * d.max_width);
         d.pages_per_row = (dim(o.max_context) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        // Page counts in wide arithmetic: the token sum and its rounding overflow 32 bits at the largest options.
-        const std::uint64_t kv_tokens = o.kv_capacity_tokens != 0
-                                            ? std::uint64_t{o.kv_capacity_tokens}
-                                            : std::uint64_t{o.max_context} * o.max_concurrency;
-        std::uint64_t kv_pages_wide = (kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        const auto kv_tokens = o.kv_capacity_tokens != 0 ? o.kv_capacity_tokens : o.max_context * o.max_concurrency;
+        d.kv_pages      = (kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::int32_t lanes = d.lanes, W = d.max_width;
         // One copy-on-write page per lane, so a whole-extent resume always fits (design §19.3.1).
-        if (o.prefix_cache) { kv_pages_wide += static_cast<std::uint32_t>(lanes); }
-        if (kv_pages_wide > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::invalid_argument("the KV pool's page count does not fit 32 bits");
-        }
-        d.kv_pages = static_cast<std::uint32_t>(kv_pages_wide);
+        if (o.prefix_cache) { d.kv_pages += static_cast<std::uint32_t>(lanes); }
         const std::size_t width = c.residual_width(), di = c.qsa.index_head_dim, r = c.qsa.compress_ratio;
 
         // Recurrent state: one slot per lane; the PLE history; one QSA tail slab per attention
@@ -932,7 +915,7 @@ public:
         // The DFlash2 drafter: the target features of every verification column or a call's last
         // window, every lane's context ring and the drafter's io.
         if (d.dflash2) {
-            const DFlash2Config& f = *d.dflash2_config;
+            const DFlash2Config& f = *config.dflash2;
             d.dflash_round_columns = lanes * W;
             d.dflash_columns       = d.dflash_round_columns + dim(f.window);
             d.dflash_features      = align(2ULL * f.feature_width(c.hidden_size) * static_cast<std::size_t>(d.dflash_columns));
@@ -951,7 +934,6 @@ public:
             d.dflash_io.frontiers         = take(L);
             d.dflash_io.valid             = take(L);
             d.dflash_io.slots             = take(L);
-            d.dflash_io.gate              = d.dspine2 ? take(sizeof(GraphGateDraftLength) / 4) : take(0);
             d.dflash_io.ids               = take((K + 1) * L);
             d.dflash_io.positions         = take((K + 1) * L);
             d.dflash_io.drafts            = take(K * L);
@@ -1142,7 +1124,7 @@ public:
                                               d.token_domain, ops::SpeculativeAcceptExecutionEnvelope{}, 1, W - 1, 1,
                                               lanes));
             }
-            if (o.univer_trees && (d.mtp || d.dflash2) && W > 2 && W <= ops::kSpeculativeTreeMaxNodes) {
+            if (o.univer_trees && W > 2 && (d.mtp || d.dflash2) && W <= ops::kSpeculativeTreeMaxNodes) {
                 accept = std::max(
                     accept, ops::speculative_accept_sparse_tree_workspace_capacity_bytes(d.token_domain, W, 1, lanes));
             }
@@ -1159,10 +1141,8 @@ public:
                                         o.lora_rank) +
                                         ops::sampling_workspace_capacity_bytes(d.token_domain, 1, lanes));
         }
-        // The DFlash2/DSpine2 drafter runs between Forward calls, in the same arena.
-        if (d.dspine2) {
-            bytes = std::max(bytes, execution::DSpine2::workspace_bytes(c, lanes, o.max_context, d.dspine2_candidates));
-        } else if (d.dflash2) {
+        // The DFlash2 drafter runs between Forward calls, in the same arena.
+        if (d.dflash2) {
             bytes = std::max(bytes, execution::DFlash2::workspace_bytes(c, *d.dflash2_config, lanes, d.dflash_k + 1,
                                                                         dim(d.dflash2_config->window), o.max_context));
         }
@@ -1221,7 +1201,7 @@ public:
           plan_(plan_device(options_, parameters.model.config(), dim(parameters.model.resources().public_token_count))) {
         const auto& head = parameters_.draft_head;
         mtp_             = parameters_.mtp.has_value();
-        dflash2_         = parameters_.dflash2.has_value() || parameters_.dspine2.has_value();
+        dflash2_         = parameters_.dflash2.has_value();
         if (dflash2_ != plan_.dflash2) { throw std::logic_error("Qwen4Exp: the bound DFlash2 drafter differs from its configuration"); }
         if (mtp_ != plan_.mtp || (mtp_ && (head.rows ? dim(head.rows->weight.n) : dim(c_.vocab_size)) != plan_.head_rows)) {
             throw std::logic_error("Qwen4Exp: the bound drafter differs from its configuration");
@@ -1543,14 +1523,6 @@ public:
         for (auto& event : overlap_.shared_events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
         experts.shared_stream = overlap_.shared_stream;
         experts.shared_events = overlap_.shared_events;
-        // The branch a graphed DFlash2 commit runs its fold, tails and PLE commit on, beside the
-        // drafter's context (commit_body; device-resident experts only).
-        if (options_.device_experts) {
-            CUDA_CHECK(cudaStreamCreateWithPriority(&overlap_.commit_stream, cudaStreamNonBlocking, side_priority));
-            for (auto& event : overlap_.commit_events) {
-                CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-            }
-        }
         // The stream on which a forked call's staged misses compute (their down rows stage beside the gate/up pass;
         // Dense8 MTP decode +6.7 / +1.3 / +10.3 %, Ornith +1.6 / +8.0 / +4.6 %, IQ3_S within spread, 2026-10-27).
         {
@@ -1951,7 +1923,6 @@ public:
                                 .ngram_draft_tokens = options_.ngram_draft_tokens,
                                 .prefill_chunk      = static_cast<std::uint32_t>(chunk_)});
         }
-        if (plan_.dspine2) { dspine2_kv_ = kv; }
         forward_ = std::make_unique<execution::Forward>(
             parameters_, device_, *work_, std::move(state), std::move(kv), std::move(experts),
             dim(options_.max_context), options_.fast_paths,
@@ -2140,7 +2111,6 @@ public:
         lane.mtp_cells      = 0;
         lane.mtp_live       = mtp_;
         lane.dflash_frontier = 0;
-        lane.dflash_run      = 0;
         lane.row = tables_->acquire(static_cast<std::int32_t>(index));
         const auto shortage_of = [&](std::uint32_t need) {
             BindingReservation out;
@@ -2237,10 +2207,9 @@ public:
                 lane.cross_cursor = {};
             }
             lane.speculative.enabled      = true;
-            lane.speculative.backend      = mtp_            ? SpeculativeBackend::Mtp
-                                            : plan_.dspine2 ? SpeculativeBackend::DSpine
-                                            : dflash2_      ? SpeculativeBackend::DFlash2
-                                                            : SpeculativeBackend::None;
+            lane.speculative.backend      = mtp_       ? SpeculativeBackend::Mtp
+                                            : dflash2_ ? SpeculativeBackend::DFlash2
+                                                       : SpeculativeBackend::None;
             lane.speculative.draft_window = static_cast<std::uint32_t>(max_width_ - 1);
             lane.speculative.accepted_per_position.assign(static_cast<std::size_t>(max_width_ - 1), 0);
         }
@@ -2415,7 +2384,6 @@ public:
         lane.mtp_cells      = 0;
         lane.mtp_live       = mtp_;
         lane.dflash_frontier = 0;
-        lane.dflash_run      = 0;
         lane.row            = tables_->acquire(static_cast<std::int32_t>(index));
         // The items past the resume frontier are encoded again.
         std::shared_ptr<const VisionAdmission> vision;
@@ -3052,11 +3020,7 @@ public:
                                 (batch == 2 ? (mtp_ || dflash2_) : (dflash2_ && batch > 2 && batch <= dflash2_rows_));
         std::int32_t pair_k = 0;
         if (pair_round) {
-            const std::int32_t dflash_cap =
-                (plan_.dspine2 && options_.auto_draft_length && kDSpineMultiRowWidth > 0)
-                    ? std::min(kDFlashPairMaxDrafts, kDSpineMultiRowWidth)
-                    : kDFlashPairMaxDrafts;
-            pair_k = dflash2_ ? std::min(dflash_cap, neural_k())
+            pair_k = dflash2_ ? std::min(kDFlashPairMaxDrafts, neural_k())
                               : (batch == 2 ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
                                             : std::min(kMultiRowMaxDrafts, neural_k()));
         } else if (mtp_ && batch >= 3 && options_.pair_speculation && kMultiRowDrafts > 0.5) {
@@ -3096,7 +3060,6 @@ public:
             ngram_proposal_alt_q0_[b]     = 1.0F;
             const std::uint32_t remaining =
                 static_cast<std::size_t>(b) < budgets.size() ? budgets[b].generated_tokens_remaining : 0U;
-            round_remaining_[static_cast<std::size_t>(b)] = static_cast<std::int32_t>(remaining);
             if (remaining < 2) { continue; }
             auto limit = std::min<std::uint32_t>(static_cast<std::uint32_t>(max_width_ - 1), remaining - 1U);
             const auto mtp_limit =
@@ -3106,7 +3069,7 @@ public:
                     static_cast<std::int32_t>(std::min<std::uint32_t>(mtp_limit, static_cast<std::uint32_t>(wanted[b])));
             }
             ngram_bucket_[b] = -1;
-            if (speculate && options_.ngram_draft_tokens > 0 && lane.proposer) {
+            if (speculate && lane.proposer && options_.ngram_draft_tokens > 0) {
                 const auto ngram_max = std::min<std::uint32_t>(limit, options_.ngram_draft_tokens);
                 const auto ngram_limit =
                     batch == 1 ? ngram_max
@@ -3119,12 +3082,9 @@ public:
                 const auto tail = std::span<const std::int32_t>(lane.history)
                                       .last(std::min<std::size_t>(qwen3_5::kNgramMatchHistoryTokens, lane.history.size()));
                 const std::uint32_t effective_min = std::min<std::uint32_t>(options_.ngram_min_match, 4U);
-                qwen3_5::NgramMatch match;
-                if (lane.proposer) {
-                    match = lane.proposer->propose(tail, ngram_limit, effective_min);
-                    if (match.matched < options_.ngram_min_match && match.occurrences < 3U) {
-                        match.tokens.clear();
-                    }
+                auto match = lane.proposer->propose(tail, ngram_limit, effective_min);
+                if (match.matched < options_.ngram_min_match && match.occurrences < 3U) {
+                    match.tokens.clear();
                 }
                 if (cross_request_proposer_ &&
                     (match.tokens.empty() || match.tokens.size() < ngram_limit)) {
@@ -3155,8 +3115,7 @@ public:
                 // round time (MoE coupon-collector round cost or explicit override; Strata's DraftPolicy).
                 bool take = !match.tokens.empty();
                 if (take && extents[b] > 0) {
-                    const std::int32_t chain_compare =
-                        dflash2_ ? std::min<std::int32_t>(neural_k(), 8) : extents[b];
+                    const std::int32_t chain_compare = dflash2_ ? neural_k() : extents[b];
                     take = copy_beats_neural(static_cast<std::int32_t>(match.tokens.size()),
                                              lane.ngram_accept[static_cast<std::size_t>(bucket)],
                                              lane.mtp_accept, chain_compare, batch, dflash2_, false,
@@ -3348,16 +3307,8 @@ public:
                     // A multi-row DFlash2 round verifies one width across its drafter rows, chosen from
                     // all rows' drafts (dflash2_pair_width); its drafter rows keep at most that many.
                     const auto rows = static_cast<std::size_t>(batch);
-                    if (plan_.dspine2 && kDSpineMultiRowWidth > 0) {
-                        std::int32_t available = 0;
-                        for (std::int32_t b = 0; b < batch; ++b) {
-                            if (!from_ngram_[b]) { available = std::max(available, extents[b]); }
-                        }
-                        shared_k = std::min(kDSpineMultiRowWidth, available);
-                    } else {
-                        shared_k = dflash2_pair_width(std::span<const std::uint32_t>(lanes.data(), rows),
-                                                      std::span<const std::int32_t>(extents.data(), rows));
-                    }
+                    shared_k        = dflash2_pair_width(std::span<const std::uint32_t>(lanes.data(), rows),
+                                                         std::span<const std::int32_t>(extents.data(), rows));
                     for (std::int32_t b = 0; b < batch; ++b) {
                         if (!from_ngram_[b] && extents[b] > shared_k) { extents[b] = shared_k; }
                     }
@@ -3426,11 +3377,6 @@ public:
                 dflash_round_      = false;
                 mtp_sampled_round_ = false;
             }
-        }
-        if (kUpstreamMultiRowModel && batch >= 2) {
-            rows_last_         = batch;
-            rows_last_width_   = width > 1 ? width : 1;
-            rows_last_drafted_ = pair_k > 0;
         }
         if (kUpstreamMultiRowModel && batch >= 2) {
             rows_last_         = batch;
@@ -3538,7 +3484,7 @@ public:
             }
             apply_vram_target(false);
             lane.state_tokens += stride;
-            if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(stride)); }
+            if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
         }
         runtime::ExecutionTiming timing;
         timing.submit_host_ns = elapsed_ns(start);
@@ -3578,7 +3524,7 @@ public:
         out.row_count = rows.size();
         // After a plain decode round the drafter writes the round's cell (its pending cell moves
         // one position); after the prefill's first token the pending cell stays the prompt's last.
-        const bool catch_up = (mtp_ || keeps_context(plan_, static_cast<std::int32_t>(rows.size()))) && plain_round_;
+        const bool catch_up = (mtp_ || dflash2_) && plain_round_;
         std::int32_t* commit = catch_up ? spec_host(spec_layout_.commit) : nullptr;
         bool any_cell        = false;
         for (std::size_t row = 0; row < rows.size(); ++row) {
@@ -3611,7 +3557,7 @@ public:
             if (d.accepted_tokens != 1) { throw std::logic_error("Qwen4Exp: a row commits exactly one token"); }
             commit_constraint_draws(lane, 1);
             lane.history.push_back(pending_tokens_[row]);
-            if (commit != nullptr && (lane.mtp_live || keeps_context(plan_, static_cast<std::int32_t>(rows.size())))) {
+            if (commit != nullptr && (lane.mtp_live || dflash2_)) {
                 commit[row] = 1;
                 any_cell    = true;
             }
@@ -5512,7 +5458,7 @@ private:
             return_wide_work();
         }
         lane.state_tokens += static_cast<std::uint32_t>(width);
-        if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(width)); }
+        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
         prefix_after_prefill_call(lane, index, last);
         // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
         if (last && lane.vision) { vision_release(lane); }
@@ -6092,15 +6038,6 @@ private:
     }
     enum class ForwardPart { Full, Head, Tail };
     [[nodiscard]] std::uint32_t verify_split_layer() const noexcept {
-        // The release's 20→10 cut is a target mid-layer cut; this override lets the
-        // head/tail split be exercised at that layer while the width prune is built.
-        static const std::uint32_t requested = [] {
-            const char* raw = std::getenv("INFERNIX_VERIFY_SPLIT_LAYER");
-            if (raw == nullptr || *raw == '\0') { return 0U; }
-            const int value = std::atoi(raw);
-            return value > 0 ? static_cast<std::uint32_t>(value) : 0U;
-        }();
-        if (requested > 0 && requested < c_.num_hidden_layers) { return requested; }
         return c_.num_hidden_layers > 3 ? 3U : 0U;
     }
     DecodeGraph& verify_graph(std::int32_t batch, std::int32_t W, bool screened, bool tree = false) {
@@ -6141,29 +6078,16 @@ private:
         const auto layers = dim(c_.attention_layers);
         Tensor tails(tails_backing_.p, DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), layers});
         Tensor ple_states(ple_backing_.p, DType::BF16, {width_, span_, dim(options_.max_concurrency)});
-        // A graphed commit with the drafter's context: the fold, QSA tails and PLE commit (no
-        // workspace; the recurrent state, tails and PLE history) run on a branch beside the
-        // context (the drafter's ring), which touches none of them, and the graph joins both.
-        // Same kernels, same inputs: same bits. Device-resident experts only.
-        const bool context    = rows.empty() && dflash2_ && !mtp_;
-        const bool fork       = context && options_.device_experts;
-        const cudaStream_t cs = fork ? overlap_.commit_stream : s;
-        if (fork) {
-            CUDA_CHECK(cudaEventRecord(overlap_.commit_events[0], s));
-            CUDA_CHECK(cudaStreamWaitEvent(cs, overlap_.commit_events[0], 0));
-        }
         if (rows.empty()) {
-            fold(W).execute_device(slots, commit_columns, batch, cs);
+            fold(W).execute_device(slots, commit_columns, batch, s);
         } else {
-            fold(W).execute(rows, cs);
+            fold(W).execute(rows, s);
         }
         ops::qsa_commit_tails(Tensor(qsa_records_.p, DType::BF16, {di_, W, batch, layers}), positions, commit_columns,
-                              tails, slots, execution::qsa_geometry(c_), cs);
-        ops::ple_conv_commit(Tensor(ple_records_.p, DType::BF16, {width_, W, batch}), commit_columns, ple_states, slots, cs);
+                              tails, slots, execution::qsa_geometry(c_), s);
+        ops::ple_conv_commit(Tensor(ple_records_.p, DType::BF16, {width_, W, batch}), commit_columns, ple_states, slots, s);
         if (rows.empty() && mtp_) { mtp_catch_body(batch, W); }
-        if (fork) { CUDA_CHECK(cudaEventRecord(overlap_.commit_events[1], cs)); }
-        if (context) { drafter_->materialize(dflash2_context_call(batch, W)); }
-        if (fork) { CUDA_CHECK(cudaStreamWaitEvent(s, overlap_.commit_events[1], 0)); }
+        if (rows.empty() && dflash2_ && !mtp_) { drafter_->materialize(dflash2_context_call(batch, W)); }
     }
     DecodeGraph& mtp_catch_graph(std::int32_t batch, std::int32_t W) {
         return mtp_catch_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
@@ -6408,7 +6332,7 @@ private:
         if (mtp_ && chunk == nullptr) { fb.residual_out = Tensor(mtp_residuals_.p, DType::BF16, {width_, cols}); }
         // DFlash2's target features: every column of a decode or verification round, a prefill call's
         // or forced tokens' last window (the ring keeps no earlier position).
-        if (dflash2_ && (!decode_round || verify != nullptr || keeps_context(plan_, batch))) {
+        if (dflash2_) {
             const auto [column, n] = decode_round ? std::pair<std::int32_t, std::int32_t>{0, cols} : dflash_call_region(cols);
             if (n > 0) { fb.draft_features = dflash_feature_columns(column, n); }
         }
@@ -6750,7 +6674,7 @@ private:
                 }
             }
         }
-        std::int32_t W = verify_target_width(lanes, positions, width);
+        const std::int32_t W = verify_target_width(lanes, positions, width);
         if (W < width) {
             for (std::int32_t b = 0; b < batch; ++b) {
                 if (static_cast<std::int32_t>(drafts_[b].size()) > W - 1) {
@@ -6783,14 +6707,14 @@ private:
                 }
             }
         }
-        bool tree_round =
+        const bool tree_round =
             std::any_of(row_is_tree_.begin(), row_is_tree_.begin() + batch, [](bool t) { return t; });
         std::array<std::int32_t, kMaximumConcurrency> clamped_staged{};
         for (std::int32_t b = 0; b < batch; ++b) {
             clamped_staged[b] =
                 effective_staged_columns(staged[b], b, staged_width, W, tree_round && row_is_tree_[b]);
         }
-        std::int32_t K = W - 1;
+        const std::int32_t K = W - 1;
         if (batch == 1) {
             const auto n0 = static_cast<std::int32_t>(drafts_[0].size());
             last_round_verify_k_ = n0 + (row_is_tree_[0] ? tree_side_count_[0] : 0);
@@ -6992,7 +6916,6 @@ private:
         const bool sampled = std::exchange(mtp_sampled_round_, false);
         const bool sparse  = sampled || dflash_sampled;
         if (tree_round) {
-
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             Tensor candidates, q;
             if (was_dflash) {
@@ -7223,7 +7146,7 @@ private:
                     stitched_ngram_[b] ? static_cast<std::uint64_t>(neural_draft_count_[b]) : n;
                 const std::uint64_t neural_A = std::min<std::uint64_t>(chain_A, nn);
                 // Positions 0..neural_A-1 were accepted; position neural_A (when neural-drafted) rejected.
-                for (std::uint64_t j = 0; j < nn && j < lane.mtp_accept.size() && j <= neural_A; ++j) {
+                for (std::uint64_t j = 0; j < nn && j <= neural_A; ++j) {
                     const double hit = j < neural_A ? 1.0 : 0.0;
                     double& a        = lane.mtp_accept[static_cast<std::size_t>(j)];
                     a                = (1.0 - kAcceptanceWeight) * a + kAcceptanceWeight * hit;
@@ -7655,7 +7578,7 @@ private:
     // choose_draft_length's choice as the lane's policy round `round` (1-based), without counting it.
     std::int32_t draft_length_at(const Lane& lane, std::uint64_t round) const {
         const std::int32_t most = neural_k();
-        // DFlash2 proposes its whole block.
+        // DFlash2 proposes its whole block; its length is chosen after the proposal (dflash2_auto_length).
         if (!options_.auto_draft_length || dflash2_) { return most; }
         std::int32_t best = 0;
         const bool fixed_override = frozen_round_cost() || kHasWidthCostOverride;
@@ -7979,10 +7902,7 @@ private:
             std::copy(lane.history.end() - static_cast<std::ptrdiff_t>(hist_keep), lane.history.end(), ext_tail.begin());
             std::copy(drafts_[b].begin(), drafts_[b].end(), ext_tail.begin() + static_cast<std::ptrdiff_t>(hist_keep));
             const std::uint32_t stitch_min = options_.ngram_min_match;
-            qwen3_5::NgramMatch match;
-            if (lane.proposer) {
-                match = lane.proposer->propose(ext_tail, max_stitch, stitch_min);
-            }
+            auto match                     = lane.proposer->propose(ext_tail, max_stitch, stitch_min);
             if (cross_request_proposer_ && match.tokens.empty()) {
                 match = cross_request_proposer_->propose(ext_tail, max_stitch, stitch_min);
             }
@@ -9483,26 +9403,16 @@ private:
             for (auto event : split_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
-            for (auto event : commit_events) {
-                if (event != nullptr) { cudaEventDestroy(event); }
-            }
-            for (auto event : dspine2_events) {
-                if (event != nullptr) { cudaEventDestroy(event); }
-            }
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
-            if (commit_stream != nullptr) { cudaStreamDestroy(commit_stream); }
         }
         cudaStream_t stream = nullptr;
         std::array<cudaEvent_t, 5> events{};
         cudaStream_t shared_stream = nullptr;
-        std::array<cudaEvent_t, 6> shared_events{};
+        std::array<cudaEvent_t, 4> shared_events{};
         cudaStream_t split_stream = nullptr;         // forked calls' staged misses
         std::array<cudaEvent_t, 2> split_events{};
-        cudaStream_t commit_stream = nullptr;        // graphed DFlash2 commit's fold/tails/PLE
-        std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
-        std::array<cudaEvent_t, 4> dspine2_events{};
     };
     OverlapResources overlap_;
     std::unique_ptr<execution::Forward> forward_;
@@ -9542,7 +9452,6 @@ private:
     std::array<std::int32_t, kMaximumConcurrency> host_lanes_{};
     std::vector<TokenId> pending_tokens_ = std::vector<TokenId>(kMaximumConcurrency, 0);
     std::array<std::int32_t, kMaximumConcurrency> pending_counts_{};
-    std::array<std::int32_t, kMaximumConcurrency> round_remaining_{};
 
     // MTP drafter.
     bool mtp_            = false;
@@ -9616,18 +9525,7 @@ private:
     // 0.973 / 0.989 / 1.002 / 0.990 / 0.963x, on the struct fixture 0.982 / 0.988 / 0.993 / 1.016 / 1.019x.
     static inline const double kDFlashDraftCost = policy_double("INFERNIX_DFLASH_DRAFT_COST", 0.15);
     static inline const bool kAdaptiveGamma     = temporary_switches::integer("INFERNIX_ADAPTIVE_GAMMA", 0, 0, 1) != 0;
-    static constexpr double kDFlashProposalCost          = 0.1;
-    static constexpr double kResidentDSpine2ProposalCost = 0.37;
-    static constexpr double kDSpine2ProposalCost         = 0.28;
-    static inline const double kDSpine2TailStepCost =
-        policy_double("INFERNIX_DSPINE_TAIL_STEP_COST", 0.0145);
-    static constexpr std::array<std::int32_t, 2> kTailGates = {3, 4};
-    static inline const float kTailOnwardAcceptance =
-        static_cast<float>(policy_double("INFERNIX_DSPINE_TAIL_ONWARD", 0.7));
-    [[nodiscard]] double dflash_proposal_cost() const noexcept {
-        if (plan_.dspine2) { return options_.device_experts ? kResidentDSpine2ProposalCost : kDSpine2ProposalCost; }
-        return kDFlashProposalCost;
-    }
+    static constexpr double kDFlashProposalCost = 0.1;
     // The online draft cost (width_cost): sample decay (about 50 rounds), the rounds and the share of
     // K's variance (of the mean square) it needs, its ceiling, and the cycle that counts as a gap.
     static constexpr double kCostDecay     = 0.98;
@@ -9645,19 +9543,6 @@ private:
     static inline const std::int32_t kDFlashPairMaxDrafts =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DFLASH_PAIR_MAX_DRAFTS", 8.0)), 0,
                    kPairMaxDraftsCapacity);
-    // DSpine2 multi-row rounds: the D-Cut width policy still carries DFlash2's pair proposal/width
-    // priors. A fixed-width llama-benchy sweep on GB10 (FastQ-RHT16, 2026-12-21) chose 4 drafts a
-    // row at c4/c8, and an interleaved A/B against the D-Cut auto policy measured +5% (c4) and
-    // +11% (c8); c2 was equal. A positive value fixes the shared multi-row width (capped by the
-    // available drafts) and caps the proposal extents to it; 0 restores the D-Cut policy (A/B).
-    static inline const std::int32_t kDSpineMultiRowWidth =
-        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DSPINE_MULTIROW_WIDTH", 4.0)), 0,
-                   kPairMaxDraftsCapacity);
-    // With the multi-row width above fixed, drafts past it are never verified: cap the proposal
-    // itself at that width so its tail steps 4..6 and the verify candidate/q copy are not spent.
-    // 0 keeps the full dflash_k_ proposal (A/B of the cap alone).
-    static inline const bool kDSpineMultiRowProposalCap =
-        policy_double("INFERNIX_DSPINE_MULTIROW_PROPOSAL_CAP", 1.0) > 0.5;
     static inline const std::int32_t kPairMaxDrafts =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_PAIR_MAX_DRAFTS", 7.0)), 0,
                    kPairMaxDraftsCapacity);
@@ -9687,9 +9572,9 @@ private:
         policy_double("INFERNIX_DFLASH_PAIR_PROPOSAL_COST", 0.08);
     // The cumulative cut's per-row thresholds and draft log-probabilities (the device gate's for row 0
     // of a one-row round, the host cut's for every row; MtpCumulative is always on).
-    // TEMPORARY (INFERNIX_TMP_DFLASH2_ROWS=<n>, 8 by default on GB10), until its A/B: dflash2-pairs' rounds for up to n
-    // rows (GB10 llama-benchy c=8 nvfp4 KV DFlash2-IncoAI: 271.1 -> 325.7 t/s at pp2048 (+20.1%, peak 347.0),
-    // 268.8 -> 317.6 t/s at pp4096 (+18.1%, peak 344.5); c=6 298.7 t/s).
+    // TEMPORARY (INFERNIX_TMP_DFLASH2_ROWS=<n>, 4 by default), until its A/B: dflash2-pairs' rounds for up to n
+    // rows (DFlash2 at C = 2: +28 % decode; with shared calibrated width up to kMultiRowMaxDrafts at C = 3..4,
+    // multi-row rounds verify one DFlash2 proposal across all active rows instead of falling back to W = 1).
     std::int32_t dflash2_rows_ = 8;
     // The screened head stays off the first token after the reasoning close (and a request's first):
     // INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0 turns the rule off (A/B).
@@ -9750,30 +9635,7 @@ private:
 
     // The neural drafter's most drafts per round (MTP's or DFlash2's), and whether a lane drafts.
     [[nodiscard]] std::int32_t neural_k() const noexcept { return mtp_ ? mtp_k_ : dflash_k_; }
-    // The DSpine2 multi-row proposal's drafts: fixed width when enabled (the proposal and its
-    // candidates are laid out at this stride), else the full dflash_k_.
-    [[nodiscard]] std::int32_t dspine2_propose_k(std::int32_t batch) const noexcept {
-        if (plan_.dspine2 && options_.auto_draft_length && kDSpineMultiRowProposalCap &&
-            kDSpineMultiRowWidth > 0 && batch > 1) {
-            return std::min(dflash_k_, kDSpineMultiRowWidth);
-        }
-        return dflash_k_;
-    }
-    [[nodiscard]] bool drafter_live(const Lane& lane) const noexcept {
-        if (mtp_ || !plan_.dspine2) { return mtp_ ? lane.mtp_live : dflash2_; }
-        return lane.dflash_frontier == lane.state_tokens && context_complete(lane);
-    }
-    [[nodiscard]] static bool context_complete(const Lane& lane) noexcept {
-        return lane.dflash_run >= std::min(3U, lane.dflash_frontier);
-    }
-    [[nodiscard]] static bool keeps_context(const DeviceLayout& d, std::int32_t batch) noexcept {
-        return d.dflash2 && (!d.dspine2 || batch <= d.verify_rows);
-    }
-    void context_advanced(Lane& lane, std::uint32_t written) const noexcept {
-        const bool joined    = lane.dflash_frontier + written == lane.state_tokens;
-        lane.dflash_run      = std::min(written + (joined ? lane.dflash_run : 0U), 64U);
-        lane.dflash_frontier = lane.state_tokens;
-    }
+    [[nodiscard]] bool drafter_live(const Lane& lane) const noexcept { return mtp_ ? lane.mtp_live : dflash2_; }
 
     // ---------------------------------------------------------------- DFlash2 drafter (dflash2_program.cpp)
     void allocate_dflash2(std::int32_t lanes, std::uint64_t& allocated);
@@ -9800,8 +9662,6 @@ private:
     // dflash_drafts_, their candidates and laws in the io); `while_drafting` runs on the host after
     // it is submitted, before its wait.
     void dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting);
-    [[nodiscard]] std::span<const std::int32_t> tail_gates(std::int32_t batch) const;
-    void run_proposal(std::int32_t batch);
     // dflash2_propose's call over `batch` rows of the staged io (the proposal graph's body and the startup capture's).
     [[nodiscard]] execution::DFlash2ProposalCall dflash2_proposal_call(std::int32_t batch);
     // After a round's commit: each row's committed columns' features into its ring (`commit`: the
@@ -9834,37 +9694,16 @@ private:
     PinnedHostBuffer dflash_host_{1};
     DFlash2Io dflash_io_;
     std::unique_ptr<CyclicKVCache> dflash_ring_;
-    struct RoundDrafter {
-        std::unique_ptr<execution::DFlash2> dflash2;
-        std::unique_ptr<execution::DSpine2> dspine2;
-        void materialize(const execution::DFlash2ContextCall& call) {
-            if (dspine2) {
-                dspine2->materialize(call);
-            } else {
-                dflash2->materialize(call);
-            }
-        }
-        void propose(const execution::DFlash2ProposalCall& call) {
-            if (dspine2) {
-                dspine2->propose(call);
-            } else {
-                dflash2->propose(call);
-            }
-        }
-    };
-    std::unique_ptr<RoundDrafter> drafter_;
-    execution::ForwardKV dspine2_kv_;
+    std::unique_ptr<execution::DFlash2> drafter_;
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> dflash_drafts_;
     std::array<std::int32_t, kMaximumConcurrency> dflash_confident_{}; // per row: drafts above draft_min_p
-    std::int32_t dflash_made_ = 0; // drafts row 0's proposal made before its tail stopped (tail_gates)
     std::array<std::array<float, 8>, kMaximumConcurrency> dflash_confidence_{}; // per row: each draft's
     // --draft-tokens auto: the calibrated length of row 0's proposal (draft_length.h), one draft more
     // every kProbeInterval rounds, so the deciles of longer drafts keep being measured.
     std::int32_t dflash2_auto_length(Lane& lane, std::int32_t most) {
-        const double skipped = plan_.dspine2 ? kDSpine2TailStepCost * (dflash_k_ - dflash_made_) : 0.0;
         std::int32_t best = runtime::speculative::calibrated_draft_length(
             lane.dflash_calibration, std::span<const float>(dflash_confidence_[0].data(), static_cast<std::size_t>(most)),
-            most, kDFlashDraftCost, dflash_proposal_cost() - skipped);
+            most, kDFlashDraftCost, kDFlashProposalCost);
         if (++lane.mtp_policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }

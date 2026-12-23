@@ -1155,92 +1155,6 @@ void test_resident_tail_skip(int experts, int columns, int top_k, int rank, std:
     }
 }
 
-// A narrow NVFP4 A16 call whose records are all in place skips the stage kernel (moe_layer's
-// in-place path); its bits must equal the same call with staging. The source has no frame pool,
-// so it also covers the frameless record resolution.
-void test_a16_in_place(int experts, int columns, int top_k, std::uint32_t seed) {
-    std::mt19937 rng(seed);
-    std::vector<fixtures::Expert> bank;
-    std::vector<moe::ExpertScales> scales;
-    std::vector<std::uint8_t> records;
-    records.reserve(static_cast<std::size_t>(experts) * moe::kRecordBytes);
-    for (int e = 0; e < experts; ++e) {
-        bank.push_back(fixtures::random_a16_expert(rng));
-        scales.push_back(bank.back().scales);
-        records.insert(records.end(), bank.back().record.begin(), bank.back().record.end());
-    }
-    auto* d_records = device_copy(records);
-    auto* d_scales  = device_copy(scales);
-    std::vector<std::int32_t> no_frames(experts, -1);
-    auto* d_frames = device_copy(no_frames);
-
-    std::normal_distribution<float> n(0.0F, 1.0F);
-    std::vector<float> logits(static_cast<std::size_t>(experts + 1) * columns);
-    for (auto& v : logits) { v = n(rng); }
-    auto* d_logits       = device_copy(logits);
-    std::int32_t* d_ids  = nullptr;
-    float* d_weights     = nullptr;
-    float* d_shared_gate = nullptr;
-    cuda_check(cudaMalloc(&d_ids, sizeof(std::int32_t) * top_k * columns), "cudaMalloc");
-    cuda_check(cudaMalloc(&d_weights, sizeof(float) * top_k * columns), "cudaMalloc");
-    cuda_check(cudaMalloc(&d_shared_gate, sizeof(float) * columns), "cudaMalloc");
-    infernix::ops::MoeRouting routing{Tensor(d_ids, DType::I32, {top_k, columns}),
-                                    Tensor(d_weights, DType::FP32, {top_k, columns}),
-                                    Tensor(d_shared_gate, DType::FP32, {columns})};
-    infernix::ops::moe_route(Tensor(d_logits, DType::FP32, {experts + 1, columns}), top_k, routing, nullptr);
-    void* d_dispatch = nullptr;
-    cuda_check(cudaMalloc(&d_dispatch, infernix::ops::moe_dispatch_bytes(experts, top_k * columns)), "cudaMalloc");
-    auto dispatch = infernix::ops::carve_moe_dispatch(d_dispatch, experts, top_k * columns);
-
-    const auto x  = fixtures::wide_range_activations(rng, columns);
-    auto* d_x     = device_copy(x);
-    const int max_jobs = std::min(experts, top_k * columns);
-    const std::size_t out_elems = static_cast<std::size_t>(moe::kHidden) * top_k * columns;
-    std::uint16_t* d_out        = nullptr;
-    cuda_check(cudaMalloc(&d_out, out_elems * sizeof(std::uint16_t)), "cudaMalloc");
-    Tensor tx(d_x, DType::BF16, {moe::kHidden, columns});
-    Tensor out(d_out, DType::BF16, {moe::kHidden, top_k * columns});
-    void* d_workspace = nullptr;
-    cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(
-                                            moe::kFlashNextShape, max_jobs, top_k * columns, columns,
-                                            moe::ExpertActivation::kA16)),
-               "cudaMalloc");
-    std::uint8_t* d_staging = nullptr;
-    cuda_check(cudaMalloc(&d_staging, static_cast<std::size_t>(moe::kRecordBytes) * 64), "cudaMalloc");
-
-    auto run = [&](int slots) {
-        infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
-        cuda_check(cudaMemset(d_out, 0xFF, out_elems * sizeof(std::uint16_t)), "cudaMemset");
-        infernix::ops::MoeExpertSource source{.frame_base    = nullptr,
-                                              .frames        = d_frames,
-                                              .host_records  = d_records,
-                                              .record_stride = moe::kRecordBytes,
-                                              .scales        = d_scales,
-                                              .staging_base  = slots > 0 ? d_staging : nullptr,
-                                              .staging_slots = slots,
-                                              .cpu           = {}};
-        source.activation = moe::ExpertActivation::kA16;
-        infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr, false, false);
-        cuda_check(cudaDeviceSynchronize(), "resident A16 moe_experts");
-        std::vector<std::uint16_t> got(out_elems);
-        cuda_check(cudaMemcpy(got.data(), d_out, out_elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-                   "cudaMemcpy");
-        return got;
-    };
-
-    const auto in_place = run(0);
-    const auto staged   = run(64);
-    check(in_place == staged, "A16 in-place call keeps the staged call's bits");
-    std::printf("A16 in-place E=%d T=%d k=%d: bit-identical to staged\n", experts, columns, top_k);
-
-    for (void* p : {static_cast<void*>(d_records), static_cast<void*>(d_scales), static_cast<void*>(d_frames),
-                    static_cast<void*>(d_logits), static_cast<void*>(d_ids), static_cast<void*>(d_weights),
-                    static_cast<void*>(d_shared_gate), d_dispatch, static_cast<void*>(d_x), d_workspace,
-                    static_cast<void*>(d_out), static_cast<void*>(d_staging)}) {
-        cuda_check(cudaFree(p), "cudaFree");
-    }
-}
-
 void test_dispatch(int experts, int entries, std::uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> pick(0, experts - 1);
@@ -1950,7 +1864,6 @@ INFERNIX_OP_TEST(offloaded_moe_layer) {
         // kernels; a wider call's narrow jobs the dp4a multi-column kernels.
         constexpr auto kA16 = moe::ExpertActivation::kA16;
         test_layer(12, 1, 10, 41, kA16);
-        test_a16_in_place(12, 1, 4, 421);
         test_layer(24, 8, 10, 43, kA16);
         test_layer(9, 5, 3, 47, kA16);
         test_layer(9, 4, 3, 53, kA16);

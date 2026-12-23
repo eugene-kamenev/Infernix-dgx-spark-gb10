@@ -30,9 +30,6 @@ public:
     [[nodiscard]] std::uint32_t public_token_count() const;
     // Whether the LM head's 2-bit screen is bound (LoadOptions::lm_head_screen, screened_lm_head).
     [[nodiscard]] bool has_output_head_screen() const;
-    // Device bytes of the DSpine2 drafter's tables of the target's head and embedding (execution::Parameters, beside
-    // the weights; execution::dspine2_table_bytes); 0 without the drafter.
-    [[nodiscard]] std::uint64_t dspine2_table_bytes() const;
     // --lora: read at planning (a broken one fails before the weights load, and a plan counts its VRAM).
     [[nodiscard]] const LoraBinding* lora() const;
     // The Host memory the pinned block must leave free at materialization, and the pins the

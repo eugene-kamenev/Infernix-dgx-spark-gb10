@@ -40,9 +40,6 @@ constexpr Registration kSwitches[] = {
     {"INFERNIX_TMP_CPU_PLACEMENT", Scope::All, Kind::Value},
     {"INFERNIX_TMP_STAGING_SLOTS", Scope::All, Kind::Value},
 
-    // Muse Glimmer fused MLP A/B: force the split-A4 gate/up + SwiGLU + down path when the
-    // fused op is linked; unset keeps the fused route.
-    {"INFERNIX_TMP_MUSE_SPLIT_MLP", Scope::Every, Kind::Flag},
     // Debug diagnostic: the prefill projection inputs' FP16 headroom scan, written to this path
     // (models/qwen4_exp/execution/activation_scan.cpp).
     {"INFERNIX_TMP_ACTIVATION_SCAN", Scope::Qwen4Exp, Kind::Value},

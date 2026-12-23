@@ -362,7 +362,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                         "weights (NVFP4 RowSplit; approximate: the output differs from the artifact's BF16 weights)");
     }
     refuse(!models::inkling2::kv_codec(options.kv_cache).has_value(),
-           "--kv-dtype: bf16 (BF16 keys, FP16 values), bf16p, int8, fp8, nvfp4, k8v4 or k4v2");
+           "--kv-dtype: bf16 (BF16 keys, FP16 values), bf16p, int8, fp8, nvfp4, k8v4, vq2 or k4v2");
     refuse(!models::inkling2::window_codec(ops::inkling2::KvCodec::Bf16, options.kv_window_cache).has_value(),
            "--kv-window-dtype: auto (the --kv-dtype's default), bf16 (BF16 keys, FP16 values), bf16p or int8");
     {
@@ -375,7 +375,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
             const bool packed = pool == KvCodec::Bf16Packed || window == KvCodec::Bf16Packed;
             const char* full  = pool == KvCodec::Bf16         ? "as BF16 keys and FP16 values"
                                 : pool == KvCodec::Bf16Packed ? "packed losslessly to 12 bits"
-                                : pool == KvCodec::Q4KeyVq2V
+                                : pool == KvCodec::Vq2 || pool == KvCodec::Q4KeyVq2V
                                     ? "as Hadamard-rotated vector codes (2-4 bits a value, no exact recent window)"
                                     : "quantized";
             report(options, std::string("Inkling 2: --kv-dtype ") + kv_cache_cli_name(options.kv_cache) +

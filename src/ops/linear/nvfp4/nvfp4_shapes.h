@@ -12,10 +12,6 @@ struct Nvfp4LinearShape {
     void (*pair)(const Tensor&, const Weight&, Tensor&, Nvfp4A4Workspace, cudaStream_t) = nullptr;
     std::int32_t pair_min_tokens = 0;
     Nvfp4Launch a16_rht16_decode = nullptr;
-    Nvfp4Launch invariant        = nullptr;
-    bool fp32_output             = false;
-    void (*residual)(const Tensor&, const Weight&, Tensor&, WorkspaceArena&, cudaStream_t) = nullptr;
-    std::size_t (*residual_bytes)(std::int32_t max_tokens)                                 = nullptr;
 };
 
 extern const Nvfp4LinearShape kNvfp4N14336K5120;
@@ -87,17 +83,6 @@ extern const Nvfp4LinearShape kNvfp4N3072K768;
 extern const Nvfp4LinearShape kNvfp4N12288K3072;
 extern const Nvfp4LinearShape kNvfp4N3072K12288;
 extern const Nvfp4LinearShape kNvfp4N3072K6144;
-// Qwen4-35B-A3B DSpine2 drafter shapes (A16Only; kNvfp4N3072K4096 is defined in nemochonk.cu).
-extern const Nvfp4LinearShape kNvfp4N10496K2048;
-extern const Nvfp4LinearShape kNvfp4N1536K2048;
-extern const Nvfp4LinearShape kNvfp4N2048K12288;
-extern const Nvfp4LinearShape kNvfp4N2048K2048;
-extern const Nvfp4LinearShape kNvfp4N2048K6144;
-extern const Nvfp4LinearShape kNvfp4N2560K2048;
-extern const Nvfp4LinearShape kNvfp4N4096K6144;
-extern const Nvfp4LinearShape kNvfp4N4224K2048;
-extern const Nvfp4LinearShape kNvfp4N6144K2048;
-extern const Nvfp4LinearShape kNvfp4N8192K2048;
 // Qwen4-35B-A3B [12288,2048] GDN projection: split rows [0,8192) -> qkv [8192,T], [8192,12288) -> z [4096,T].
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                      cudaStream_t stream,
@@ -120,11 +105,4 @@ void launch_nvfp4_n9856_k2048_split(const Tensor& x, const Weight& weight, Tenso
                                     LinearPolicy policy = LinearPolicy::A16Only,
                                     LinearRoutes routes = LinearRoutes::Exact,
                                     WorkspaceArena* workspace = nullptr);
-extern const Nvfp4LinearShape kNvfp4N8704K6656;
-extern const Nvfp4LinearShape kNvfp4N6656K4096;
-extern const Nvfp4LinearShape kNvfp4N39936K6656;
-extern const Nvfp4LinearShape kNvfp4N6656K19968;
-extern const Nvfp4LinearShape kNvfp4N6656K33280;
-extern const Nvfp4LinearShape kNvfp4N8960K1536;
-
 } // namespace infernix::ops::detail

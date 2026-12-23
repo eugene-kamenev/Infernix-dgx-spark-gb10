@@ -224,11 +224,8 @@ void parse_files(Directory& out, const Json& files, std::string_view entry_name)
         } else {
             file.path        = require_id(value.at("path"), "file path");
             const auto& path = *file.path;
-            const std::filesystem::path name(
-                std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size()));
             if (path == "." || path == ".." || path.find('/') != std::string::npos ||
-                path.find('\\') != std::string::npos || name.has_root_path() ||
-                name != name.filename() || !names.insert(path).second) {
+                path.find('\\') != std::string::npos || !names.insert(path).second) {
                 throw ArtifactError("invalid or duplicate sibling filename: " + path);
             }
         }

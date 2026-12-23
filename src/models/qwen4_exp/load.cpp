@@ -5,19 +5,14 @@
 #include "artifact/reader.h"
 #include "core/ggml_format.h"
 #include "artifact/views.h"
-#include "infernix/ops/screened_head.h"
 #include "models/qwen3_5/load/vision_overlay.h"
-#include "models/qwen4_exp/execution/dspine2_operands.h"
 #include "models/registry.h"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <algorithm>
-#include <array>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -299,117 +294,6 @@ DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfi
     return out;
 }
 
-// Tencent's DSpine2 drafter of a companion artifact (tools/convert/dspine2.py names; every projection reads its own
-// input, `NAME_input`).
-DSpine2Weights bind_dspine2(Bindings& b) {
-    constexpr std::uint64_t h = 2048;
-    const auto proj = [&](const std::string& name, artifact::Shape shape) {
-        return b.parameter("dspine2/" + name, std::move(shape), "dspine2/" + name + "_input");
-    };
-    const auto bf16 = [&](const std::string& name, artifact::Shape shape) {
-        return b.direct("dspine2/" + name, std::move(shape));
-    };
-    const auto fp32 = [&](const std::string& name, artifact::Shape shape) {
-        return b.direct("dspine2/" + name, std::move(shape), QType::FP32);
-    };
-    const auto i32 = [&](const std::string& name, artifact::Shape shape) {
-        return b.direct("dspine2/" + name, std::move(shape), QType::INT32);
-    };
-    DSpine2Weights out;
-    for (std::size_t t = 0; t < out.aux_norm.size(); ++t) { out.aux_norm[t] = bf16("aux/norm/" + std::to_string(t), {h}); }
-    out.aux_down   = proj("aux/down", {512, 5 * h});
-    out.aux_up     = proj("aux/up", {h, 512});
-    out.mtp_enorm  = bf16("entry/mtp_enorm", {h});
-    out.mtp_hnorm  = bf16("entry/mtp_hnorm", {h});
-    out.mtp_eh     = proj("entry/mtp_eh", {h, 2 * h});
-    out.slot_enorm = bf16("entry/slot_enorm", {h});
-    out.slot_hnorm = bf16("entry/slot_hnorm", {h});
-    out.slot_down  = proj("entry/slot_down", {6 * 512, 2 * h});
-    for (std::size_t s = 0; s < out.slot_up.size(); ++s) {
-        out.slot_up[s] = proj("entry/slot_up/" + std::to_string(s), {h, 512});
-    }
-    out.slot_embed   = bf16("entry/slot_embed", {6, h});
-    out.context_proj = proj("context/proj", {h, 6 * h});
-    out.context_norm = bf16("context/norm", {h});
-    out.fusion       = fp32("context/fusion", {5, 6});
-    out.norm         = bf16("norm", {h});
-    for (std::uint32_t i = 0; i < 5; ++i) {
-        const std::string p = "layers/" + std::to_string(i) + "/";
-        const bool gdn = i >= 2, wy = i >= 3;
-        DSpine2LayerWeights l;
-        l.input_norm  = bf16(p + "input_norm", {h});
-        l.post_norm   = bf16(p + "post_norm", {h});
-        l.ctx_inject  = proj(p + "ctx_inject", {h, h});
-        l.attn_kernel = proj(p + "attn_conv/kernel", {512, h});
-        l.attn_base   = bf16(p + "attn_conv/base", {2, 2, h});
-        l.mlp_kernel  = proj(p + "mlp_conv/kernel", {512, h});
-        l.mlp_base    = bf16(p + "mlp_conv/base", {2, 2, h});
-        l.query       = proj(p + "query", {gdn ? 16 * 512 + h : 16 * 512, h});
-        l.key_value   = proj(p + "key_value", {1024, h});
-        l.q_norm      = bf16(p + "qsa/q_norm", {256});
-        l.k_norm      = bf16(p + "qsa/k_norm", {256});
-        l.q_scale     = bf16(p + "qsa/q_scale", {16, 256});
-        l.sink        = fp32(p + "qsa/sink", {16});
-        l.qsa_output  = proj(p + "qsa/output", {h, 16 * 256});
-        l.adapt_down  = proj(p + "qsa/adapt_down", {256, h});
-        l.adapt_up    = proj(p + "qsa/adapt_up", {h, 256});
-        if (gdn) {
-            // The in-block layers' 10,432 rows padded to 10,496 (tools/convert/dspine2.py).
-            l.conv_input = proj(p + "conv_input", {wy ? 10496 : 2 * h + 128, h});
-            l.conv_q     = bf16(p + "gdn/conv_q", {h, 4});
-            if (wy) {
-                l.conv_kv = bf16(p + "gdn/conv_kv", {3 * h, 4});
-                l.a_log   = fp32(p + "gdn/a_log", {32});
-                l.dt_bias = fp32(p + "gdn/dt_bias", {32});
-            }
-            l.gdn_norm     = bf16(p + "gdn/norm", {128});
-            l.gdn_output   = proj(p + "gdn/output", {h, 2 * h});
-            l.clsm_base    = fp32(p + "clsm/base_scale", {h});
-            l.clsm_gate_up = proj(p + "clsm/gate_up", {h, 128});
-            l.clsm_s_down  = fp32(p + "clsm/s_down", {128, 32});
-            l.clsm_s_bias  = fp32(p + "clsm/s_down_bias", {128});
-        }
-        l.gate_up = proj(p + "mlp/gate_up", {2 * 6144, h});
-        l.down    = proj(p + "mlp/down", {h, 6144});
-        out.layers.push_back(l);
-    }
-    for (std::uint32_t hop = 0; hop < 4; ++hop) {
-        const std::string p = "bridge/" + std::to_string(hop) + "/";
-        DSpine2HopWeights w;
-        w.read_norm      = bf16(p + "read_norm", {h});
-        w.read_gate_down = proj(p + "read_gate_down", {768, h});
-        w.read_up        = proj(p + "read_up", {h, 384});
-        w.router         = proj(p + "router", {1024, h});
-        w.emb_norm       = bf16(p + "emb_norm", {h});
-        w.emb_proj       = proj(p + "emb_proj", {2560, h});
-        w.state_norm     = bf16(p + "state_norm", {h});
-        w.state_proj     = proj(p + "state_proj", {1536, h});
-        w.write          = proj(p + "write", {h, 512});
-        w.steer_out      = proj(p + "steer_out", {h, 1024});
-        out.hops.push_back(w);
-    }
-    out.core_ids        = i32("bridge/core_ids", {8192});
-    out.cluster_ids     = i32("bridge/cluster_ids", {1024, 256});
-    out.cluster_novel   = i32("bridge/cluster_novel", {1024, 256});
-    out.gate_biases     = fp32("bridge/gate_biases", {4, 512});
-    out.rec_gate_biases = fp32("bridge/rec_gate_biases", {3, 512});
-    out.raw_inv_temp    = fp32("bridge/raw_inv_temp", {4});
-    out.write_scales    = fp32("bridge/write_scales", {4});
-    out.innov_norm      = bf16("bridge/innov_norm", {h});
-    out.spine_norm      = bf16("bridge/spine_norm", {512});
-    out.innov_down      = proj("bridge/innov_down", {384, h + 512});
-    out.innov_up        = proj("bridge/innov_up", {h, 384});
-    out.tail_embed_norm = bf16("tail/embed_norm", {h});
-    out.tail_lm_norm    = bf16("tail/lm_norm", {h});
-    out.tail_h_norm     = bf16("tail/h_norm", {h});
-    out.tail_pfx_norm   = bf16("tail/pfx_norm", {h});
-    out.tail_gate_up    = proj("tail/gate_up", {2 * h, 3 * h});
-    out.tail_down       = proj("tail/down", {h, h});
-    out.tail_qkv        = proj("tail/qkv", {3 * h, h});
-    out.tail_output     = proj("tail/output", {h, h});
-    return out;
-}
-
 // Qwen3.5's tower binding (qwen3_5/load/vision.cpp) with the same parameter names; the merger's
 // output width is the text hidden size.
 VisionWeights bind_vision(Bindings& b, const qwen3_5::VisionConfig& config, const TextConfig& target,
@@ -567,16 +451,11 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 
 bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_head_screen.valid(); }
 
-std::uint64_t LoadPlan::dspine2_table_bytes() const {
-    return impl_->config.dspine2 ? execution::dspine2_table_bytes(impl_->config.text.vocab_size) : 0;
-}
-
 const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
 
 std::uint64_t LoadPlan::device_bytes() const {
-    std::uint64_t bytes = impl_->materialization.device_capacity_bytes +
-                          (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
-    return bytes;
+    return impl_->materialization.device_capacity_bytes +
+           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
 }
 
 std::uint32_t LoadPlan::public_token_count() const {
@@ -619,10 +498,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
         out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
-    }
-    if (options.dspine() && options.purpose == EnginePurpose::Generation) {
-        out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
-        out->config.dspine2 = parse_dspine2_config(out->draft_reader->directory(), out->config.text);
     }
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config);
@@ -679,27 +554,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             }
         }
     }
-    if (out->config.mtp || out->config.dflash2 || out->config.dspine2) {
+    if (out->config.mtp || out->config.dflash2) {
         if (out->config.proposal_rows != 0) {
             const std::uint64_t rows = out->config.proposal_rows;
             ProposalWeights proposal;
-            // DSpine2 lists its first pass's candidates from the proposal head's screen and scores them with the text
-            // head, so with the screen the proposal head's own rows stay unloaded. A GGUF text head cannot score them
-            // in place: its drafts read the whole proposal head.
-            const auto& text_head = reader.directory().tensor(
-                bindings.weights.at(out->weights.output_head.index).reference.binding.parts.front().object);
-            const bool listed = out->config.dspine2 && options.proposal_head_screen &&
-                                binder.contains("screen/proposal_head") &&
-                                (out->config.text.hidden_size == 2048 || out->config.text.hidden_size == 2560) &&
-                                !is_ggml_matrix_layout(artifact::parse_layout(text_head.layout));
-            if (listed) {
-                proposal.screen = bindings.parameter("screen/proposal_head", {rows, out->config.text.hidden_size}, {},
-                                                     QType::Q2_G64_FP16);
-            } else {
-                // A DFlash2 companion records its own Use of the proposal head (checked below).
-                proposal.head = bindings.parameter("proposal/head", {rows, out->config.text.hidden_size},
-                                                   out->config.mtp ? "mtp/final_hidden" : "");
-            }
+            // A DFlash2 companion records its own Use of the proposal head (checked below).
+            proposal.head      = bindings.parameter("proposal/head", {rows, out->config.text.hidden_size},
+                                                    out->config.mtp ? "mtp/final_hidden" : "");
             proposal.token_ids = bindings.direct("proposal/token_ids", {rows}, QType::INT32);
             const auto ids = binder.values(bindings.weights.at(proposal.token_ids.index).reference.binding,
                                            QType::INT32)
@@ -894,16 +755,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
         out->draft_materialization = std::move(draft_binder).finish();
     }
-    if (out->config.dspine2) {
-        // The DSpine2 drafter's weights, after every other weight, from its own artifact. It reads the text model's
-        // token embedding and head itself (execution/dspine2.cpp), declaring no Use of them.
-        artifact::Binder companion_binder(*out->draft_reader);
-        Bindings draft(companion_binder, out->pending.size());
-        out->draft_first     = out->pending.size();
-        out->weights.dspine2 = bind_dspine2(draft);
-        for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
-        out->draft_materialization = std::move(companion_binder).finish();
-    }
     out->materialization = std::move(binder).finish();
     if (out->weights.vision && options.overlay_vision()) {
         out->vision_overlay = vision_overlay_layout(*out->weights.vision, out->pending, out->materialization);
@@ -922,8 +773,7 @@ Model::Model(Config config, LoadOptions options, TextWeights weights, std::vecto
              std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
              std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
              std::optional<LoraBinding> lora)
-    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)),
-      expert_store_(std::move(expert_store)),
+    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)), expert_store_(std::move(expert_store)),
       config_(std::move(config)), options_(options),
       weights_(std::move(weights)), bound_(std::move(bound)), banks_(std::move(banks)),
       resources_(std::move(resources)), info_(std::move(info)), overlay_vision_(std::move(overlay_vision)),
@@ -961,10 +811,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         weight.name   = item.reference.name;
         weight.policy = item.policy;
         if (item.reference.residency != Residency::Values) {
-            const artifact::MaterializedArtifact* chosen = &backing;
-            if (draft_backing && i >= data->draft_first) { chosen = &*draft_backing; }
-            const artifact::MaterializedArtifact& src_backing = *chosen;
-            weight.view = artifact::bind_view(item.reference, src_backing);
+            weight.view = artifact::bind_view(item.reference, draft_backing && i >= data->draft_first ? *draft_backing : backing);
         } else {
             weight.view.shape = item.reference.shape;
         }
@@ -1068,8 +915,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                             std::move(data->weights), std::move(bound),
                                             std::move(banks), std::move(data->resources),
                                             std::move(data->info), std::move(overlay), std::move(backing),
-                                            std::move(store), std::move(draft_backing),
-                                            std::move(data->lora)));
+                                            std::move(store), std::move(draft_backing), std::move(data->lora)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

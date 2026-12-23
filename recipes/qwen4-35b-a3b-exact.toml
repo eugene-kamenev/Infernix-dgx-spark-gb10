@@ -1,0 +1,24 @@
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16 deterministic reference route: fast paths off, BF16 KV, no
+# speculation, one session at 262,144 tokens. Use it for regression comparisons and for requests whose
+# output must not depend on neighbours; it trades speed for that contract. The output is stable for this
+# engine build and artifact only within the exact route's documented guarantee. The launcher exports
+# INFERNIX_DRAFT_EXPERT_PRUNE=0 for this recipe: the draft-expert prune is a fast path and would
+# silently leave the exact route. Routed experts stay on 16-bit activations (A16), because the exact
+# route takes no approximate fast path.
+reasoning-effort = "high"
+# Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
+# block): without this the call reaches the client as text and the tool loop stalls.
+tolerant-tool-calls = true
+# Vision is a capability, not a fast path: the exact route keeps it so image requests are covered too.
+vision = true
+max-context = 262144
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "bf16"
+prefill-chunk = 16384
+default-max-tokens = 32768
+reproducible = true
+draft-tokens = 0
+ngram-draft-tokens = 0
+ngram-residency = "ram"
+host-context-mib = 4096

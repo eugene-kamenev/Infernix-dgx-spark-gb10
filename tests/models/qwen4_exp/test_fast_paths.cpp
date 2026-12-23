@@ -327,13 +327,13 @@ int main() {
     failures += check(!q::fast_path_applies(FastPath::GdnConvFused, {DenseKernels::Bf16, true, KvCacheStorage::Int8Group64}, options),
                       "gdn-conv-fused has no kernels for BF16 dense weights");
     failures += check(q::fast_path_applies(FastPath::QsaPrepareFused, dense8, options), "qsa-prepare-fused runs on INT8 KV");
-    failures += check(!q::fast_path_applies(FastPath::QsaPrepareFused, {DenseKernels::Q8, true, KvCacheStorage::Q4KeyVq2Value}, options),
-                      "qsa-prepare-fused has no K4V2 kernel");
+    failures += check(!q::fast_path_applies(FastPath::QsaPrepareFused, {DenseKernels::Q8, true, KvCacheStorage::Vq2}, options),
+                      "qsa-prepare-fused has no VQ2 kernel");
 
     // The kernel paths are qualified with Q8 dense weights and 4-bit experts on every KV format their
-    // kernels serve: qsa-prepare-fused has none for K4V2.
+    // kernels serve: qsa-prepare-fused has none for VQ2 or K4V2.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         const FastPathConfiguration config{DenseKernels::Q8, true, kv};
         failures += check(q::fast_path_qualified(FastPath::Q8SlicedK, config) &&
@@ -353,7 +353,7 @@ int main() {
     // fp8-a8-pair runs on recipe C (FP8 dense, 16-bit expert activations) where its own decode gate
     // passed; INT8, which fails its tail, by the owner's decision (2026-10-24).
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                     KvCacheStorage::Q4KeyVq2Value})
         failures += check(q::fast_path_qualified(FastPath::Fp8A8Pair, {DenseKernels::Fp8Row, false, kv}),
                           "fp8-a8-pair is registered on recipe C with every KV format");
@@ -363,7 +363,7 @@ int main() {
     // The request-coupling paths are qualified with Q8 dense weights and 4-bit experts on every KV
     // format: speculation and cache resume by their joint arm, preemption by its increment arm.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         const FastPathConfiguration config{DenseKernels::Q8, true, kv};
         for (const FastPath path : {FastPath::AdaptiveSpeculation, FastPath::FreeCacheResume, FastPath::Preemption}) {
@@ -386,29 +386,6 @@ int main() {
     failures += check(!selection.request_invariant(), "q8-sliced-k couples a request to its round");
     selection.paths = {FastPath::GdnConvFused, FastPath::QsaPrepareFused};
     failures += check(selection.request_invariant(), "the fused kernels keep a request invariant");
-    // gdn-conv-fused gives plain decode other bits than verification: where rows verify beside
-    // other lanes, a row verifies in its own rounds and decodes plain beside others.
-    selection.verifying_lanes = true;
-    failures += check(!selection.request_invariant(), "gdn-conv-fused couples a verifying lane to the others");
-    selection.paths = {FastPath::QsaPrepareFused};
-    failures += check(selection.request_invariant(), "qsa-prepare-fused keeps a verifying lane invariant");
-    selection.verifying_lanes = false;
-    {
-        const q::FastPathConfiguration q35_q8{DenseKernels::Q8, false,
-                                              KvCacheStorage::Int8Group64, q::kQwen4MoeHidden};
-        const q::FastPathConfiguration q35_bf16{DenseKernels::Bf16, false,
-                                                KvCacheStorage::Int8Group64, q::kQwen4MoeHidden};
-        failures += check(q::fast_path_applies(FastPath::Q8DualInt8, q35_q8, options) &&
-                              !q::fast_path_applies(FastPath::Q8DualInt8, q35_bf16, options) &&
-                              !q::fast_path_applies(FastPath::Q8DualInt8,
-                                                    {DenseKernels::Q8, true, KvCacheStorage::Int8Group64}, options),
-                          "q8-dual-int8 applies to Qwen4-35B-A3B's Q8 dense only");
-        q::FastPathSelection dual{.configuration = q35_q8, .paths = {FastPath::Q8DualInt8}};
-        const auto flags = dual.forward();
-        failures += check(infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8DualInt8) &&
-                              flags.dense_routes == infernix::ops::LinearRoutes::Exact,
-                          "q8-dual-int8 is a prefill route only");
-    }
 
     // expert-a4-residual acts only on W4A16 experts (recipe C, NVIDIA FP4-Local and W4Dense with
     // --a16-experts), and routes an expert by its column count in the call, which batched rounds share
@@ -460,7 +437,7 @@ int main() {
                           !q::fast_path_applies(FastPath::Fp8A8Pair, mxfp8, options),
                       "fp8-a8-pair-block32 does not serve MXFP8 dense weights");
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
             failures += check(q::fast_path_qualified(FastPath::Fp8A8PairBlock32, {dense, false, kv}) ==
@@ -479,7 +456,7 @@ int main() {
     selection.paths = {FastPath::ExpertA4Residual};
     // Every KV format, BF16 by its precise-reference gates on FP4-Local (the same expert kernels as recipe C).
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::ExpertA4Residual, {DenseKernels::Fp8Row, false, kv}),
                           "expert-a4-residual is qualified on recipe C with every KV format");
@@ -519,7 +496,7 @@ int main() {
     failures += check(selection.forward().expert_a4_narrow && selection.forward().expert_a4_terms == 2,
                       "expert-a4-residual-decode combines with expert-a4-residual");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                           KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
             failures += check(!q::fast_path_qualified(FastPath::ExpertA4ResidualDecode, {dense, false, kv}),
@@ -535,7 +512,7 @@ int main() {
                           !q::fast_path_applies(FastPath::SampledMtpDrafts, dense8, options),
                       "sampled-mtp-drafts applies with the MTP drafter only");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::SampledMtpDrafts, {DenseKernels::Q8, true, kv}),
                           "sampled-mtp-drafts is qualified on Dense8 with every KV format");
@@ -545,7 +522,7 @@ int main() {
     const DenseKernels kGgml = DenseKernels::Ggml;
     const DenseKernels kBf16 = DenseKernels::Bf16;
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                           KvCacheStorage::Q4KeyVq2Value}) {
         const FastPathConfiguration iq3s{kGgml, false, kv};
         const FastPathConfiguration fp8{kBf16, false, kv};
@@ -616,7 +593,7 @@ int main() {
                       "ggml-bf16-prefill sets its route flag for prefill calls only");
     failures += check(!selection.request_invariant(), "ggml-bf16-prefill couples a prompt to its call boundaries");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::GgmlBf16Prefill, {kGgml, false, kv}),
                           "ggml-bf16-prefill is qualified on GGUF imports with every KV format");
@@ -634,7 +611,7 @@ int main() {
     failures += check(!q::fast_path_applies(FastPath::AdaptiveSpeculation, dense8, dflash2),
                       "adaptive-speculation (MTP pairs) does not apply with the DFlash2 drafter");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                           KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Ggml,
                                          DenseKernels::Mxfp8, DenseKernels::Nvfp4}) {
@@ -666,7 +643,7 @@ int main() {
     // therefore excludes.
     for (const bool a4 : {false, true}) {
         for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                              KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                              KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                               KvCacheStorage::Q4KeyVq2Value}) {
             const FastPathConfiguration w4dense{DenseKernels::Nvfp4, a4, kv};
             failures += check(q::fast_path_applies(FastPath::GdnConvFused, w4dense, options) &&
@@ -734,7 +711,7 @@ int main() {
     for (const DenseKernels dense : {DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
         for (const bool a4 : {false, true}) {
             for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                   KvCacheStorage::Q4KeyVq2Value}) {
                 // No configuration registers it on GB10: measured against the retuned exact route it is
                 // 5.3-36.2 % slower at its 256-column admission on four of the five MXFP8 problems, and
@@ -816,7 +793,7 @@ int main() {
                                      DenseKernels::Nvfp4}) {
         for (const bool a4 : {false, true}) {
             for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                   KvCacheStorage::Q4KeyVq2Value}) {
                 failures += check(!q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}),
                                   "screened-lm-head is disabled by default across Flash-Next configurations");
@@ -1098,6 +1075,7 @@ int main() {
 
         const FastPathConfiguration w4_int8{DenseKernels::Nvfp4, true, KvCacheStorage::Int8Group64};
         const FastPathConfiguration w4_k8v4{DenseKernels::Nvfp4, true, KvCacheStorage::Fp8KeyNvfp4Value};
+        const FastPathConfiguration w4_vq2{DenseKernels::Nvfp4, true, KvCacheStorage::Vq2};
         const FastPathConfiguration w4_k4v2{DenseKernels::Nvfp4, true, KvCacheStorage::Q4KeyVq2Value};
         const FastPathConfiguration a4_false{DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64};
 
@@ -1105,10 +1083,12 @@ int main() {
                               q::fast_path_applies(FastPath::UniverTrees, w4_k8v4, df_opt) &&
                               !q::fast_path_applies(FastPath::UniverTrees, w4_int8, none_opt) &&
                               !q::fast_path_applies(FastPath::UniverTrees, w4_int8, score_opt) &&
+                              !q::fast_path_applies(FastPath::UniverTrees, w4_vq2, mtp_opt) &&
                               !q::fast_path_applies(FastPath::UniverTrees, w4_k4v2, df_opt),
                           "univer-trees applies only to scalar-KV generation with MTP or DFlash2");
         failures += check(q::fast_path_qualified(FastPath::UniverTrees, w4_int8) &&
                               q::fast_path_qualified(FastPath::UniverTrees, w4_k8v4) &&
+                              !q::fast_path_qualified(FastPath::UniverTrees, w4_vq2) &&
                               !q::fast_path_qualified(FastPath::UniverTrees, a4_false),
                           "univer-trees is qualified on W4Dense with scalar KV formats only");
         selection.configuration = w4_int8;
@@ -1176,20 +1156,6 @@ int main() {
                               [&] { (void)q::select_fast_paths(mxfp6, synthetic, resident, false, cand_opts); },
                               "Flash-Next or device-resident Qwen4-35B"),
                           "expert-a4-residual-decode candidate rejects unsupported geometry");
-        {
-            infernix::EngineOptions lanes = auto_opts;
-            lanes.max_concurrency         = 4;
-            infernix::EngineOptions drafter = lanes, copies = lanes, one = auto_opts;
-            drafter.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
-            copies.speculative.ngram_draft_tokens = 4;
-            one.max_concurrency                   = 1;
-            one.speculative.backend               = infernix::SpeculativeBackend::Mtp;
-            failures += check(!q::select_fast_paths(nvfp4, qwen4_35b, resident, false, lanes).verifying_lanes &&
-                                  q::select_fast_paths(nvfp4, qwen4_35b, resident, false, drafter).verifying_lanes &&
-                                  q::select_fast_paths(nvfp4, qwen4_35b, resident, false, copies).verifying_lanes &&
-                                  !q::select_fast_paths(nvfp4, qwen4_35b, resident, false, one).verifying_lanes,
-                              "lanes verify beside others with a drafter or n-gram copies and two or more lanes");
-        }
     }
 
     // mtp-rows: the Qwen4-35B-A3B's MTP rounds of two or more rows (the 2,048-hidden geometry, the MTP drafter,

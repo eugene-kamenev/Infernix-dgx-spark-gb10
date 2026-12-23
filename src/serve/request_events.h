@@ -3,7 +3,6 @@
 #include "core/gpu_telemetry.h"
 #include "serve/generation_service.h"
 #include "serve/request.h"
-#include "serve/tool_loop_guard.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,8 +32,6 @@ struct RequestLogContext {
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
     infernix::ResolvedSamplingParameters sampling;
-    // The tool loop the cross-turn guard fired on (PreparedRequest::tool_loop).
-    ToolLoop tool_loop;
     double acquisition_seconds = 0.0;
     infernix::PromptPreparationStats preparation;
 };

@@ -116,11 +116,7 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 }
 
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
-                   WorkspaceArena& ws, cudaStream_t stream, LinearRoutes routes,
-                   const LoraAddend* lora) {
-    if (lora != nullptr) {
-        throw std::runtime_error("linear_swiglu(LoraAddend) not supported in this build");
-    }
+                   WorkspaceArena& ws, cudaStream_t stream, LinearRoutes routes) {
     validate_policy(policy);
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("linear_swiglu: invalid route flags");
@@ -246,6 +242,5 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
                    cudaStream_t stream) {
     linear_swiglu(x, gate_up_weight, out, LinearPolicy::A16Only, ws, stream);
 }
-
 
 } // namespace infernix::ops

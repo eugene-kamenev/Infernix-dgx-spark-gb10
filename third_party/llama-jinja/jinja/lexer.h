@@ -127,10 +127,6 @@ struct lexer {
         {"-%}", token::close_statement},
         {"{{-", token::open_expression},
         {"-}}", token::close_expression},
-        // Whitespace-preserving control sequences ({%+ and +%} keep lstrip/trim_blocks off)
-        {"{%+", token::open_statement},
-        {"{{+", token::open_expression},
-        {"+%}", token::close_statement},
         // Control sequences
         {"{%", token::open_statement},
         {"%}", token::close_statement},
@@ -159,8 +155,7 @@ struct lexer {
         {"-", token::additive_binary_operator},
         {"~", token::additive_binary_operator},
         {"*", token::multiplicative_binary_operator},
-        {"//", token::multiplicative_binary_operator},
-        {"/",token::multiplicative_binary_operator},
+        {"/", token::multiplicative_binary_operator},
         {"%", token::multiplicative_binary_operator},
         // Assignment operator
         {"=", token::equals},

@@ -15,16 +15,6 @@ namespace {
 
 constexpr std::int32_t kHeadDim = 128;
 constexpr float kExpectedScale  = 0.08838834764831844055f;
-// The T=17..23 query widths are served by the T=24 split-KV kernel (the 17..20 split variants
-// spill two registers); their query planes are padded to 24 rows and the live columns mask the
-// inert tail. See sliding_window_attention_pad_* in launch.cu.
-constexpr std::int32_t kSlidingWindowPaddedTokens = 24;
-constexpr bool sliding_window_needs_padding(std::int32_t tokens) noexcept {
-    return tokens > 16 && tokens < kSlidingWindowPaddedTokens;
-}
-constexpr std::int32_t sliding_window_run_tokens(std::int32_t tokens) noexcept {
-    return sliding_window_needs_padding(tokens) ? kSlidingWindowPaddedTokens : tokens;
-}
 
 bool registered_window(std::uint32_t window) {
     return window == 2048 || window == 4096 || window == 8192;
@@ -102,7 +92,7 @@ std::size_t sliding_window_attention_workspace_capacity_bytes(
     SlidingWindowAttentionExecutionEnvelope envelope, std::int32_t min_tokens,
     std::int32_t max_tokens, std::int32_t batch_size) {
     require_profile(geometry, window, "sliding_window_attention workspace");
-    if (min_tokens < 1 || max_tokens < min_tokens || max_tokens > 24 || batch_size < 1 ||
+    if (min_tokens < 1 || max_tokens < min_tokens || max_tokens > 16 || batch_size < 1 ||
         batch_size > 8 || envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -113,20 +103,12 @@ std::size_t sliding_window_attention_workspace_capacity_bytes(
     // largest allocation (for example, a wider block can use fewer splits).
     std::size_t capacity = 0;
     for (int tokens = min_tokens; tokens <= max_tokens; ++tokens) {
-        const std::int32_t run = sliding_window_run_tokens(tokens);
         // The mask changes no plan field that sizes the workspace.
         const auto plan = detail::sliding_window_attention_resolve_plan(
-            window, SlidingWindowMask::Symmetric, run, batch_size, envelope, geometry);
+            window, SlidingWindowMask::Symmetric, tokens, batch_size, envelope, geometry);
         if (plan.route == detail::SlidingWindowAttentionRoute::Direct) continue;
         WorkspaceLayoutBuilder layout;
-        if (run != tokens) {
-            (void)layout.alloc(DType::BF16, {kHeadDim, geometry.query_heads, run, batch_size});
-            (void)layout.alloc(DType::BF16, {kHeadDim, geometry.kv_heads, run, batch_size});
-            (void)layout.alloc(DType::BF16, {kHeadDim, geometry.kv_heads, run, batch_size});
-            (void)layout.alloc(DType::I32, {run, batch_size});
-            (void)layout.alloc(DType::BF16, {kHeadDim, geometry.query_heads, run, batch_size});
-        }
-        (void)allocate_workspace(layout, geometry.query_heads, run, plan.split_capacity, batch_size);
+        (void)allocate_workspace(layout, geometry.query_heads, tokens, plan.split_capacity, batch_size);
         capacity = std::max(capacity, layout.peak_bytes(1));
     }
     return capacity;
@@ -152,8 +134,8 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     }
     const std::int32_t tokens = q.ne[2];
     const std::int32_t batch  = q.ne[3];
-    if (tokens < 1 || tokens > 24) {
-        throw std::invalid_argument("sliding_window_attention: optimized domain is T=1..24");
+    if (tokens < 1 || tokens > 16) {
+        throw std::invalid_argument("sliding_window_attention: optimized domain is T=1..16");
     }
     if (batch < 1 || batch > 8) {
         throw std::invalid_argument("sliding_window_attention: B must be 1..8");
@@ -186,37 +168,15 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
         throw std::invalid_argument("sliding_window_attention: unknown mask");
     }
     auto scope = workspace.scope();
-    const std::int32_t run = sliding_window_run_tokens(tokens);
-    Tensor q_run = q, k_run = query_k, v_run = query_v, pos_run = positions, out_run = out;
-    if (run != tokens) {
-        q_run   = workspace.alloc(DType::BF16, {kHeadDim, geometry.query_heads, run, batch});
-        k_run   = workspace.alloc(DType::BF16, {kHeadDim, geometry.kv_heads, run, batch});
-        v_run   = workspace.alloc(DType::BF16, {kHeadDim, geometry.kv_heads, run, batch});
-        pos_run = workspace.alloc(DType::I32, {run, batch});
-        out_run = workspace.alloc(DType::BF16, {kHeadDim, geometry.query_heads, run, batch});
-        detail::sliding_window_pad_bf16_launch(q.data, q_run.data, kHeadDim, geometry.query_heads, tokens,
-                                               run, batch, false, stream);
-        detail::sliding_window_pad_bf16_launch(query_k.data, k_run.data, kHeadDim, geometry.kv_heads, tokens,
-                                               run, batch, false, stream);
-        detail::sliding_window_pad_bf16_launch(query_v.data, v_run.data, kHeadDim, geometry.kv_heads, tokens,
-                                               run, batch, false, stream);
-        detail::sliding_window_pad_positions_launch(static_cast<const std::int32_t*>(positions.data),
-                                                    static_cast<std::int32_t*>(pos_run.data), tokens, run,
-                                                    batch, stream);
-    }
     const auto plan =
-        detail::sliding_window_attention_resolve_plan(window, mask, run, batch, envelope, geometry);
+        detail::sliding_window_attention_resolve_plan(window, mask, tokens, batch, envelope, geometry);
     PartialWorkspace partial{};
     if (plan.route == detail::SlidingWindowAttentionRoute::SplitKv) {
-        partial = allocate_workspace(workspace, geometry.query_heads, run, plan.split_capacity, batch);
+        partial = allocate_workspace(workspace, geometry.query_heads, tokens, plan.split_capacity, batch);
     }
-    detail::sliding_window_attention_launch(q_run, k_run, v_run, pos_run, valid_columns, lanes,
+    detail::sliding_window_attention_launch(q, query_k, query_v, positions, valid_columns, lanes,
                                             scale, context, plan, partial.acc, partial.m, partial.l,
-                                            out_run, stream);
-    if (run != tokens) {
-        detail::sliding_window_pad_bf16_launch(out_run.data, out.data, kHeadDim, geometry.query_heads, tokens,
-                                               run, batch, true, stream);
-    }
+                                            out, stream);
 }
 
 } // namespace infernix::ops

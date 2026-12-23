@@ -16,7 +16,6 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/activation_scan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward_lossless.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/dflash2.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/execution/dspine2.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/ngram_volume.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/fast_paths.cpp"

@@ -1,0 +1,24 @@
+# Deterministic reference route on FastQ-RHT16: fast paths off, BF16 KV, no speculation, one lane.
+# Use for regression comparisons and for requests whose output must not depend on neighbours; it trades
+# speed for that contract. Same output on any engine build only within the exact route's documented
+# guarantee. The launcher exports INFERNIX_DRAFT_EXPERT_PRUNE=0 for this recipe: the draft-expert prune
+# is a fast path and would silently leave the exact route.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
+# The repository's serving default. The bare Qwen template defaults to `xhigh`, which multiplies
+# thinking tokens (~8x) and, on a tight --default-max-tokens, can spend the whole budget before the
+# answer; pass --reasoning-effort xhigh (or low) to choose another level per launch/request.
+reasoning-effort = "medium"
+# Routed experts stay on 16-bit activations (A16): the exact route takes no approximate fast path.
+max-context = 262144
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "bf16"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0
+reproducible = true
+draft-tokens = 0
+ngram-draft-tokens = 0
+ngram-residency = "volume"
+ngram-cache-mib = 16384
+host-context-mib = 4096

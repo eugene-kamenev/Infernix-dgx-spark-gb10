@@ -98,14 +98,6 @@ constexpr Nvfp4A4Route nvfp4_a4_tma_route() {
     return {nvfp4_linear_a4_tma<Layout>, Layout, false};
 }
 
-// The reciprocal-quotient TMA route for a statically calibrated W4A4 matrix (nvfp4_static_a4.h):
-// every width must encode with the same quotient so a column's bits do not depend on its
-// neighbours or on the verification width.
-template <Nvfp4ScaleLayout Layout = Nvfp4ScaleLayout::Tiled256>
-constexpr Nvfp4A4Route nvfp4_a4_tma_reciprocal_route() {
-    return {nvfp4_linear_a4_tma<Layout>, Layout, true};
-}
-
 template <Nvfp4ScaleLayout Layout>
 void nvfp4_linear_a4_tma_narrow(const Weight& weight, Tensor& out, Nvfp4A4Workspace scratch,
                                 int tokens, cudaStream_t stream) {

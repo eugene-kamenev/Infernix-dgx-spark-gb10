@@ -1,0 +1,34 @@
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16 fast GB10 serving recipe:
+# 8 lanes at 262,144 tokens sharing a 524,288-token FP8 KV pool, DFlash2-IncoAI drafter,
+# 63-token n-gram draft cap, A4 routed experts, A8 activations, 4096-token prefill chunks.
+# Measured 2026-12-15 on GB10 (presets/qwen4-35b-a3b-fast.sh with T=0.0, FastQ-RHT16, DFlash2-IncoAI, llama-benchy pp2048 tg128):
+#   @ d0:     c=1 9,567 pp / 158.4 tg (TTFT 237ms), c=2 8,165 pp / 236.8 tg, c=4 8,242 pp / 335.2 tg.
+#   @ d8192:  c=1 9,017 pp / 182.9 tg, c=2 8,778 pp / 243.9 tg, c=4 8,843 pp / 308.8 tg.
+#   @ d16354: c=1 8,956 pp / 165.2 tg, c=2 8,766 pp / 224.3 tg, c=4 8,824 pp / 326.1 tg.
+reasoning-effort = "high"
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0.0
+presence-penalty = 0.0
+expert-a4-activations = true
+a8-activations = true
+content-guard = "stop"
+vision = true
+max-context = 262144
+max-concurrency = 8
+kv-capacity = 524288
+kv-dtype = "fp8"
+prefill-chunk = 4096
+default-max-tokens = 65536
+decode-share = 0.5
+spec = "dflash2"
+draft-model = "models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix"
+draft-tokens = "auto"
+ngram-draft-tokens = 63
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "ram"
+host-context-mib = 4096
+model-id = "qwen4-35b-a3b"

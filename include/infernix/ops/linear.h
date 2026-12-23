@@ -101,14 +101,6 @@ enum class LinearRoutes : std::uint16_t {
     /// q8-a8: Q8_G32_FP16 weights at prefill widths with per-32-element int8 activations on the
     /// int8 Tensor Core path (ops/linear/q8/q8_a8.h; LOSSY, opt-in under --a8-activations).
     Q8A8 = 8192,
-    /// q8-dual-int8: Q8 projections of an admitted problem (K >= 2,048 and N >= 1,024) on int8
-    /// tensor cores with each activation encoded per 32 values as a 16-bit fixed point under a
-    /// power-of-two scale (two int8 limbs); each group's exact integer sum times its weight scale
-    /// into an FP32 chain; a column's bits do not depend on the call.
-    Q8DualInt8 = 16384,
-    /// a8-activations on Q8 projections (the same problems): one int8 limb per value. LOSSY and
-    /// opt-in, never on the reproducible route; it takes precedence over Q8DualInt8 where both are set.
-    Q8Int8 = 32768,
 };
 
 [[nodiscard]] constexpr LinearRoutes operator|(LinearRoutes a, LinearRoutes b) noexcept {
@@ -120,7 +112,7 @@ enum class LinearRoutes : std::uint16_t {
 }
 
 [[nodiscard]] constexpr bool valid_linear_routes(LinearRoutes routes) noexcept {
-    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{65535}) == 0;
+    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{16383}) == 0;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {
@@ -166,8 +158,7 @@ enum class LinearRoutes : std::uint16_t {
                                                           std::int32_t input_rows,
                                                           LinearPolicy policy,
                                                           std::int32_t min_tokens,
-                                                          std::int32_t max_tokens,
-                                                          LinearRoutes routes = LinearRoutes::Exact);
+                                                          std::int32_t max_tokens);
 
 /**
  * Whether the problem registers a dedicated column-invariant route. Without one,

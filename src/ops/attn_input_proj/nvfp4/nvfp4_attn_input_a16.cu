@@ -77,29 +77,4 @@ void nvfp4_attn_input_a16_launch(const Tensor& x, const Weight& weight, Tensor& 
         return;
     }
 }
-
-void nvfp4_dflash2_attn_input_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k,
-                                     Tensor& v, cudaStream_t stream) {
-    const int tokens = x.ne[1];
-    const auto p     = nvfp4_a16_operands(x, weight);
-    const LinearBf16SegmentedOutput<4096, 1024, 1024> output{
-        {static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
-         static_cast<__nv_bfloat16*>(v.data)}};
-    const LinearIdentityEpilogue identity{};
-    if (tokens <= 8)
-        return launch_nvfp4_a16_sliced_k_mma<
-            Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2, 2>, 6656>>(p, output, identity,
-                                                                          stream);
-    if (tokens <= 16)
-        return launch_nvfp4_a16_sliced_k_mma<
-            Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 8, 2, 2>, 6656>>(p, output, identity,
-                                                                           stream);
-    if (tokens <= 32)
-        return launch_nvfp4_a16_sliced_k_mma<
-            Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 4, 2>, 6656>>(p, output, identity,
-                                                                        stream);
-    launch_nvfp4_a16_mma<
-        Nvfp4ScheduleInstance<Nvfp4A16MmaSchedule<32, 64, 128, 16, 16, 1, 3>, 6656>>(
-        p, output, identity, stream);
-}
 } // namespace infernix::ops::detail

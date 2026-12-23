@@ -148,7 +148,7 @@ __device__ __forceinline__ void context_query_split_partial_body(
     Partial* __restrict__ partial_acc, float* __restrict__ partial_m, float* __restrict__ partial_l,
     __nv_bfloat16* __restrict__ out) {
     static_assert(std::is_same_v<Partial, float> || std::is_same_v<Partial, __nv_bfloat16>);
-    static_assert(Tokens >= 1 && Tokens <= 24);
+    static_assert(Tokens >= 1 && Tokens <= 16);
     static_assert(QHeads % KVHeads == 0);
     constexpr int Group = QHeads / KVHeads;
     static_assert(WarpsPerCta == (Tokens * Group + 15) / 16);

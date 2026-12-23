@@ -26,9 +26,9 @@ Baseline: 5.54–5.78k tok/s (chunk 4096), 5.3k (default 16384).
   - `8,616` tok: `7.15k tok/s` (`1.2 s` TTFT)
   - `17,542` tok: `7.34k tok/s` (`2.4 s` TTFT)
   - `35,590` tok: `7.37k tok/s` (`4.8 s` TTFT)
-- **DSpark speculative decode (`--spec dspark --draft-tokens auto --draft-tree-nodes 0`, 128 tok)**: **`131.7 tok/s`** (`83/126` accepted).
+- **DSpark16 speculative decode (`--spec dspark16 --draft-tokens auto --draft-tree-nodes 0`, 128 tok)**: **`131.7 tok/s`** (`83/126` accepted).
 - **`--reproducible`**: bit-identical across consecutive runs.
-- **Verification**: 16/16 affected CTest suites passed (including `infernix_cuda_stack_check` 0 spills, `infernix_qsa_{bf16,int8,fp8,nvfp4,k8v4,select}_test`, `infernix_linear_{q8_a16,nvfp4_a4,nvfp4_a16}_test`, `infernix_hyper_connection_test`, `infernix_offloaded_moe_{cuda,wide,layer}_test`, `infernix_qwen4_exp_fast_paths_test`, `infernix_aldrise_dspark_test`).
+- **Verification**: 16/16 affected CTest suites passed (including `infernix_cuda_stack_check` 0 spills, `infernix_qsa_{bf16,int8,fp8,nvfp4,k8v4,select}_test`, `infernix_linear_{q8_a16,nvfp4_a4,nvfp4_a16}_test`, `infernix_hyper_connection_test`, `infernix_offloaded_moe_{cuda,wide,layer}_test`, `infernix_qwen4_exp_fast_paths_test`, `infernix_aldrise_dspark16_test`).
 
 ## Rejected Experiments
 

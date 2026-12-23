@@ -43,8 +43,6 @@ using Nvfp4Activation5120Geometry  = Nvfp4ActivationGeometry<5120>;
 using Nvfp4Activation6144Geometry  = Nvfp4ActivationGeometry<6144>;
 using Nvfp4Activation12288Geometry = Nvfp4ActivationGeometry<12288>;
 using Nvfp4Activation17408Geometry = Nvfp4ActivationGeometry<17408>;
-using Nvfp4Activation6656Geometry  = Nvfp4ActivationGeometry<6656>;
-using Nvfp4Activation19968Geometry = Nvfp4ActivationGeometry<19968>;
 
 enum class Nvfp4GeometryId : std::uint8_t {
     N14336K5120,

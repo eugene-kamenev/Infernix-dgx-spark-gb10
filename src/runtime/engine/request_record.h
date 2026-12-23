@@ -225,7 +225,6 @@ struct RequestRecord {
     SpeculativeStats speculative_stats;
     std::optional<ExpertCacheStats> expert_cache;
     std::optional<std::uint32_t> cache_created_prompt_tokens;
-    std::optional<AblationGateDecision> ablation_gate;
     std::optional<PromptReadout> readout;
     std::vector<ConstrainedDraw> constrained_draws;
 

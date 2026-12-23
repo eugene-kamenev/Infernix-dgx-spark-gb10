@@ -602,9 +602,8 @@ bool launch_projection(const Tensor& context, const Tensor& positions, const Ten
 void context_kv_materialize_launch(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     std::span<const ContextKVMaterializeLayerView> layers,
-    const std::array<double, 64>& inv_frequency, float epsilon, ContextKVMaterializeExecutionEnvelope envelope,
+    const std::array<double, 64>& inv_frequency, ContextKVMaterializeExecutionEnvelope envelope,
     ContextKVMaterializeRoute route, const Tensor& key_scratch, cudaStream_t stream) {
-    (void)epsilon;
     const DeviceLayers device_layers = make_device_layers(layers, inv_frequency);
     const auto project = [&]<int H, int KVHeads>() {
         return launch_projection<H, KVHeads>(context, positions, counts, state_slots, device_layers, envelope, route,

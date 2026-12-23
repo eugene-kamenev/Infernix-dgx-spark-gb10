@@ -115,24 +115,24 @@ INFERNIX_OP_TEST(rmsnorm_pack_tail) {
     }
     try {
         int failures = 0;
-        for (int width = 2; width <= 24; ++width)
+        for (int width = 2; width <= 16; ++width)
             for (int batch = 1; batch <= 8; ++batch)
                 failures += run_case(width, batch, 1700U + width * 8 + batch);
         failures += run_case(3, 3, 1701U, true);
         failures += run_case(16, 8, 1708U, true);
         g_rows = 2560;
-        for (int width = 2; width <= 24; ++width)
+        for (int width = 2; width <= 16; ++width)
             for (int batch = 1; batch <= 8; ++batch)
                 failures += run_case(width, batch, 1900U + width * 8 + batch);
         failures += run_case(8, 1, 1901U, true);
         failures += run_case(16, 8, 1908U, true);
         g_rows = 3072;
-        for (int width = 2; width <= 24; ++width)
+        for (int width = 2; width <= 16; ++width)
             for (int batch = 1; batch <= 8; ++batch)
                 failures += run_case(width, batch, 2100U + width * 8 + batch);
         failures += run_case(16, 8, 2108U, true);
         g_rows = 2048;
-        for (int width = 2; width <= 24; ++width)
+        for (int width = 2; width <= 16; ++width)
             for (int batch = 1; batch <= 8; ++batch)
                 failures += run_case(width, batch, 2300U + width * 8 + batch);
         failures += run_case(8, 1, 2301U, true);

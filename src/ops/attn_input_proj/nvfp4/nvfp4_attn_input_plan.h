@@ -45,10 +45,6 @@ void nvfp4_attn_input_invariant_launch(const Tensor& x, const Weight& weight, Te
 void nvfp4_attn_input_a16_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                                  Tensor& k, Tensor& v, cudaStream_t stream);
 
-// Muse Glimmer 1.5 DFlash2 drafter's [6144, 6656] NVFP4 Q/K/V parent (q=4096, k=1024, v=1024).
-void nvfp4_dflash2_attn_input_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k,
-                                     Tensor& v, cudaStream_t stream);
-
 void nvfp4_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                                     Tensor& k, Tensor& v, cudaStream_t stream);
 

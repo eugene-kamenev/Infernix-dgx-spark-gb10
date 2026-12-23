@@ -61,6 +61,7 @@ const char* storage_name(KvCacheStorage s) {
     case KvCacheStorage::Fp8E4M3Row256: return "fp8";
     case KvCacheStorage::Nvfp4Group16: return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value: return "k8v4";
+    case KvCacheStorage::Vq2: return "vq2";
     case KvCacheStorage::Q4KeyVq2Value: return "k4v2";
     }
     return "?";
@@ -68,7 +69,7 @@ const char* storage_name(KvCacheStorage s) {
 
 KvCacheStorage parse_storage(std::string_view s) {
     for (const auto k : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                         KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
+                         KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                          KvCacheStorage::Q4KeyVq2Value}) {
         if (s == storage_name(k)) { return k; }
     }
@@ -112,7 +113,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--prompt-v2") {
             o.prompt_v2 = ints(value());
         } else if (arg == "--help") {
-            std::printf("infernix_qsa_attention_bench [--storage bf16,int8,fp8,nvfp4,k8v4,k4v2] "
+            std::printf("infernix_qsa_attention_bench [--storage bf16,int8,fp8,nvfp4,k8v4,vq2,k4v2] "
                         "[--contexts 8192,131072] [--widths 1,5] [--warmup N] [--repeat N] [--prompt-v2 0,1,1,0]\n"
                         "  --prompt-v2: the prompt kernel's variants timed per case in this order "
                         "(0 combined gather, 1 split K/V stage, -1 the storage's default; default -1)\n");
@@ -136,7 +137,7 @@ Tensor plane(const DeviceBuffer& b, DType dtype, int leading, int pages) {
 struct Case {
     int width, context, pages;
     DeviceBuffer k, v, ks, vs, pooled, q, iq, tables, positions, rows, slots, workspace, out;
-    DeviceBuffer call_k, call_v, window_k, window_v, window_ks, window_vs, window_tags; //  k4v2
+    DeviceBuffer call_k, call_v, window_k, window_v, window_ks, window_vs, window_tags; // vq2, k4v2
     std::size_t workspace_bytes = 0;
     ops::QsaKVLayer layer;
     ops::QsaBatch batch;
@@ -189,7 +190,7 @@ struct Case {
                                   .width        = width};
         // The vector-quantized storages: the call's K/V, which the Op appends, and an exact window
         // (zeroed: its tags never match, so exact keys also decode their codes after the tag check).
-        vq = storage == KvCacheStorage::Q4KeyVq2Value;
+        vq = storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
         if (vq) {
             call_k = bench::make_bf16(static_cast<std::size_t>(kD) * kKvHeads * width, 18);
             call_v = bench::make_bf16(static_cast<std::size_t>(kD) * kKvHeads * width, 19);

@@ -38,14 +38,6 @@ constexpr std::array kShapes{
     ShapeEntry{2560, 4608, select_bf16_n2560_k4608},
     ShapeEntry{256, 5120, select_bf16_n256_k5120},
     ShapeEntry{5120, 4608, select_bf16_n5120_k4608},
-    // Qwen4-35B-A3B's dense BF16 projections: the QSA parent and GDN control, and the
-    // bit-exact artifact's other BF16 projections.
-    ShapeEntry{9856, 2048, select_bf16_n9856_k2048},
-    ShapeEntry{64, 2048, select_bf16_n64_k2048},
-    ShapeEntry{12288, 2048, select_bf16_n12288_k2048},
-    ShapeEntry{2048, 4096, select_bf16_n2048_k4096},
-    ShapeEntry{1024, 2048, select_bf16_n1024_k2048},
-    ShapeEntry{2048, 512, select_bf16_n2048_k512},
 };
 } // namespace
 

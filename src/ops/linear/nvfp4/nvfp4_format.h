@@ -16,19 +16,4 @@ struct Nvfp4WeightGeometry {
 
 Nvfp4WeightGeometry validate_nvfp4_weight(const Weight& weight, const char* operation);
 
-[[nodiscard]] inline bool valid_nvfp4_coefficient(const Weight& w) noexcept {
-    return (w.weight_multiplier > 0.0F) != (w.weight_scale_divisor > 0.0F);
-}
-
-[[nodiscard]] inline float nvfp4_a16_alpha(const Weight& w) noexcept {
-    return w.weight_multiplier > 0.0F ? w.weight_multiplier : 1.0F / w.weight_scale_divisor;
-}
-
-[[nodiscard]] inline float nvfp4_a4_alpha(const Weight& w) noexcept {
-    return w.weight_multiplier > 0.0F ? w.input_scale * w.weight_multiplier
-                                      : 1.0F / (w.input_scale_divisor * w.weight_scale_divisor);
-}
-
-[[nodiscard]] inline float nvfp4_a8_alpha(const Weight& w) noexcept { return 0.5F * nvfp4_a16_alpha(w); }
-
 } // namespace infernix::ops::detail

@@ -110,19 +110,4 @@ void report_engine(const EngineOptions& options, DiagnosticLevel level, const st
 void report_kernel_images(const EngineOptions& options, double seconds);
 void report_diagnostic(const DiagnosticObserver& observer, DiagnosticLevel level, const std::string& text);
 
-struct HostTierSize {
-    std::uint64_t bytes   = 0;
-    std::uint64_t ceiling = 0;
-};
-
-[[nodiscard]] inline expert_offload::HostMemoryDemand resident_weights_ram_demand(
-    const EngineOptions&, std::uint64_t, bool, const VramSnapshot&) {
-    return {};
-}
-
-[[nodiscard]] inline HostTierSize auto_host_tier(
-    const EngineOptions&, const HostMemorySnapshot&, const expert_offload::HostMemoryDemand&, bool) {
-    return {};
-}
-
 } // namespace infernix::runtime

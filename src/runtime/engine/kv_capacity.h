@@ -34,8 +34,4 @@ resolve_kv_capacity_beside(const KvCapacityPolicy& policy, const SequenceCapacit
 
 [[nodiscard]] MemorySummary with_kv_capacity(MemorySummary summary, const KvCapacityResolution& resolution);
 
-inline std::uint64_t spill_rise(std::uint64_t before, std::uint64_t after, std::uint64_t, std::uint64_t) noexcept {
-    return after > before ? after - before : 0;
-}
-
 } // namespace infernix::runtime

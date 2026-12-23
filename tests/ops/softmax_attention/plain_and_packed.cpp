@@ -251,7 +251,7 @@ int run_softmax_attention_plain_and_packed_tests() {
     }
 
     int failures = 0;
-    for (const int dim : {72, 64, 96}) {
+    for (const int dim : {72, 64}) {
         const ops::AttentionHeadGeometry geometry{dim, kHeads, kHeads};
         if (ops::packed_softmax_attention_workspace_capacity_bytes(geometry, 4, 194, 1, 1) != 0 ||
             ops::packed_softmax_attention_workspace_capacity_bytes(geometry, 4, 194, 1, 3) !=

@@ -66,30 +66,11 @@ void plan_refuse(EnginePlan& plan, std::string refusal);
 // beside it and the reserve.
 void plan_ram_totals(EnginePlan& plan, std::uint64_t planned) noexcept;
 
-// The page groups a KV pool of `tokens` takes, in wide arithmetic; std::invalid_argument when the count does not
-// fit 32 bits (the layout's page counts are).
-[[nodiscard]] std::uint32_t kv_pool_page_groups(std::uint64_t tokens, std::uint32_t page_tokens);
-
-// A fixed KV pool (--kv-capacity N) is shared by the lanes and holds at least one request's whole context: refused
-// when smaller than an explicit --max-context for generation (an automatic context is capped by the pool instead;
-// causal scoring sizes its own window's KV), and when its page count is not representable.
-void validate_fixed_kv_pool(const EngineOptions& options);
-
 // The largest context in [1, upper] that `fits`, which must hold for every smaller context once it
 // holds for one; a context the options cannot take may throw std::invalid_argument (not fitting).
 // The search starts at `hint` (the context asked for), so a smallest context the planner refuses for
 // other reasons does not hide the answer. Empty when none fits.
 [[nodiscard]] std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::uint32_t hint,
                                                                    const std::function<bool(std::uint32_t)>& fits);
-
-[[nodiscard]] inline std::uint64_t planned_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept {
-    constexpr std::uint64_t kPage = 2ULL * 1024ULL * 1024ULL;
-    std::uint64_t total = kPage;
-    for (const std::uint64_t bytes : allocations) {
-        if (bytes == 0) { continue; }
-        total += ((bytes + kPage - 1ULL) / kPage) * kPage;
-    }
-    return total;
-}
 
 } // namespace infernix::runtime

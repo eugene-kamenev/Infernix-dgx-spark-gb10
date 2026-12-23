@@ -12,17 +12,26 @@
 namespace infernix::ops {
 
 /**
- * The selection rule both screened-head Ops share: per column, the head rows whose screen score
+ * The selection rule all three screened-head Ops share: per column, the head rows whose screen score
  * (below) lies within `margin` of the column's best screen score are rescored exactly, at most
  * `rescored` of them, the highest screen scores first (equal scores: the lower row first), and at
  * least `ranks` (the Op's required rows) even when fewer lie within the margin.
  *
- * The candidates are the screen's per-CTA lists: the screen's g CTAs (one per SM, at most 256) take
- * the head's 16-row items round-robin (item i to CTA i mod g) and each keeps its best 8 rows per
- * column, so a row is a candidate only when fewer than 8 rows of its CTA score above it. A CTA's rows
- * are 16-row runs g * 16 rows apart: more than 8 rows within the margin in one CTA (a run of adjacent
- * near-equal tokens, such as the digits) drops the CTA's lower ones. The candidate set, and with it
- * every output, depends on the device's SM count, never on T or other columns.
+ * The candidates are the screen's per-CTA lists: the screen's g CTAs (screened_head_screen_grid)
+ * take the head's 16-row items round-robin (item i to CTA i mod g) and each keeps its best 8 rows
+ * per column, so a row is a candidate only when fewer than 8 rows of its CTA score above it. A CTA's
+ * rows are 16-row runs g * 16 rows apart: more than 8 rows within the margin in one CTA (a run of
+ * adjacent near-equal tokens, such as the digits) drops the CTA's lower ones. The candidate set, and
+ * with it every output, depends on the device's SM count and shared memory per SM, never on T or
+ * other columns.
+ */
+/**
+ * Optional device-resident counters accumulated atomically across screened_head_{top,logits,compact}
+ * calls (CUDA-Graph-capturable and replayable, zero host synchronization). For every evaluated
+ * column: list_candidates == rescored + margin_dropped + cap_dropped. When
+ * ScreenedHeadPolicy::audit_exact_logits is also supplied, audited_columns, candidate_misses
+ * (exact head's argmax outside P_t) and top1_mismatches (screened argmax != exact argmax) are
+ * accumulated against that FP32 [R, T] oracle buffer.
  */
 struct alignas(16) ScreenedHeadCounters {
     unsigned long long columns;
@@ -37,38 +46,40 @@ struct alignas(16) ScreenedHeadCounters {
 
 struct ScreenedHeadPolicy {
     float margin                    = 5.0F;
-    std::int32_t rescored           = 64;
-    ScreenedHeadCounters* counters  = nullptr;
-    const float* audit_exact_logits = nullptr;
+    std::int32_t rescored           = 64;      // a multiple of 32 in [32, 256]
+    ScreenedHeadCounters* counters  = nullptr; // optional device buffer
+    const float* audit_exact_logits = nullptr; // optional device FP32 [R, T] when counters != nullptr
 };
 
 // Columns a screened head serves in one call (1..64).
 inline constexpr std::int32_t kScreenedHeadMaxColumns = 64;
-// The head widths screened_head_top and screened_head_logits are built for: 2,560 (Qwen3.8-Flash-Next) and 2,048
-// (Qwen4-35B-A3B). A model of another width keeps its heads unscreened.
-[[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept { return hidden == 2560 || hidden == 2048; }
 // The ranks screened_head_top returns per column (1..16).
 inline constexpr std::int32_t kScreenedHeadMaxRanks = 16;
 
 /**
- * Number of CTAs the screen launches for `head_rows`, `columns` and `hidden` on the current device.
+ * The screen kernel's persistent grid for a call of `columns` columns over a `head_rows`-row
+ * screen: the co-resident CTAs per SM the screen kernel's item ring admits (sm_121-class parts run
+ * the 1..8-column narrow two-item ring at two CTAs per SM; every other device runs the four-item
+ * ring at one), times the SM count, clamped to [1, 256] and then to the head's 16-row item count.
+ * The round-robin item-to-CTA assignment the candidate lists come from depends on this value, so so
+ * does every output; it is fixed per device and column width. Invalid rows or columns throw.
  */
 [[nodiscard]] int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns,
                                             std::int32_t hidden = 2560);
 
 /**
- * Caller-owned transient capacity of screened_head_top and screened_head_logits for every column
- * count in [1, max_columns] and every head of at most `head_rows` rows, under `policy`. Invalid
- * intervals or policies throw.
+ * Caller-owned transient capacity of screened_head_top, screened_head_logits, and screened_head_compact
+ * for every column count in [1, max_columns] and every head of at most `head_rows` rows, under
+ * `policy`. Invalid intervals or policies throw.
  */
 [[nodiscard]] std::size_t screened_head_workspace_bytes(std::int32_t head_rows, std::int32_t max_columns,
                                                         const ScreenedHeadPolicy& policy = {});
 
 /**
- * Op: Screened head top rows
+ * Op: Screened head top rows (proposal / drafter head)
  *
  * Math / indexing:
- *   x is BF16 [K, T]; `head` is the exact head [R, K] and `screen` its 2-bit copy [R, K]. Let
+ *   x is BF16 [K, T]; `head` is the exact proposal head [R, K] and `screen` its 2-bit copy [R, K]. Let
  *     e[r,t] = sum_k w[r,k] * x[k,t]     (the exact head's logit, projection_fp32's arithmetic),
  *     s[r,t] = sum_g S[r,g] * Sx[t,g] * sum_{k in g} c[r,k] * q[k,t]
  *   the screen score, with c and S the copy's signed codes and FP16 group scales, and q[., t] the
@@ -94,10 +105,15 @@ inline constexpr std::int32_t kScreenedHeadMaxRanks = 16;
  *   Weight planes and tensors 16-byte aligned.
  *
  * Numeric:
- *   e[r,t] for every row of P_t carries exactly projection_fp32's bits for that row and column (the
- *   same summation order at every T). rows equal the exact head's top n rows (argmax and
- *   top_logprobs over every row of bf16(e)) whenever those rows lie in P_t; s[., t] and with it P_t
- *   depend on column t alone. L_t is an approximation of the exact head's log-normalizer.
+ *   Serves the drafter/proposal head. `P_t` is selected from the 2-bit screen's ranking (per-CTA top-8
+ *   lists filtered by `margin` and capped at `policy.rescored`); there is no fallback to a full-head
+ *   computation. `e[r,t]` for every row of `P_t` carries exactly `projection_fp32`'s bits for that row
+ *   and column (the same summation order at every T). `rows` equal the exact head's top `n` rows
+ *   (argmax and top_logprobs over every row of `bf16(e)`) whenever those rows lie in `P_t`; `s[., t]`
+ *   and with it `P_t` depend on column `t` alone. `L_t` is an approximation of the exact head's
+ *   log-normalizer. Because this Op serves a proposal head, a miss (an exact top row outside `P_t`)
+ *   only alters the proposed draft tokens and acceptance rate; exact main-model verification still
+ *   decides emitted tokens.
  *
  * Effects:
  *   Writes rows, logprobs and (when present) tokens; preserves every input. Outputs overlap neither
@@ -114,25 +130,27 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
                        Tensor& tokens, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * Op: Screened head logits
+ * Op: Screened head logits (text / LM head)
  *
  * Math / indexing:
  *   With e, s and P_t as for screened_head_top (P_t chosen among the rows r < valid_rows, ranks 1):
  *     logits[r,t] = e[r,t] for r in P_t, s[r,t] otherwise.
  *
  * Logical shapes:
- *   x BF16 [K, T] with K = 2560 and T in [1, 16]; head [R, K] and screen [R, K] with R a positive
+ *   x BF16 [K, T] with K in {2048, 2560} and T in [1, 64]; head [R, K] and screen [R, K] with R a positive
  *   multiple of 16; logits FP32 [R, T]; 1 <= valid_rows <= R.
  *
  * Supported domain:
- *   head: BF16 rows (`bf16_head`, row-major [R, K]: a BF16 tensor [K, R]) with `head` empty, or a
- *   row-split q8_g32_fp16 `head` with `bf16_head` empty. screen: row-split q2_g64_fp16 of the same
- *   rows.
+ *   Serves the text (LM) head. head: BF16 rows (`bf16_head`, row-major [R, K]: a BF16 tensor [K, R]) with
+ *   `head` empty, or a row-split q8_g32_fp16 `head` with `bf16_head` empty. screen: row-split q2_g64_fp16
+ *   of the same rows.
  *
  * Numeric:
- *   For r in P_t, logits[r,t] carries exactly projection_fp32's bits for that row and column (its
- *   route for a T-column call). The argmax over r < valid_rows of bf16(logits[., t]) equals the
- *   exact head's whenever its row lies in P_t and no screen score outside P_t exceeds it.
+ *   `P_t` is ranked by the 2-bit screen and never falls back to a full exact pass; rows outside `P_t` keep
+ *   their screen score `s[r,t]`. For `r` in `P_t`, `logits[r,t]` carries exactly `projection_fp32`'s bits
+ *   for that row and column (its route for a T-column call). The argmax over `r < valid_rows` of
+ *   `bf16(logits[., t])` equals the exact head's only while the true top row lies in `P_t` and no screen
+ *   score outside `P_t` exceeds it; on the LM head, a miss can change the emitted token.
  *
  * Effects:
  *   Writes every element of logits; preserves every input.
@@ -148,20 +166,40 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
                           WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * screened_head_logits' rescored rows alone, without the logits of the others: per column t, the rows
- * P_t as screened_head_logits chooses them but with at least `ranks` of them (the screen's largest
- * listed scores, at most policy.rescored), and their exact logits (or empty logits to list P_t alone).
- *
- * Logical shapes:
- *   x, head and screen as for screened_head_logits; rows I32 [cap, T], logits FP32 [cap, T] and
- *   counts I32 [T] with cap = policy.rescored; 1 <= ranks <= cap.
+ * Op: Screened head compact logits (text / LM head)
  *
  * Math / indexing:
- *   counts[t] = |P_t|; rows[i, t] for i < counts[t] lists P_t (in list order) and logits[i, t] is its
- *   exact logit e[rows[i, t], t] (lane l sums chunks l, l + 32, ... of eight weights in order, then the
- *   xor butterfly). Entries past counts[t] repeat the first row and its logit.
- *   With an empty `logits` (no data) the call lists P_t alone and reads neither head: a caller that scores
- *   the rows itself (a shortlist's rows against the whole vocabulary's head).
+ *   With e, s and P_t as for screened_head_top (P_t chosen among the rows r < valid_rows with
+ *   ranks = min(2, valid_rows), keeping at least two distinct rows whenever possible so
+ *   single-forbidden-token fallback stays live):
+ *     compact_counts[t]      = |P_t| in [ranks, cap], where cap = policy.rescored
+ *     compact_ids[i, t]      = r_i for the i-th row in P_t (0 <= i < compact_counts[t]), in CTA-list
+ *                              compaction order (unsorted by score or row ID)
+ *     compact_logits[i, t]   = e[r_i, t]
+ *   Rows outside P_t are omitted completely (never written with screen scores, no full-head fallback).
+ *   Tail slots `compact_counts[t] <= i < cap` are unspecified (may be left uninitialized).
+ *
+ * Logical shapes:
+ *   x BF16 [K, T] with K in {2048, 2560} and T in [1, 64]; head [R, K] and screen [R, K] with R a positive
+ *   multiple of 16; compact_ids I32 [cap, T], compact_logits FP32 [cap, T], compact_counts I32 [T];
+ *   1 <= valid_rows <= R.
+ *
+ * Supported domain:
+ *   Serves the text (LM) head. head: BF16 rows (`bf16_head`, row-major [R, K]: a BF16 tensor [K, R]) with
+ *   `head` empty, or a row-split q8_g32_fp16 `head` with `bf16_head` empty. screen: row-split q2_g64_fp16
+ *   of the same rows.
+ *
+ * Numeric:
+ *   `P_t` is ranked by the 2-bit screen. For each `i < compact_counts[t]`, `compact_logits[i, t]` carries
+ *   unrounded FP32 `projection_fp32` bits for `(compact_ids[i, t], t)`. Because rows outside `P_t` are
+ *   omitted, under FP32 compact sampling (lowest row ID breaking exact FP32 ties) the argmax over
+ *   `0 <= i < compact_counts[t]` equals the exact FP32 head's argmax iff that row lies in `P_t`; on the
+ *   LM head, a miss can change the emitted token.
+ *
+ * Effects:
+ *   Writes `compact_counts[t]` for every column `t` and the valid `0 <= i < compact_counts[t]` entries of
+ *   `compact_ids` and `compact_logits` without writing or reading a full-vocabulary logits plane (tail
+ *   slots `compact_counts[t] <= i < cap` may be left uninitialized); preserves every input.
  *
  * Workspace:
  *   screened_head_workspace_bytes(R, T, policy).
@@ -169,112 +207,6 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
  * Execution:
  *   A fixed launch sequence for each T: capturable in a CUDA Graph and replayable.
  */
-void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
-                        std::int32_t valid_rows, std::int32_t ranks, const ScreenedHeadPolicy& policy, Tensor& rows,
-                        Tensor& logits, Tensor& counts, WorkspaceArena& workspace, cudaStream_t stream);
-
-// The widths of the screened top-sixteen heads (Qwen3.8-27B's and Muse Glimmer 1.5's hidden) and their candidates per
-// column.
-inline constexpr std::int32_t kScreenedTopkHidden     = 5120;
-inline constexpr std::int32_t kScreenedTopkWideHidden = 6656;
-inline constexpr std::int32_t kScreenedTopkCandidates = 16;
-
-[[nodiscard]] constexpr bool screened_topk_width(std::int32_t width) noexcept {
-    return width == kScreenedTopkHidden || width == kScreenedTopkWideHidden;
-}
-
-// The widths screened_head_fit fits: the screened top sixteen's (6,656, 5,120) and screened_head_top's (2,560, 2,048).
-[[nodiscard]] constexpr bool screened_head_fit_width(std::int32_t width) noexcept {
-    return screened_topk_width(width) || screened_head_width(width);
-}
-
-/**
- * Device bytes of a screen of `rows` rows (a positive multiple of 16) and `width` columns (screened_head_fit_width):
- * its row-split q2_g64_fp16 codes (rows x width / 4 bytes), then, 256-aligned, its binary16 scales (rows x width / 64).
- */
-[[nodiscard]] std::size_t screened_head_screen_bytes(std::int32_t rows, std::int32_t width);
-
-// The screen [rows, width] over `storage` (screened_head_screen_bytes(rows, width) bytes, 16-byte aligned).
-[[nodiscard]] Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width);
-
-/**
- * Op: Screened head fit
- *
- * Math:
- *   For each row r and 64-weight group g of `head` (dequantized: FP8 codes times the row scale, q8 codes times
- *   their group scale, or NVFP4 E2M1 codes times their block's E4M3 scale, times the matrix coefficient
- *   nvfp4_a16_alpha in one rounded FP32 product), w the group's values and m = max |w|: the binary16 scale s of
- *   least squared error sum (w - c s)^2, with codes c = clamp(rint(w * fl32(1 / s)), -2, 1), among the binary16
- *   roundings of +-m (0.300 + 0.025 i), i in [0, 28], and of the least-squares scale of the codes at s = m (the first
- *   of equal errors wins; a zero group keeps s = 0); then the screen holds the codes c and the scale
- *   binary16(s sqrt(|w|^2 / <w, c s>)) (s kept where the overlap is not positive or that scale is not finite):
- *   the converter's grouped_mse_norm with fewer candidates.
- *
- * Domain:
- *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32 [R, 5120], row-split Q8_G32_FP16 [R, 5120], or NVFP4
- *   block_scale_k16_m128x4 [R, 5120] (R a multiple of 128); screen: screened_head_screen over storage of the
- *   head's R rows (a multiple of 16).
- *
- * Effects:
- *   Writes every code and scale of `screen`; preserves the head. One launch; deterministic.
- */
-void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream);
-// (Domain, at every width: head [R, K] and screen [R, K] with K = 6,656, 5,120, 2,560 or 2,048 (screened_head_fit_width);
-// an NVFP4 head's K a multiple of 64, or an nvfp4_mul nvfp4_rg16_v1 head, its coefficient the matrix's multiplier. A 2,560- or 2,048-wide screen is the one screened_head_top and
-// screened_head_logits read: a load-time fit of a head the artifact stores no screen/output_head for.)
-
-/**
- * Caller-owned transient capacity of screened_head_topk for every column count in [1, max_columns]
- * (max_columns >= 1) under `policy`.
- */
-[[nodiscard]] std::size_t screened_head_topk_workspace_bytes(std::int32_t max_columns,
-                                                            const ScreenedHeadPolicy& policy = {});
-
-/**
- * Op: Screened head top sixteen (5,120 and 6,656 wide)
- *
- * Math / indexing:
- *   K = 5120 or 6656. x is BF16 [K, T]; `head` [R, K] and `screen` its fit (screened_head_fit). With
- *     e[r,t] = sum_k w[r,k] x[k,t]     (w the head's dequantized rows; FP32 sums in the Op's fixed order),
- *   s[r,t] the screen score (screened_head_top's form at this K) and P_t the rows r < valid_rows the policy selects
- *   by s[., t] (ranks = 16; the screen's g CTAs each keep their best 8 rows per column), candidate_ids[0..15, t] are
- *   the 16 rows of P_t with the largest e[r,t], in descending order, equal values in ascending row order, and
- *   candidate_scores[j,t] = e[candidate_ids[j,t], t].
- *
- * Logical shapes:
- *   x BF16 [K, T] with T >= 1; candidate_ids I32 and candidate_scores FP32, contiguous [16, T] (rank fastest, as
- *   ops::linear_topk); 16 <= valid_rows <= R.
- *
- * Supported domain:
- *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16, NVFP4 block_scale_k16_m128x4, or nvfp4_mul
- *   nvfp4_rg16_v1, [R, K];
- *   screen: its screened_head_screen. Tensors and planes 16-byte aligned. x finite.
- *   The sixteen candidates are distinct rows only when P_t holds at least sixteen rows. Each screen CTA keeps at most
- *   8 rows a column from the 16-row items it streams, so a small valid_rows can give fewer (valid_rows = 16 is one
- *   item, one CTA, 8 rows): the column's last candidate then repeats with a score of minus infinity. A model's
- *   vocabulary (hundreds of thousands of rows over every CTA) always fills P_t; ops::candidate_selector, the callers'
- *   consumer, requires distinct ids. A column whose screen scores are all non-finite (x not finite) is outside the
- *   domain: its candidates are unspecified.
- *
- * Numeric:
- *   The candidates equal the head's exact top sixteen (linear_topk's, up to its own FP32 summation order) whenever
- *   those rows lie in P_t. s[., t] and P_t depend on column t alone and on the device's SM count, never on T or other
- *   columns; the scores are deterministic. A draft proposal's candidates: no logit of the model reads them.
- *
- * Effects:
- *   Writes both outputs; preserves every input. Outputs overlap neither the inputs nor each other.
- *
- * Workspace:
- *   screened_head_topk_workspace_bytes(T, policy).
- *
- * Execution:
- *   ceil(T / 32) + 1 launches for each T, ceil(T / 24) + 1 at 6656 (the screen in passes, each reading the whole screen,
- *   then the rescore): capturable in a CUDA Graph and replayable.
- */
-void screened_head_topk(const Tensor& x, const Weight& head, const Weight& screen, std::int32_t valid_rows,
-                        const ScreenedHeadPolicy& policy, Tensor& candidate_ids, Tensor& candidate_scores,
-                        WorkspaceArena& workspace, cudaStream_t stream);
-
 void screened_head_compact(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                            std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& compact_ids,
                            Tensor& compact_logits, Tensor& compact_counts, WorkspaceArena& workspace,

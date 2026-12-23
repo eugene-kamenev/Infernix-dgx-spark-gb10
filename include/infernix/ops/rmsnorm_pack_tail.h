@@ -12,7 +12,7 @@ namespace infernix::ops {
  *
  * @details `input` is contiguous BF16 `[H,W,B]`, `weight` is contiguous BF16 `[H]`, and
  * `output` is contiguous BF16 `[H,(W-1)B]`, for H = 5120 (Qwen3.8-27B's DFlash2) or 2560
- * (Qwen3.8-Flash-Next's), `W` in `[2,24]` and `B` in `[1,8]`. Dimension
+ * (Qwen3.8-Flash-Next's), `W` in `[2,16]` and `B` in `[1,8]`. Dimension
  * zero is stored fastest. For `b in [0,B)` and `i in [1,W-1]`, the ideal result is
  *
  * @f[
@@ -33,6 +33,6 @@ namespace infernix::ops {
  * persistent state effect.
  */
 void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output,
-                       cudaStream_t stream, float epsilon = 1.0e-6F);
+                       cudaStream_t stream);
 
 } // namespace infernix::ops

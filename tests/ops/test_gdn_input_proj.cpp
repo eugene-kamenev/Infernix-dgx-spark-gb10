@@ -197,8 +197,7 @@ int run_q4_q5() {
 }
 
 int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens,
-                ops::LinearPolicy policy = ops::LinearPolicy::A16Only,
-                ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
+                ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
     constexpr std::int32_t kHidden      = 2048;
     constexpr std::int32_t kQkvRows     = 8192;
     constexpr std::int32_t kZRows       = 4096;
@@ -210,10 +209,8 @@ int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens,
     Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
     Tensor qkv_output = qkv.tensor();
     Tensor z_output   = z.tensor();
-    const std::size_t workspace_bytes = ops::gdn_input_proj_workspace_capacity_bytes(
-        QType::Q8_G32_FP16, 12288, kHidden, policy, tokens, tokens, routes);
-    WorkspaceArena workspace(std::max<std::size_t>(256, workspace_bytes));
-    ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, policy, workspace, nullptr, routes);
+    WorkspaceArena workspace(256);
+    ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, policy, workspace, nullptr);
     cuda_synchronize();
 
     const std::string suffix = std::string(ops::column_invariant(policy) ? " Q8 invariant T="
@@ -248,10 +245,6 @@ int run_q8() {
     // The column-invariant route: one column, the exact instances' range and its 32-column slices.
     for (const std::int32_t tokens : {1, 2, 32, 33, 64, 65, 512}) {
         failures += run_q8_case(parent, tokens, ops::LinearPolicy::A16ColumnInvariant);
-    }
-    // q8-dual-int8: an admitted prefill route must match the exact oracle and size its workspace.
-    for (const std::int32_t tokens : {512, 2049}) {
-        failures += run_q8_case(parent, tokens, ops::LinearPolicy::AllowA8, ops::LinearRoutes::Q8DualInt8);
     }
     return failures;
 }

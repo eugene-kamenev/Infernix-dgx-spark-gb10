@@ -1,0 +1,32 @@
+# GENERAL MIXED SERVING on FastQ-RHT16: four lanes at the model's full native 262,144-token window,
+# sharing one 524,544-token KV pool (not four full windows). This is the "four lanes at 262K" preset;
+# qwen3.8-fastq-262k-4lane.toml is the one that reserves a full window per lane (1,048,832 tokens).
+# It keeps the repo's 16,384-token prefill chunk, the 16 GiB PLE n-gram row cache, the QW1 decode share
+# and the MTP + n-gram draft profile. Use this when total demand fits ~524K tokens and you want more
+# headroom for the resident decoder than the full-window recipes leave.
+# The two-session extended counterpart is qwen3.8-fastq-524k-2lane.toml (2 x 524,288 tokens).
+# Measured 2026-11-28 (FastQ-RHT16, A4, 262,144-token context): 103.3 tok/s aggregate over four lanes,
+# 28.4 tok/s per stream, 128 generated per row after 2,048-token prose prompts.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
+# The repository's serving default. The bare Qwen template defaults to `xhigh`, which multiplies
+# thinking tokens (~8x) and, on a tight --default-max-tokens, can spend the whole budget before the
+# answer; pass --reasoning-effort xhigh (or low) to choose another level per launch/request.
+reasoning-effort = "medium"
+# The repository's FastQ-RHT16 default: routed experts with NVIDIA-calibrated 4-bit activations
+# (A4). It changes the output bits: validate with the quality gate for scored work.
+expert-a4-activations = true
+max-context = 262144
+max-concurrency = 4
+kv-capacity = 524288
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0.5
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 16384
+host-context-mib = 4096

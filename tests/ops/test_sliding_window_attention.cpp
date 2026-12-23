@@ -328,13 +328,12 @@ int qualify() {
     Cache cache(2048);
     for (int batch = 1; batch <= 8; ++batch) {
         const int maximum = batch % 2 ? 96 : 2048;
-        std::array<std::size_t, 25> peaks{};
-        for (int width = 1; width <= 24; ++width) {
+        std::array<std::size_t, 17> peaks{};
+        for (int width = 1; width <= 16; ++width) {
             failures += run_case(cache, width, batch, -1, maximum, Prefix::Mixed,
                                  batch == 1 || batch == 8, &peaks[width]);
         }
-        for (const auto [lo, hi] : {std::pair{1, 16}, std::pair{17, 24}, std::pair{4, 5},
-                                    std::pair{8, 9}}) {
+        for (const auto [lo, hi] : {std::pair{1, 16}, std::pair{4, 5}, std::pair{8, 9}}) {
             const auto peak = *std::max_element(peaks.begin() + lo, peaks.begin() + hi + 1);
             if (peak !=
                 ops::sliding_window_attention_workspace_capacity_bytes(
@@ -352,7 +351,7 @@ int qualify() {
     for (int length : {64, 96, 97, 128})
         for (int batch : {1, 8})
             failures += run_case(cache, 3, batch, length, length, Prefix::Mixed, false);
-    for (int width : {2, 8, 16, 24})
+    for (int width : {2, 8, 16})
         for (int batch : {1, 8}) {
             const int length = width == 16 ? 262144 : width == 8 ? 4103 : 2048;
             failures += run_case(cache, width, batch, length, 262144, Prefix::Mixed, true);
@@ -401,12 +400,12 @@ int qualify() {
             g_mask = mask;
             for (int batch : {1, 4, 8}) {
                 const int maximum = batch == 1 ? 2048 : 96;
-                std::array<std::size_t, 25> peaks{};
-                for (int width = 1; width <= 24; ++width) {
+                std::array<std::size_t, 17> peaks{};
+                for (int width = 1; width <= 16; ++width) {
                     failures += run_case(q4_cache, width, batch, -1, maximum, Prefix::Mixed,
                                          batch == 1 || batch == 8, &peaks[width]);
                 }
-                for (const auto [lo, hi] : {std::pair{1, 16}, std::pair{17, 24}, std::pair{8, 9}}) {
+                for (const auto [lo, hi] : {std::pair{1, 16}, std::pair{8, 9}}) {
                     const auto peak =
                         *std::max_element(peaks.begin() + lo, peaks.begin() + hi + 1);
                     if (peak != ops::sliding_window_attention_workspace_capacity_bytes(

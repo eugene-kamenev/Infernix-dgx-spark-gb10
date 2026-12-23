@@ -35,21 +35,8 @@ infernix_add_family_op_test(infernix_linear_nvfp4_a4_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_a4.cpp"
   LIBRARIES infernix_linear_test_support)
 
-# The DSpine2 drafter's projections finished in their own launch (ops::dspine2_linear).
-infernix_add_family_op_test(infernix_dspine2_linear_test FAMILY linear
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine2_linear.cpp"
-  LIBRARIES infernix_linear_test_support)
-set_tests_properties(infernix_dspine2_linear_test PROPERTIES SKIP_RETURN_CODE 77)
-
 # Back-to-back TMA staging race probe for both the plain Linear and fused LinearSwiGLU routes:
 # distinct weights fired without inter-launch sync, each checked against an isolated reference.
-# Muse Glimmer 1.5's NVFP4 problems: the attention projections and the statically calibrated W4A4 MLP against FP64
-# oracles over dense weights (the MLP's activations encoded independently), and their column invariance.
-infernix_add_family_op_test(infernix_linear_nvfp4_muse_test FAMILY linear
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_muse.cpp"
-  LIBRARIES infernix_linear_test_support)
-set_tests_properties(infernix_linear_nvfp4_muse_test PROPERTIES SKIP_RETURN_CODE 77)
-
 infernix_add_family_op_test(infernix_nvfp4_tma_staging_race_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_tma_staging_race.cpp"
   LIBRARIES infernix_ops)

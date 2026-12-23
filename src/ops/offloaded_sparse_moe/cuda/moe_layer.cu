@@ -5392,16 +5392,6 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         source.staging_slots == 0 && source.fetch.request == nullptr &&
         (source.activation == moe::ExpertActivation::kA4 || a4r_35b_direct) && !ggml &&
         source.ggml.gate_up_format != QType::FP8_E4M3FN_B128;
-    // An NVFP4 bank's narrow call whose every record is readable where it is (resident experts
-    // read in place: no staging, CPU jobs, fetch channel, host table or prefetch) resolves each
-    // record in pass_record, so the stage kernel and its step in the chain go. The narrow A16
-    // kernels resolve records through pass_record; the GGUF, block-FP8 and wide kernels read
-    // job_records and keep the stage.
-    const bool in_place = !ggml && source.ggml.gate_up_format == QType::NVFP4_MUL &&
-                          x.ne[1] <= moe::kMaxColumns && !use_wide && !cpu && fetch == nullptr &&
-                          source.staging_slots == 0 && source.host_table == nullptr &&
-                          source.prefetched == nullptr && source.host_records != nullptr;
-    const bool direct = unstaged_direct || in_place;
     if (source.fused_combine_bf16 != nullptr) {
         require(source.routing_weights != nullptr && use_wide && unstaged_direct &&
                     (source.omma_narrow || a4r_35b_direct),
@@ -5412,7 +5402,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     }
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
-        if (!direct) {
+        if (!unstaged_direct) {
             CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
                                             stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
                                             StageBytes{}));

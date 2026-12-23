@@ -1,7 +1,6 @@
 #include "infernix/ops/projection_fp32.h"
 #include "ops/projection_fp32/projection_fp32_route.h"
 #include "ops/projection_fp32/projection_fp32_mma.h"
-#include "ops/projection_fp32/projection_fp32_q8_mma.h"
 #include "ops/common/memory.cuh"
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -947,15 +946,7 @@ void detail::projection_fp32_route(const Tensor& x, const Weight& weight, Tensor
     const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
     const int min_auto_tall = q4 ? kTallMinColumnsQ4 : kTallMinColumnsQ8;
     const int max_auto_tall = q4 ? kTall2CtaColumns : kTallMaxColumns;
-    // A K 2,048 q8 vocabulary head (Qwen4-35B-A3B's [248320, 2048]) runs on BF16 tensor cores at every
-    // width; each group's exact products are summed in FP32, then its scale. Its bits differ from the SIMT
-    // kernels' but stay column-invariant and within the same FP32 bound.
-    if (!q4 && route == ProjectionRoute::Automatic && rows >= kTallMinRows &&
-        detail::projection_q8_mma_supported(rows, k, padded_k, columns)) {
-        detail::projection_q8_mma(static_cast<const bf16*>(x.data), k, padded_k, columns, rows,
-                                  static_cast<const std::int8_t*>(weight.qdata),
-                                  static_cast<const __half*>(weight.scales), static_cast<float*>(out.data), stream);
-    } else if (columns <= kTallMaxColumns && tall_route(rows, columns, min_auto_tall, route) &&
+    if (columns <= kTallMaxColumns && tall_route(rows, columns, min_auto_tall, route) &&
         (route == ProjectionRoute::Tall || columns <= max_auto_tall)) {
         if (q4) {
             launch_tall(x, k, columns, rows,

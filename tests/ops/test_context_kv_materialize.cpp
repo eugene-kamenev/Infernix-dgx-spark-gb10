@@ -124,7 +124,7 @@ struct LayerStorage {
 
 struct Fixture {
     std::array<LayerStorage, kMaxLayers> storage;
-    std::array<std::size_t, 17> observed_peak{};
+    std::array<std::size_t, 9> observed_peak{};
     std::array<ops::ContextKVMaterializeLayerView, kMaxLayers> views;
 
     Fixture() {

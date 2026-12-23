@@ -29,7 +29,7 @@ enum class SlidingWindowMask : std::uint8_t {
  * Sliding-window grouped-query attention of a block of query rows over a cyclic context.
  *
  * The registered profiles are D=128, Hq=32, Hkv=8 (group 4), window/cyclic capacity 2048, 4096
- * or 8192, scale=1/sqrt(128), T=1..24, and B=1..8. q/out are contiguous BF16 [128,32,T,B],
+ * or 8192, scale=1/sqrt(128), T=1..16, and B=1..8. q/out are contiguous BF16 [128,32,T,B],
  * query_k/query_v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and
  * valid_columns and lanes are contiguous device I32 [B]. Row b has V=valid_columns[b] live query
  * columns, positions[i,b]=L+i for i<V, and lanes[b] selects its cyclic-cache lane. Columns i>=V

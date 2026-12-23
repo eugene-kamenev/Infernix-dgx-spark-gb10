@@ -12,7 +12,6 @@
 #include "ops/gdn_input_proj/q8/q8_gdn_input_kernels.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_plan.h"
 #include "ops/linear/q8/q8_f16acc.h"
-#include "ops/linear/q8/q8_dual_int8_ops.h"
 #include "ops/linear/q8/q8_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/fp8/fp8_geometry.h"
@@ -492,15 +491,6 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     require_matrix(z, kZRows, cols, "z");
     require_single_parent_nonoverlap(x, qkv, z);
     require_q8_rowsplit(weight, kRows, "query/key/value/z weight");
-    if (const int limbs = detail::q8_dual_int8_limbs(routes);
-        limbs != 0 && !has_route(routes, LinearRoutes::Q8A8) && !column_invariant(policy) &&
-        detail::q8_dual_int8_admits(weight.n, weight.k, weight.padded_shape[1])) {
-        if (workspace == nullptr) {
-            throw std::invalid_argument("q8 gdn_input_proj: the dual-int8 route requires caller workspace");
-        }
-        detail::q8_dual_int8_gdn_input(x, weight, qkv, z, limbs, *workspace, stream);
-        return;
-    }
     detail::q8_gdn_input_dispatch(x, weight, qkv, z, stream,
                                   column_invariant(policy) || !has_route(routes, LinearRoutes::Q8SlicedK));
 }
@@ -939,8 +929,7 @@ bool gdn_input_proj_column_invariant_route(QType parent_qtype, std::int32_t pare
 std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
                                                     std::int32_t input_rows, LinearPolicy policy,
                                                     std::int32_t min_tokens,
-                                                    std::int32_t max_tokens,
-                                                    LinearRoutes routes) {
+                                                    std::int32_t max_tokens) {
     validate_policy(policy, parent_qtype);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
@@ -998,9 +987,7 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
             {input_rows, 8192, 4096, parent_rows, input_rows, min_tokens}, column_invariant(policy));
         (void)detail::q8_gdn_input_resolve_plan(
             {input_rows, 8192, 4096, parent_rows, input_rows, max_tokens}, column_invariant(policy));
-        return column_invariant(policy) ? 0
-                                        : detail::q8_dual_int8_workspace_bytes(parent_rows, input_rows, input_rows,
-                                                                               max_tokens, routes);
+        return 0;
     }
     throw std::invalid_argument("gdn_input_proj workspace: unsupported parent profile");
 }

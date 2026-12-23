@@ -35,23 +35,7 @@ __global__ void graph_gate_batch_product_kernel(const float* __restrict__ values
     cudaGraphSetConditional(handle, keep);
 }
 
-__global__ void graph_gate_draft_length_kernel(float* __restrict__ confidence, std::int32_t done,
-                                               std::int32_t most,
-                                               const GraphGateDraftLength* __restrict__ gate,
-                                               cudaGraphConditionalHandle handle) {
-    const bool keep = graph_gate_draft_length(confidence, done, most, *gate);
-    if (!keep && done < most) { confidence[done] = __int_as_float(0x7fc00000); }
-    cudaGraphSetConditional(handle, keep ? 1U : 0U);
-}
-
 } // namespace
-
-void launch_graph_gate_draft_length(float* confidence, std::int32_t done, std::int32_t most,
-                                    const GraphGateDraftLength* gate,
-                                    cudaGraphConditionalHandle handle, cudaStream_t stream) {
-    graph_gate_draft_length_kernel<<<1, 1, 0, stream>>>(confidence, done, most, gate, handle);
-    CUDA_CHECK(cudaGetLastError());
-}
 
 void launch_graph_gate_product(const float* values, std::int32_t stride, std::int32_t step, const GraphGateBins& bins,
                                const float* threshold, cudaGraphConditionalHandle handle, cudaStream_t stream) {
@@ -76,15 +60,6 @@ void launch_graph_gate(const float* value, double threshold, const std::int32_t*
                        cudaGraphConditionalHandle handle, cudaStream_t stream) {
     graph_gate_limit_kernel<<<1, 1, 0, stream>>>(value, threshold, limit, step, handle);
     CUDA_CHECK(cudaGetLastError());
-}
-
-__global__ void graph_gate_draft_length_kernel(float* __restrict__ confidence, std::int32_t done,
-                                               std::int32_t most,
-                                               const GraphGateDraftLength* __restrict__ gate,
-                                               cudaGraphConditionalHandle handle) {
-    const bool keep = graph_gate_draft_length(confidence, done, most, *gate);
-    if (!keep && done < most) { confidence[done] = __int_as_float(0x7fc00000); }
-    cudaGraphSetConditional(handle, keep ? 1U : 0U);
 }
 
 } // namespace infernix

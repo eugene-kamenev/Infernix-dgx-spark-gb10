@@ -57,7 +57,6 @@ struct WeightGeometry {
 
 [[nodiscard]] WeightGeometry weight_geometry(QType format, QuantLayout layout,
                                              std::span<const std::uint64_t> shape);
-inline constexpr std::uint64_t kBf16P12MaxEscapes = (1ULL << 24) - 1;
 [[nodiscard]] WeightGeometry bf16_p12_geometry(std::uint64_t n, std::uint64_t k, std::uint64_t escapes);
 [[nodiscard]] std::uint64_t weight_element_count(std::span<const std::uint64_t> shape);
 

@@ -10,8 +10,6 @@
 namespace infernix {
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
-// Reports a non-fatal CUDA cleanup failure (destructors cannot throw).
-void report_cuda_cleanup_failure(const char* op, cudaError_t err) noexcept;
 
 #define CUDA_CHECK(expr) ::infernix::cuda_check((expr), #expr, __FILE__, __LINE__)
 
@@ -95,14 +93,11 @@ void reset_persisting_l2_cache(const DeviceContext& ctx) noexcept;
 void enable_persisting_l2_cache(const DeviceContext& ctx) noexcept;
 void disable_persisting_l2_cache(const DeviceContext& ctx) noexcept;
 
-// Copies `bytes` from host memory to device memory in stream order, read by the SMs through a
-// pinned staging ring (allocated by the first DeviceContext) rather than by a copy engine, so
-// callers may destroy or rewrite `pinned_src` as soon as this returns. A stream being captured
-// records a node that reads `pinned_src` itself at each replay: the caller keeps it valid and
-// current for every replay.
+// Copies `bytes` from pinned host memory to device memory in stream order, read by the SMs
+// through the host mapping (pinned allocations are device-accessible under UVA) rather than by a
+// copy engine. Small per-round inputs then never queue behind bulk host-to-device transfers of
+// other streams (for example expert promotions), which share the copy engine in FIFO order.
 void upload_pinned(void* device_dst, const void* pinned_src, std::size_t bytes, cudaStream_t stream);
-// The process's pinned staging ring of upload_pinned (one per process, allocated by the first DeviceContext).
-inline constexpr std::size_t kUploadStagingRingBytes = 32ULL << 20;
 
 // upload_pinned behind a host gate: the copy waits in stream order until the pinned word
 // `pinned_ready` equals the device word `device_expected` (staged earlier in stream order), so the

@@ -46,7 +46,7 @@ has the method and the recorded results. Qwen3.8-Flash-Next reads its n-gram vol
 `--ngram-volume FILE` names it, as in `infernix` (`--expert-stripe FILE` as there too). Its windows
 prefill through the generation path, the SSD expert tier included, keeping each position's final
 residual; the LM head then runs over them in tiles of 64 positions with FP32 logits. The available Main
-KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4` and `k4v2`; unlike `infernix` and
+KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, and `k4v2`; unlike `infernix` and
 `infernix-serve`, which default to `bf16`, `infernix-perplexity` defaults to `fp8`. `int8` scores with the fast
 prompt-attention kernel, and `nvfp4` with its fast kernel over more than 768 visible keys, as
 `infernix-serve` prefills them by default; `--use-original-int8-prefill-kernel` and
@@ -69,14 +69,6 @@ scoring use one transient progress line; redirected scoring emits persistent pro
 seconds. `--log-level debug` exposes internal startup and stream-begin detail. The final
 domain/overall table remains product output on stdout; the independent full-precision machine
 report is `report.json` under `profiles/perplexity/` unless `--output` supplies an empty directory.
-
-Target log-probabilities are validated as finite values at most `1e-3` above zero (FP32 rounding
-of a logit minus its log-sum-exp can land a few ULP above zero). A materially positive or
-non-finite value is refused, and a refused aggregation leaves the running score unchanged. A
-top-token reference must end at its marker with no trailing bytes, and both target
-log-probabilities in a divergence must pass the same validity rule. When `exp(mean_nll)` exceeds
-the largest double, `report.json` writes `"perplexity": null` with `"perplexity_overflow": true`
-while `mean_nll` remains the finite measure.
 
 For KV-format comparisons, the recommended long-context profile is the full corpus with
 `--context 65536 --stride 32768` and without `--quick`.
@@ -127,9 +119,7 @@ same route as generation; `--ngram-volume FILE` names their n-gram volume when i
 `<artifact>.ngram`.
 `--expert-a4-activations` scores nvidia/Qwen3.8-Flash-Next-FP4-Local with 4-bit expert activations
 ([guide](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint)); `report.json` records it as
-`expert_a4_activations`. `--a8-activations` selects the approximate 8-bit activation route where
-the artifact permits it; `report.json` records it as `a8_activations`. Neither option is part of
-the lossless route. The
+`expert_a4_activations`. The
 [numerical acceptance policy](maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths)
 uses its own corpus and tool (`infernix-certify`).
 

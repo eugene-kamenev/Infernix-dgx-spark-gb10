@@ -44,9 +44,9 @@ namespace infernix::models::qwen4_exp {
 // 2026-10-28).
 inline constexpr GraphGateBins kMtpCumulativeBins{
     {-1.20397280F, -0.693147181F, -0.356674944F, -0.223143551F, -0.105360516F, -0.0512932944F, -0.0100503359F},
-    {0.258F, 0.437F, 0.544F, 0.615F, 0.779F, 0.836F, 0.888F, 0.984F}};
-inline constexpr float kMtpCumulativeBase  = 0.35F;
-inline constexpr float kMtpCumulativeFloor = 0.25F;
+    {0.12F, 0.26F, 0.43F, 0.51F, 0.59F, 0.66F, 0.79F, 0.96F}};
+inline constexpr float kMtpCumulativeBase  = 0.40F;
+inline constexpr float kMtpCumulativeFloor = 0.32F;
 
 // The cumulative table for sampled 16-rank MTP chains (temperature > 0): because the drafter draws
 // across up to 16 ranks and verification preserves target mass over that candidate set (block
@@ -921,91 +921,6 @@ inline void build_lite_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_
     }
 }
 
-// Builds the full DFS-prefix tree emitted by the RC18 ranker. The leading chain is path 0;
-// all other nodes are branches after main_depth, including nested side branches.
-inline void build_poe_tree_row(ops::SpeculativeTreeRow& row, std::int32_t nodes,
-                               std::span<const std::int32_t> parents,
-                               std::span<const std::int32_t> depths) noexcept {
-    std::memset(&row, 0, sizeof(row));
-    std::fill(std::begin(row.parent), std::end(row.parent), static_cast<std::int8_t>(-1));
-    std::fill(std::begin(row.first_child), std::end(row.first_child), static_cast<std::int8_t>(-1));
-    std::fill(std::begin(row.next_sibling), std::end(row.next_sibling), static_cast<std::int8_t>(-1));
-    const std::int32_t n = std::min<std::int32_t>(nodes, static_cast<std::int32_t>(parents.size()));
-    const std::int32_t dsize = std::min<std::int32_t>(nodes, static_cast<std::int32_t>(depths.size()));
-    if (n < 2 || dsize < n) { return; }
-    row.nodes = n;
-    row.tree  = 1;
-    row.transport = 0;
-    row.sampled   = 0;
-    std::array<std::int32_t, ops::kSpeculativeTreeMaxNodes> last_child{};
-    std::array<std::int32_t, ops::kSpeculativeTreeMaxNodes> child_count{};
-    last_child.fill(-1);
-    for (std::int32_t i = 1; i < n; ++i) {
-        const std::int32_t p = parents[static_cast<std::size_t>(i)];
-        if (p < 0 || p >= i) { row.tree = 0; return; }
-        row.parent[i]  = static_cast<std::int8_t>(p);
-        row.depth[i]   = static_cast<std::int8_t>(depths[static_cast<std::size_t>(i)]);
-        if (last_child[p] < 0) {
-            row.first_child[p] = static_cast<std::int8_t>(i);
-        } else {
-            row.next_sibling[last_child[p]] = static_cast<std::int8_t>(i);
-        }
-        last_child[p] = i;
-        row.sibling_index[i] = static_cast<std::int8_t>(child_count[p]++);
-    }
-    std::int32_t main_leaf = 0;
-    for (std::int32_t i = 1; i < n; ++i) {
-        if (parents[static_cast<std::size_t>(i)] == i - 1 &&
-            depths[static_cast<std::size_t>(i)] == depths[static_cast<std::size_t>(i - 1)] + 1) {
-            if (row.first_child[i] < 0) { main_leaf = i; }
-        }
-    }
-    if (main_leaf == 0) {
-        for (std::int32_t i = 1; i < n; ++i) {
-            if (row.first_child[i] < 0) { main_leaf = i; break; }
-        }
-    }
-    std::array<std::array<std::int32_t, ops::kSpeculativeTreeMaxPathLength>, ops::kSpeculativeTreeMaxPaths> paths{};
-    std::array<std::int32_t, ops::kSpeculativeTreeMaxPaths> path_count{};
-    std::int32_t npaths = 0;
-    const auto add_path = [&](std::int32_t leaf) {
-        if (npaths >= ops::kSpeculativeTreeMaxPaths) { return; }
-        std::array<std::int32_t, ops::kSpeculativeTreeMaxPathLength> rev{};
-        std::int32_t len = 0;
-        for (std::int32_t v = leaf; v >= 0 && len < ops::kSpeculativeTreeMaxPathLength; v = parents[static_cast<std::size_t>(v)]) {
-            rev[static_cast<std::size_t>(len++)] = v;
-        }
-        if (len <= 0) { return; }
-        auto& dst = paths[static_cast<std::size_t>(npaths)];
-        for (std::int32_t j = 0; j < len; ++j) { dst[static_cast<std::size_t>(j)] = rev[static_cast<std::size_t>(len - 1 - j)]; }
-        path_count[static_cast<std::size_t>(npaths)] = len;
-        ++npaths;
-    };
-    add_path(main_leaf);
-    for (std::int32_t i = 1; i < n && npaths < ops::kSpeculativeTreeMaxPaths; ++i) {
-        if (row.first_child[i] < 0 && i != main_leaf) { add_path(i); }
-    }
-    row.paths = npaths;
-    for (std::int32_t p = 0; p < npaths; ++p) {
-        const auto& src = paths[static_cast<std::size_t>(p)];
-        const std::int32_t len = path_count[static_cast<std::size_t>(p)];
-        row.path_length[p] = static_cast<std::int8_t>(len);
-        std::int32_t common = 0;
-        for (std::int32_t q = 0; q < p; ++q) {
-            const auto& prev = paths[static_cast<std::size_t>(q)];
-            const std::int32_t plen = std::min<std::int32_t>(path_count[static_cast<std::size_t>(q)], len);
-            std::int32_t m = 0;
-            while (m < plen && prev[static_cast<std::size_t>(m)] == src[static_cast<std::size_t>(m)]) { ++m; }
-            common = std::max(common, m);
-        }
-        row.owned_from[p] = static_cast<std::int8_t>(p == 0 ? 0 : common);
-        for (std::int32_t j = 0; j < len; ++j) {
-            row.path_columns[p][j] = static_cast<std::int8_t>(src[static_cast<std::size_t>(j)]);
-        }
-    }
-    row.main_depth = static_cast<std::int32_t>(row.path_length[0] - 1);
-}
-
 // Calibrates a binned per-step acceptance rate for D-Cut. Greedy chains use the bin table
 // directly; sampled chains (T > 0) scale the bin prior by the lane's online observed/expected
 // ratio from MtpCumulative and blend with the lane's per-position EMA acceptance so D-Cut
@@ -1074,7 +989,7 @@ template <class CostFn>
     return local;
 }
 
-inline constexpr std::int32_t kMaxDualChainSideLen = 12;
+inline constexpr std::int32_t kMaxDualChainSideLen = 8;
 
 // Maximum side-branch chain length starting at position (pos + 1) that does not cross a QSA
 // pooled-block boundary: qsa_prepare pools carried/completed blocks only on the main chain, so no

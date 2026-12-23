@@ -54,44 +54,6 @@ void launch_graph_gate_batch_product(const float* values, std::int32_t batch, st
                                      const GraphGateBins& bins, const float* thresholds,
                                      cudaGraphConditionalHandle handle, cudaStream_t stream);
 
-// A block drafter's length gate (Qwen4's DSpine2, whose tail drafts one token a step): whether the steps after the
-// first `done` drafts may still raise the round's expected tokens per time.
-struct GraphGateDraftLength {
-    static constexpr int kBins = 10;
-    float accept[kBins];
-    float onward;
-    float round;
-    float step;
-    float column;
-};
-
-__host__ __device__ inline bool graph_gate_draft_length(const float* confidence, std::int32_t done, std::int32_t most,
-                                                        const GraphGateDraftLength& g) {
-    float reach = 1.0F, tokens = 1.0F;
-    const float ran = g.round + g.step * static_cast<float>(done);
-    float best      = tokens / ran;
-    for (std::int32_t k = 1; k <= done; ++k) {
-        const float p = confidence[k - 1];
-        if (!(p == p)) { return false; }
-        constexpr int kLast = GraphGateDraftLength::kBins - 1;
-        const int decile    = static_cast<int>(p * static_cast<float>(GraphGateDraftLength::kBins));
-        reach *= g.accept[decile < 0 ? 0 : decile > kLast ? kLast : decile];
-        tokens += reach;
-        const float score = tokens / (ran + g.column * static_cast<float>(k));
-        if (score > best) { best = score; }
-    }
-    for (std::int32_t k = done + 1; k <= most; ++k) {
-        reach *= g.onward;
-        tokens += reach;
-        if (tokens / (g.round + (g.step + g.column) * static_cast<float>(k)) > best) { return true; }
-    }
-    return false;
-}
-
-void launch_graph_gate_draft_length(float* confidence, std::int32_t done, std::int32_t most,
-                                    const GraphGateDraftLength* gate, cudaGraphConditionalHandle handle,
-                                    cudaStream_t stream);
-
 // A CUDA Graph executable found no device memory to instantiate or upload into. The device stays
 // usable (the error is not sticky), so a caller may free memory and retry; every other CUDA error
 // of these calls aborts as CUDA_CHECK does.

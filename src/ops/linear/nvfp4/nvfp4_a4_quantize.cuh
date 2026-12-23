@@ -5,18 +5,6 @@
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 
 namespace infernix::ops::detail {
-// The tile-contiguous code layout of a Tiled128/Tiled256 activation plane: 8 groups (64 code
-// bytes) of a token tile are contiguous, so a whole scale tile is one tensor-map tile.
-template <Nvfp4ScaleLayout Layout>
-__device__ __forceinline__ std::int64_t nvfp4_tiled_code_offset(int token, int group,
-                                                               int code_bytes_per_row) {
-    constexpr int kBlockTokens = kNvfp4ScaleTileTokens<Layout>;
-    const int token_tile       = token / kBlockTokens;
-    return (static_cast<std::int64_t>(token_tile) * (code_bytes_per_row / 64) + group / 8) *
-               (kBlockTokens * 64) +
-           static_cast<std::int64_t>(token - token_tile * kBlockTokens) * 64 + (group % 8) * 8;
-}
-
 // The TMA route reads a whole [128 or 256 tokens, kNvfp4ScaleTileGroups groups] tile of
 // activation scales per request. Row-major by token that tile is 16 bytes per row at the plane's
 // row stride, so one stage would require a small request for each token. Writing the same bytes

@@ -261,19 +261,6 @@ public:
     void dematerialize_one(DeviceKVPageReservation& reservation, DeviceKVPageLease&& page);
 
     void zero_pages(std::span<const DeviceKVPageHandle> pages, cudaStream_t stream) const;
-    [[nodiscard]] std::uint32_t page_number(DeviceKVPageHandle handle) const noexcept {
-        return static_cast<std::uint32_t>(handle.index_);
-    }
-    void copy_pages(std::span<const DeviceKVPageHandle> src, std::span<const DeviceKVPageHandle> dst,
-                    cudaStream_t stream) {
-        for (std::size_t i = 0; i < src.size(); ++i) { (void)copy_page(src[i], dst[i], stream); }
-    }
-    TransferWork copy_pages(std::span<const std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> pairs,
-                            cudaStream_t stream) {
-        TransferWork work{};
-        for (const auto& [s, d] : pairs) { work = copy_page(s, d, stream); }
-        return work;
-    }
     TransferWork copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                            cudaStream_t stream) const;
 

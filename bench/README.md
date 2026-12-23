@@ -11,11 +11,6 @@ prefix reuse and preemption. Its frozen request corpus is documented under
 [`fixtures/ttft/`](fixtures/ttft/README.md). That client does not call the benchmark executables or
 Engine directly.
 
-The [Qwen4 configuration workflow](qwen4/README.md) layers performance, numerical-quality, load-time
-and functionality gates over complete named engine configurations. Use it before promoting a
-preset or artifact change; it records the phase leaders only for configurations with quality
-evidence.
-
 The closed-loop agentic A/B suite under [`agentic_ab/`](agentic_ab/README.md) (NInfer + Windows
 port vs Infernix, black-box OpenAI API) replays interleaved agent sessions, subagent fan-outs,
 compaction, retries and aborts shaped from the production request logs, and reports cache hits,
@@ -243,8 +238,7 @@ are in [Model-level numerical quality](../docs/maintainer/model-quality.md).
   off. `ngram` adds the production n-gram drafting (15 drafts, minimum match 12); `mtp` drafts with
   the MTP layer instead (4 drafts), Qwen3.8-Flash-Next's production path, and `auto` with it lets each
   round choose its length with the `--spec-min-p` 0.5 cut (`--draft-tokens auto`), `min-p=P` sets that
-  cut for the fixed length; `dspark` selects Inkling 2's bundled DSpark drafter;
-  `expert-a4` selects 4-bit expert activations and `chunk=N` the prefill chunk; `plain` drafts nothing
+  cut for the fixed length; `plain` drafts nothing
   (one token per round through the single-column decode kernels). Fast paths run as in
   `infernix-serve`; `reproducible` runs the reproducible route and `path=NAME` also runs a candidate fast path.
   It writes one line per segment: the corpus token offset, the prompt length and the generated
@@ -270,7 +264,7 @@ infernix_decode_quality_judge --ngram-volume v.ngram flash-next.infernix corpus.
 ```
 
 The generator runs INT8 KV unless `kv=NAME` selects another format (`bf16`, `fp8`, `nvfp4`, `k8v4`,
-`k4v2`); the judge scores against the BF16-KV reference whatever the run used. As a speed
+`vq2`, `k4v2`); the judge scores against the BF16-KV reference whatever the run used. As a speed
 workload it also takes `concurrency=N` (N workers keep N requests decoding; it reports wall-clock
 throughput), `ngram=N|auto` and `min-match=M`, `tree=auto|N`, and `prompts` with a file of whole
 prompts such as `copy_prompts.py`'s copy-heavy rewrites:
@@ -802,8 +796,8 @@ counts, or kernel-name filters in these benchmarks.
 
 `infernix_causal_softmax_attention_bench` measures the two public causal-cache entries:
 append-and-attend and cached-only. It covers the registered D256 H24/KV4 and H16/KV2 geometries
-with BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16, K8V4 and K4V2 KV storage (the last
-with its exact window planes, one state slot per batch row). Production dispatch
+with BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16, K8V4, VQ2 and K4V2 KV storage (the latter two
+with their exact window planes, one state slot per batch row). Production dispatch
 receives the caller-visible execution envelope and owns prefill, decode/spec and work-partition
 choices. `all` emits every storage mode as an independent row.
 
@@ -825,7 +819,7 @@ not 32 speculative rounds. Cold measurements require one call per graph.
 cover every visible row. The default uses the exact visible length. CSV rows record both bounds,
 so broad Graph-envelope measurements can be distinguished from exact-length measurements.
 `--fast-prompt` sets every envelope's fast prompt-kernel hint (INT8 and NVFP4 KV),
-`--fast-prompt-pv8` also selects the 8-bit P×V forms (INT8, NVFP4, K8V4 and K4V2), and
+`--fast-prompt-pv8` also selects the 8-bit P×V forms (INT8, NVFP4, K8V4, VQ2 and K4V2), and
 `--split-workspace-mib N` sets the prompt split-workspace bound (default 256, as
 `--prefill-split-workspace-mib`). `--decode-split64` selects the decode-split64 fast path's
 schedule (INT8 KV: 64-key splits for 24-head single-column rows). In `infernix_bench`, the fast
@@ -854,8 +848,8 @@ cmake --build build --parallel --target infernix_causal_softmax_attention_bench
 
 The report exposes separate QK/PV logical FLOPs, their full-public-Op-equivalent TFLOP/s,
 `key_vector_bytes`/`value_vector_bytes`, and `physical_cache_bytes`. Persistent K+V bytes per D256
-vector are 516 for FP8, 288 for NVFP4, 402 for K8V4 (258-byte K plus 144-byte V) and 196 for K4V2
-(130-byte K plus 66-byte V); window reads of K4V2 are not counted.
+vector are 516 for FP8, 288 for NVFP4, 402 for K8V4 (258-byte K plus 144-byte V), 196 for K4V2
+(130-byte K plus 66-byte V) and 132 for VQ2; window reads of VQ2/K4V2 are not counted.
 `unique_kv_bytes` counts each visible persistent KV vector once; `unique_kv_gbps` divides it by
 complete Op latency. Payload rates exclude repeated reads and do not measure DRAM bandwidth.
 Logical FLOPs do not model private operand conversion, padding, or additional quantization work;
@@ -929,7 +923,7 @@ context, in any KV storage:
 
 ```bash
 cmake --build build --parallel --target infernix_qsa_attention_bench
-./build/bench/infernix_qsa_attention_bench --storage bf16,int8,fp8,nvfp4,k8v4,k4v2 \
+./build/bench/infernix_qsa_attention_bench --storage bf16,int8,fp8,nvfp4,k8v4,vq2,k4v2 \
   --contexts 8192,131072 --widths 1,5,8,256
 ```
 
@@ -941,8 +935,8 @@ instruction utilization require a profiler capture of the complete public call.
 
 `infernix_kv_cache_append_bench` unifies the two public append contracts without combining them in
 one timed body. `--mode full` calls full D256 KV publication for KV4/KV2 and BF16, INT8-G64,
-FP8-E4M3FN-row256, NVFP4-G16, K8V4 or K4V2 caches; the vector-quantized format appends with
-one sequence's exact window, as the engine runs it. Its report keeps key/value vector bytes
+FP8-E4M3FN-row256, NVFP4-G16, K8V4, VQ2 or K4V2 caches; the two vector-quantized formats append with
+one sequence's exact window, as the engine runs them. Its report keeps key/value vector bytes
 separate for asymmetric storage profiles. `--mode prefix` calls device-count prefix publication for BF16
 D128/KV8 paged caches or cyclic caches with `--cyclic-capacity 2048|4096`. `T` is the physical input
 width and `C` is the actual device commit count. `--max-count N` selects the host envelope upper
@@ -1476,7 +1470,7 @@ of the in-tree harness, so a result is comparable outside this repository:
 ```bash
 # The server must run with --reproducible --no-prefix-reuse: the reproducible route fixes the
 # computation, and disabling the prefix cache keeps a repeated request on the same path.
-./presets/qwen4-35b-a3b.sh --reproducible --no-prefix-reuse
+./presets/qwen4-35b-a3b-1m-1lane.sh --reproducible --no-prefix-reuse
 ./bench/run_external_suite.sh /tmp/external_suite --tasks ifeval --limit 10
 
 # The full tasks and the BFCL arm:
@@ -1494,7 +1488,7 @@ server with `--no-prefix-reuse` (plus an explicit `--kv-capacity` and without `-
 which the recipe's prefix cache owns), or let the script restart it between the runs:
 
 ```bash
-INFERNIX_SERVER_RESTART_CMD='pkill -f apps/infernix-serve; nohup ./presets/qwen4-35b-a3b.sh --reproducible >/tmp/restart.log 2>&1 &' \
+INFERNIX_SERVER_RESTART_CMD='pkill -f apps/infernix-serve; nohup ./presets/qwen4-35b-a3b-1m-1lane.sh --reproducible >/tmp/restart.log 2>&1 &' \
   ./bench/run_external_suite.sh /tmp/external_suite --tasks ifeval --limit 10
 ```
 

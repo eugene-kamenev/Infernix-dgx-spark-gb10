@@ -592,13 +592,9 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                    product::format_pretty_bytes(*cache.host_capacity_bytes));
 
     if (product::draft_tree_enabled(engine.speculative)) {
-        if (engine.speculative.draft_tree_paths == 0) { // Muse Glimmer 1.5: as many as pay
-            logger_->info("draft trees | up to {} tokens a request", engine.speculative.draft_tree_nodes[0]);
-        } else {
-            logger_->info("draft trees | {} | up to {} paths",
-                          product::draft_tree_nodes_text(engine.speculative),
-                          engine.speculative.draft_tree_paths);
-        }
+        logger_->info("draft trees | {} | up to {} paths",
+                      product::draft_tree_nodes_text(engine.speculative),
+                      engine.speculative.draft_tree_paths);
     }
 
     if (service.options().enable_vision) {

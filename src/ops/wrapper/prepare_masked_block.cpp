@@ -41,8 +41,8 @@ void prepare_masked_block(const Tensor& anchors, const Tensor& lengths, const Te
                           cudaStream_t stream) {
     const std::int32_t block_size = ids.ne[0];
     const std::int32_t batch_size = ids.ne[1];
-    if (block_size < 1 || block_size > 24) {
-        throw std::invalid_argument("prepare_masked_block: W must be 1..24");
+    if (block_size < 1 || block_size > 16) {
+        throw std::invalid_argument("prepare_masked_block: W must be 1..16");
     }
     if (batch_size < 1 || batch_size > 8) {
         throw std::invalid_argument("prepare_masked_block: B must be 1..8");

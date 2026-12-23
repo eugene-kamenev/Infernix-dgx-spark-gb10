@@ -1,0 +1,34 @@
+# EIGHT SUBAGENT SESSIONS, EACH AT THE FULL NATIVE WINDOW on FastQ-RHT16: 8 x 262,144 = 2,097,152
+# tokens resident together (eight lanes, NVFP4 KV; `kv-capacity = "auto"` sizes the pool to
+# max-context x max-concurrency). max-context = 262,144 per lane is the whole request window (prompt +
+# generated tokens share it).
+# NVFP4 KV is required at this size: the same layout with INT8 KV does not fit (measured on HC4:
+# 100,732 MiB asked against 97,414 MiB allocatable after the Host-side claim; FastQ-RHT16's weights are
+# ~3.9 GiB heavier, so the constraint is stronger). NVFP4 KV changes output bits, so validate with the
+# quality gate of docs/maintainer/model-quality.md before using it for scored work.
+# The prefill chunk stays at 12,288 and the n-gram row cache at 2 GiB to keep eight windows inside UMA.
+# The launcher exports INFERNIX_DRAFT_EXPERT_PRUNE=0.10. The full-window guarantee run has not been
+# re-measured on FastQ-RHT16; the 2026-11-23 numbers in recipes/README.md are HC4-era.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
+# The repository's serving default. The bare Qwen template defaults to `xhigh`, which multiplies
+# thinking tokens (~8x) and, on a tight --default-max-tokens, can spend the whole budget before the
+# answer; pass --reasoning-effort xhigh (or low) to choose another level per launch/request.
+reasoning-effort = "medium"
+# The repository's FastQ-RHT16 default: routed experts with NVIDIA-calibrated 4-bit activations
+# (A4). It changes the output bits: validate with the quality gate for scored work.
+expert-a4-activations = true
+max-context = 262144
+max-concurrency = 8
+kv-capacity = "auto"
+kv-dtype = "nvfp4"
+prefill-chunk = 12288
+default-max-tokens = 32768
+decode-share = 0.5
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+host-context-mib = 4096

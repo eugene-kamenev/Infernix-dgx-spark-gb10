@@ -18,85 +18,6 @@ from tools.artifact.codecs.ggml import BY_GGML_ID, GGUF_BF16, GGUF_F16, GGUF_F32
 from .gguf_raw import GgufStore
 from .logical import EncodedRows, LogicalSource, select_rows
 
-# GGML type 44: FP8_32X32 — an E4M3FN codes plane [rows, cols] then a ceil(rows/32) x
-# ceil(cols/32) UE8M0 tile-scale grid (row-tile major). The reference's fp8_dequant decodes it to
-# BF16 exactly (e4m3(codes) * 2^(scale - 127)); the converter binds those BF16 values.
-GGUF_FP8_32X32 = 44
-
-
-def _e4m3fn_table() -> np.ndarray:
-    """E4M3FN byte -> float32 (sign 7, exp 6..3 bias 7, mant 2..0; exp 0 subnormal m*2^-9; 0x7f NaN)."""
-    table = np.zeros(256, np.float32)
-    for x in range(256):
-        magnitude = x & 0x7F
-        sign = -1.0 if x & 0x80 else 1.0
-        if magnitude == 0:
-            value = 0.0
-        elif magnitude == 0x7F:
-            value = float("nan")
-        else:
-            exponent, mantissa = (x >> 3) & 0xF, x & 7
-            value = mantissa * 2.0**-9 if exponent == 0 else (1.0 + mantissa / 8.0) * 2.0 ** (exponent - 7)
-        table[x] = sign * value
-    return table
-
-
-_E4M3FN = _e4m3fn_table()
-
-
-def fp8_block32(store: GgufStore, name: str, shape: tuple[int, int]) -> LogicalSource:
-    """An FP8_32X32 GGUF tensor (type 44) as its exact BF16 values (values() in binary64).
-
-    The stored codes are E4M3FN [rows, cols] (cols = the input width K, contiguous per row), then
-    the UE8M0 tile scales [ceil(rows/32), ceil(cols/32)] in row-tile-major order. Decode:
-    e4m3(code[n, k]) * 2^(scale[n // 32, k // 32] - 127), every value a BF16 value, so a BF16
-    binding stores exactly what the reference's fp8_dequant produces before its linear."""
-
-    t = store.tensor(name)
-    if t.ggml_type != GGUF_FP8_32X32:
-        raise ValueError(f"{name}: expected an FP8_32X32 (type 44) tensor")
-    rows, cols = shape
-    if tuple(t.shape) != (rows, cols):
-        raise ValueError(f"{name}: GGUF shape {t.shape} differs from {shape}")
-    scale_rows, scale_cols = (rows + 31) // 32, (cols + 31) // 32
-    cache: list[torch.Tensor] = []
-
-    def read(begin: int, end: int) -> torch.Tensor:
-        if not cache:
-            raw = np.ascontiguousarray(store.raw(name)).reshape(-1)
-            codes = raw[: rows * cols].reshape(rows, cols)
-            scales = raw[rows * cols : rows * cols + scale_rows * scale_cols].reshape(scale_rows, scale_cols)
-            values = _E4M3FN[codes].astype(np.float64)
-            exponent = scales.astype(np.int32) - 127
-            scale = np.ldexp(np.ones(exponent.shape, dtype=np.float64), exponent)
-            scale = scale.repeat(32, 0)[:rows].repeat(32, 1)[:, :cols]
-            cache.append(torch.from_numpy((values * scale).reshape(-1)))
-        return cache[0][begin:end]
-
-    return LogicalSource(tuple(shape), f"{store.path}:{name} [fp8_32x32]", read)
-
-
-GGUF_I32 = 26
-GGUF_I64 = 27
-
-
-def integer_table(store: GgufStore, name: str, shape: tuple[int, ...]) -> LogicalSource:
-    """An I32 or I64 GGUF tensor's exact integer values (torch int32 / int64 words, no float
-    round trip), for the direct integer bindings of the Engram hash constants."""
-
-    t = store.tensor(name)
-    if t.ggml_type not in (GGUF_I32, GGUF_I64):
-        raise ValueError(f"{name}: expected an I32 or I64 tensor")
-    if prod(t.shape) != prod(shape):
-        raise ValueError(f"{name}: GGUF shape {t.shape} differs from {shape}")
-    dtype = "<i4" if t.ggml_type == GGUF_I32 else "<i8"
-
-    def read(begin: int, end: int) -> torch.Tensor:
-        raw = np.ascontiguousarray(store.raw(name)).reshape(-1)
-        return torch.from_numpy(raw.view(dtype)[begin:end].copy())
-
-    return LogicalSource(tuple(shape), f"{store.path}:{name}", read)
-
 
 def ggml_matrix(store: GgufStore, name: str, shape: tuple[int, int]) -> LogicalSource:
     """A quantized 2-D GGUF tensor: exact values, and its stored rows as EncodedRows."""
@@ -173,8 +94,6 @@ def ggml_or_plain(store: GgufStore, name: str, shape: tuple[int, int]) -> Logica
     t = store.tensor(name)
     if t.ggml_type in (GGUF_F32, GGUF_F16, GGUF_BF16):
         return plain(store, name, shape)
-    if t.ggml_type == GGUF_FP8_32X32:
-        return fp8_block32(store, name, shape)
     return ggml_matrix(store, name, shape)
 
 
