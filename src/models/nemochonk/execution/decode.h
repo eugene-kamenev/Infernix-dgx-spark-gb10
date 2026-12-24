@@ -185,6 +185,7 @@ struct MtpStepGraph {
     void* out_h_ptr            = nullptr;
     void* logits_ptr           = nullptr;
     void* screened_ptr         = nullptr;
+    void* screened_conf_ptr    = nullptr;
     void* screened_top_rows    = nullptr;
     void* screened_top_lps     = nullptr;
 

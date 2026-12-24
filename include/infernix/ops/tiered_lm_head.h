@@ -90,10 +90,22 @@ void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight&
                          Tensor& candidate_scores, WorkspaceArena& work, cudaStream_t stream,
                          std::int32_t max_scan_rows = 0);
 
+// Same Pass-1 + Pass-2 exact rescore over Top-64 candidates, followed by a deterministic Top-16
+// descending sort on the exact rescored logits converted to Top-64 log-probabilities
+// (`logit_i - logsumexp(top64)`), matching `screened_head_top_fp8`'s [16, T] contract for sampled
+// MTP drafting.
+void tiered_lm_head_top_logprobs(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
+                                 const TieredLmHeadWeights& tiered, Tensor& rows_out,
+                                 Tensor& logprobs_out, WorkspaceArena& work, cudaStream_t stream,
+                                 std::int32_t max_scan_rows = 0);
+
 // Same Pass-1 + Pass-2 exact rescore over Top-64 candidates, followed by deterministic argmax
-// (ties broken by lowest token ID) written to `token_out` I32 [>= T].
+// (ties broken by lowest token ID) written to `token_out` I32 [>= T]. When `top_logprob_out` is
+// non-null (FP32 [>= T]), also writes the top-1 log-probability over the exact Top-64 candidates
+// (`<= 0`) in the same warp with zero extra memory reads.
 void tiered_lm_head_argmax(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
                            const TieredLmHeadWeights& tiered, Tensor& token_out,
-                           WorkspaceArena& work, cudaStream_t stream);
+                           WorkspaceArena& work, cudaStream_t stream,
+                           Tensor* top_logprob_out = nullptr, std::int32_t max_scan_rows = 0);
 
 } // namespace infernix::ops

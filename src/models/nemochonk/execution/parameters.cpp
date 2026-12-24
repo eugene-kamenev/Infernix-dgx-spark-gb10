@@ -343,7 +343,10 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
     }
     const bool env_tiered_target = []() {
         const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
-        return env != nullptr && env[0] == '1' && env[1] == '\0';
+        if (env == nullptr || env[0] == '\0') { return true; }
+        std::string v(env);
+        for (char& ch : v) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
+        return v != "0" && v != "false" && v != "off" && v != "no";
     }();
     if ((this->dflash2.has_value() || env_tiered_target) &&
         output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&

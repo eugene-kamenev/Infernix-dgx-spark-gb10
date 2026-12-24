@@ -1953,7 +1953,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                     Tensor* screened_out, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState* const* states, MoeSideStream* moe_side, MtpStepGraph* graph,
                     const ForwardFastPaths& fast, Tensor* screened_top_rows,
-                    Tensor* screened_top_logprobs) {
+                    Tensor* screened_top_logprobs, Tensor* screened_conf) {
     if (!p.mtp.has_value() || p.mtp->layers.empty()) {
         throw std::invalid_argument("nemochonk mtp: MTP parameters are not loaded");
     }
@@ -1984,9 +1984,11 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     }
     const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
-    const bool do_screen     = (screened_out != nullptr && p.output_head_screen.has_value());
+    const bool use_tiered_mtp = p.output_head_tiered.has_value() && p.output_head_tiered->valid();
+    const bool do_screen =
+        (screened_out != nullptr && (p.output_head_screen.has_value() || use_tiered_mtp));
     const bool do_screen_top = (screened_top_rows != nullptr && screened_top_logprobs != nullptr &&
-                                p.output_head_screen.has_value());
+                                (p.output_head_screen.has_value() || use_tiered_mtp));
 
     const auto replay_mtp = [&](MtpStepGraph& g) {
         if (cudaGraphLaunch(g.seg_pre, stream) != cudaSuccess) {
@@ -2005,6 +2007,9 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     if (graph != nullptr) {
         void* logits_ptr      = logits != nullptr ? logits->data : nullptr;
         void* screened_ptr    = do_screen ? screened_out->data : nullptr;
+        void* conf_ptr        = (do_screen && use_tiered_mtp && screened_conf != nullptr)
+                                    ? screened_conf->data
+                                    : nullptr;
         void* top_rows_ptr    = do_screen_top ? screened_top_rows->data : nullptr;
         void* top_lps_ptr     = do_screen_top ? screened_top_logprobs->data : nullptr;
         bool match = graph->seg_pre != nullptr && graph->seg_post != nullptr &&
@@ -2013,6 +2018,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                      graph->prev_h_ptr == prev_hiddens.data &&
                      graph->out_h_ptr == out_hiddens.data && graph->logits_ptr == logits_ptr &&
                      graph->screened_ptr == screened_ptr &&
+                     graph->screened_conf_ptr == conf_ptr &&
                      graph->screened_top_rows == top_rows_ptr &&
                      graph->screened_top_lps == top_lps_ptr;
         if (match) {
@@ -2030,6 +2036,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         graph->out_h_ptr         = out_hiddens.data;
         graph->logits_ptr        = logits_ptr;
         graph->screened_ptr      = screened_ptr;
+        graph->screened_conf_ptr = conf_ptr;
         graph->screened_top_rows = top_rows_ptr;
         graph->screened_top_lps  = top_lps_ptr;
 
@@ -2114,14 +2121,28 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
             ops::rmsnorm(ffn_out, mtp.final_norm, t.rms_norm_eps, false, out_hiddens, stream);
             if (logits != nullptr) { project_into(p.output_head, out_hiddens, *logits, ga, stream); }
             if (do_screen) {
-                ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight,
-                                              *p.output_head_screen, vocab,
-                                              ops::ScreenedHeadPolicy{}, *screened_out, ga, stream);
+                if (use_tiered_mtp) {
+                    ops::tiered_lm_head_argmax(out_hiddens, Tensor{}, p.output_head.weight,
+                                               *p.output_head_tiered, *screened_out, ga, stream,
+                                               screened_conf);
+                } else {
+                    ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight,
+                                                  *p.output_head_screen, vocab,
+                                                  ops::ScreenedHeadPolicy{}, *screened_out, ga,
+                                                  stream);
+                }
             }
             if (do_screen_top) {
-                ops::screened_head_top_fp8(out_hiddens, p.output_head.weight,
-                                           *p.output_head_screen, vocab, ops::ScreenedHeadPolicy{},
-                                           *screened_top_rows, *screened_top_logprobs, ga, stream);
+                if (use_tiered_mtp) {
+                    ops::tiered_lm_head_top_logprobs(out_hiddens, Tensor{}, p.output_head.weight,
+                                                     *p.output_head_tiered, *screened_top_rows,
+                                                     *screened_top_logprobs, ga, stream);
+                } else {
+                    ops::screened_head_top_fp8(out_hiddens, p.output_head.weight,
+                                               *p.output_head_screen, vocab,
+                                               ops::ScreenedHeadPolicy{}, *screened_top_rows,
+                                               *screened_top_logprobs, ga, stream);
+                }
             }
             graph->seg_post = end_segment(stream);
             capturing       = false;
@@ -2215,14 +2236,26 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     ops::rmsnorm(ffn_out, mtp.final_norm, t.rms_norm_eps, false, out_hiddens, stream);
     if (logits != nullptr) { project_into(p.output_head, out_hiddens, *logits, arena, stream); }
     if (do_screen) {
-        ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
-                                      vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena,
-                                      stream);
+        if (use_tiered_mtp) {
+            ops::tiered_lm_head_argmax(out_hiddens, Tensor{}, p.output_head.weight,
+                                       *p.output_head_tiered, *screened_out, arena, stream,
+                                       screened_conf);
+        } else {
+            ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
+                                          vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena,
+                                          stream);
+        }
     }
     if (do_screen_top) {
-        ops::screened_head_top_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen, vocab,
-                                   ops::ScreenedHeadPolicy{}, *screened_top_rows,
-                                   *screened_top_logprobs, arena, stream);
+        if (use_tiered_mtp) {
+            ops::tiered_lm_head_top_logprobs(out_hiddens, Tensor{}, p.output_head.weight,
+                                             *p.output_head_tiered, *screened_top_rows,
+                                             *screened_top_logprobs, arena, stream);
+        } else {
+            ops::screened_head_top_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
+                                       vocab, ops::ScreenedHeadPolicy{}, *screened_top_rows,
+                                       *screened_top_logprobs, arena, stream);
+        }
     }
     for (std::int32_t b = 0; b < lanes; ++b) { states[b]->mtp_position += 1; }
 }

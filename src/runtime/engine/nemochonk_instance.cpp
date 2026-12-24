@@ -176,9 +176,14 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
             static_cast<double>(options.speculative.draft_min_p.value_or(0.0F));
         options.speculative.draft_tokens = program_options.dflash2_draft_tokens;
     } else if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        const std::uint32_t default_mtp = options.speculative.draft_tokens_auto ? 4U : 3U;
         program_options.mtp_draft_tokens =
-            options.speculative.draft_tokens > 0 ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U) : 3U;
+            options.speculative.draft_tokens > 0
+                ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U)
+                : default_mtp;
         program_options.mtp_draft_tokens_auto = options.speculative.draft_tokens_auto;
+        program_options.draft_min_p =
+            static_cast<double>(options.speculative.draft_min_p.value_or(0.0F));
         options.speculative.draft_tokens      = program_options.mtp_draft_tokens;
     }
     if (options.speculative.ngram_draft_tokens_auto) {

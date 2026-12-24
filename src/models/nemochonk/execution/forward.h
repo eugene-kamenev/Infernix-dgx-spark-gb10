@@ -131,7 +131,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                     Tensor* screened_out, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState* const* states, MoeSideStream* moe_side = nullptr,
                     MtpStepGraph* graph = nullptr, const ForwardFastPaths& fast = {},
-                    Tensor* screened_top_rows = nullptr, Tensor* screened_top_logprobs = nullptr);
+                    Tensor* screened_top_rows = nullptr, Tensor* screened_top_logprobs = nullptr,
+                    Tensor* screened_conf = nullptr);
 
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
                         const Tensor& prev_hiddens, WorkspaceArena& arena,

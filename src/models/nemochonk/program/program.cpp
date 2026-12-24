@@ -1564,6 +1564,58 @@ public:
             }
         };
         MtpCondAccept mtp_accept;
+        // Per-lane adaptive cumulative acceptance gate (Qwen4Exp / Basalt MtpCumulative): cuts
+        // sequential MTP drafting on the first step whose cumulative predicted acceptance falls
+        // below `threshold`, avoiding both remaining MTP steps and wasted MoE verify bandwidth.
+        struct MtpCumGate {
+            static constexpr std::array<float, 7> kGreedyEdges = {
+                -1.20397280F, -0.693147181F, -0.356674944F, -0.223143551F,
+                -0.105360516F, -0.0512932944F, -0.0100503359F};
+            static constexpr std::array<float, 8> kGreedyRates = {
+                0.12F, 0.26F, 0.43F, 0.51F, 0.59F, 0.66F, 0.79F, 0.96F};
+            static constexpr float kGreedyBase   = 0.40F;
+            static constexpr float kGreedyFloor  = 0.32F;
+            static constexpr float kSampledBase  = 0.42F;
+            static constexpr float kSampledFloor = 0.34F;
+
+            float threshold = kGreedyBase;
+            bool inited     = false;
+            double observed = 0.0;
+            double expected = 0.0;
+
+            [[nodiscard]] static float rate_for(float lp, bool /*sampled*/) noexcept {
+                for (std::size_t i = 0; i < kGreedyEdges.size(); ++i) {
+                    if (lp < kGreedyEdges[i]) { return kGreedyRates[i]; }
+                }
+                return kGreedyRates.back();
+            }
+            [[nodiscard]] float current_threshold(bool sampled) const noexcept {
+                return inited ? threshold : (sampled ? kSampledBase : kGreedyBase);
+            }
+            void observe(const float* lps, std::uint32_t offered, std::uint32_t accepted,
+                         bool sampled) noexcept {
+                if (offered == 0U) { return; }
+                const float base  = sampled ? kSampledBase : kGreedyBase;
+                const float floor = sampled ? kSampledFloor : kGreedyFloor;
+                if (!inited) {
+                    threshold = base;
+                    inited    = true;
+                }
+                constexpr double kDecay = 0.97, kLow = 0.9, kHigh = 1.1;
+                double chance = 1.0, sum = 0.0;
+                for (std::uint32_t j = 0; j < offered; ++j) {
+                    chance *= static_cast<double>(rate_for(lps[j], sampled));
+                    sum += chance;
+                }
+                observed = observed * kDecay + static_cast<double>(accepted);
+                expected = expected * kDecay + sum;
+                if (expected < 0.5) { return; }
+                const double t =
+                    std::clamp((observed / expected - kLow) / (kHigh - kLow), 0.0, 1.0);
+                threshold = base + static_cast<float>(t) * (floor - base);
+            }
+        };
+        MtpCumGate mtp_cum;
         runtime::speculative::DraftCalibration dflash_cal;
         bool dflash_cal_inited = false;
         std::uint32_t dflash_auto_rounds = 0;
@@ -2053,7 +2105,8 @@ public:
     execution::MtpStepGraph* select_mtp_graph(
         std::int32_t rows, void* tokens_ptr, void* prev_h_ptr, void* out_h_ptr, void* logits_ptr,
         void* screened_ptr, const std::array<execution::SequenceState*, kMaximumConcurrency>& st_ptrs,
-        void* screened_top_rows_ptr = nullptr, void* screened_top_lps_ptr = nullptr) {
+        void* screened_top_rows_ptr = nullptr, void* screened_top_lps_ptr = nullptr,
+        void* screened_conf_ptr = nullptr) {
         (void)st_ptrs;
         const bool use_side = moe_side.enabled && moe_side.stream != nullptr;
         execution::MtpStepGraph* lru = &mtp_graphs[0];
@@ -2063,6 +2116,7 @@ public:
                 g.lanes == rows && g.use_moe_side == use_side && g.tokens_ptr == tokens_ptr &&
                 g.prev_h_ptr == prev_h_ptr && g.out_h_ptr == out_h_ptr &&
                 g.logits_ptr == logits_ptr && g.screened_ptr == screened_ptr &&
+                g.screened_conf_ptr == screened_conf_ptr &&
                 g.screened_top_rows == screened_top_rows_ptr &&
                 g.screened_top_lps == screened_top_lps_ptr) {
                 g.lru_tick = ++graph_lru_clock;
@@ -2207,7 +2261,10 @@ public:
         // Sync MTP position to start_pos - 1: advance_prefill populated mtp[0 .. start_pos - 2],
         // so draft d=0 (lane.last, hidden[start_pos - 1]) must write mtp[start_pos - 1] with no gap.
         st.mtp_position = start_pos > 0 ? start_pos - 1 : 0;
-        const bool use_screened_draft = params.output_head_screen.has_value();
+        const bool use_tiered_greedy =
+            params.output_head_tiered.has_value() && params.output_head_tiered->valid();
+        const bool use_screened_draft =
+            params.output_head_screen.has_value() || use_tiered_greedy;
         for (std::uint32_t d = 0; d < K; ++d) {
             nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp, d);
             Tensor token(argmax_base + d, DType::I32, {1});
@@ -2215,10 +2272,16 @@ public:
             if (use_screened_draft) {
                 execution::mtp_step(params, config, token,
                                     d == 0 ? cur_h : nxt_h, nxt_h, nullptr, *arena, execution, st);
-                ops::screened_head_argmax_fp8(nxt_h, params.output_head.weight,
-                                              *params.output_head_screen, vocab,
-                                              ops::ScreenedHeadPolicy{}, next_token, *arena,
-                                              stream);
+                if (use_tiered_greedy) {
+                    ops::tiered_lm_head_argmax(nxt_h, Tensor{}, params.output_head.weight,
+                                               *params.output_head_tiered, next_token, *arena,
+                                               stream);
+                } else {
+                    ops::screened_head_argmax_fp8(nxt_h, params.output_head.weight,
+                                                  *params.output_head_screen, vocab,
+                                                  ops::ScreenedHeadPolicy{}, next_token, *arena,
+                                                  stream);
+                }
             } else {
                 execution::mtp_step(params, config, token,
                                     d == 0 ? cur_h : nxt_h, nxt_h, &lg, *arena, execution, st);
@@ -4348,7 +4411,7 @@ public:
             static_cast<std::uint32_t>(std::max<std::size_t>(1, 16 / rows) - 1);
         std::uint32_t K_cap = std::min<std::uint32_t>(mtp_draft_tokens, max_k_budget);
         if (rows == 1) {
-            if (options.mtp_draft_tokens_auto) { K_cap = std::min<std::uint32_t>(K_cap, 3U); }
+            if (options.mtp_draft_tokens_auto) { K_cap = std::min<std::uint32_t>(K_cap, 4U); }
         } else if (rows == 2) {
             K_cap = std::min<std::uint32_t>(K_cap, 2U);
         } else {
@@ -4402,12 +4465,34 @@ public:
             K = std::min({K, max_fit, budget_fit});
         }
 
+        const bool use_tiered_mtp =
+            params.output_head_tiered.has_value() && params.output_head_tiered->valid();
+        const bool use_tiered_target =
+            use_tiered_mtp && params.output_head_tiered->hot_rows > 0;
+        const bool use_screened_draft =
+            options.fast_paths.screened_lm_head &&
+            (params.output_head_screen.has_value() || use_tiered_mtp);
+        const bool use_screened_target =
+            options.fast_paths.screened_lm_head &&
+            (params.output_head_screen.has_value() || use_tiered_target);
+        const bool greedy_masked_screened =
+            (rows == 1) && any_constrained && use_screened_target &&
+            !(masks != nullptr && masks->reasoning_ban(0).active()) &&
+            is_lane_greedy_screened(lanes[lane_ids[0]]);
+        const bool greedy_path   = all_greedy_unpenalized || greedy_masked_screened;
+        const bool use_min_p_cut = (options.draft_min_p > 0.0);
+        const bool use_cum_cut   = !use_min_p_cut && options.mtp_draft_tokens_auto &&
+                                   options.fast_paths.adaptive_mtp;
+        const bool enable_conf_gate =
+            (rows == 1) && (use_min_p_cut || use_cum_cut) &&
+            (!greedy_path || (use_screened_draft && use_tiered_mtp));
+
         if (options.mtp_draft_tokens_auto && options.fast_paths.adaptive_mtp && K > 0 &&
-            min_rounds >= 8U) {
-            // Measured GB10 marginal draft cost c_draft per extra draft step (normalized to K=0):
-            // B=1: 17.2 ms -> 22.6 ms at K=3 (c=0.105); B=2: c=0.20; B=3..4: c=0.35; B=5..8: c=0.58.
+            min_rounds >= 8U && !enable_conf_gate) {
+            // Adaptive K selector for multi-lane batches and single-lane fallback when per-step
+            // confidence gating is unavailable (e.g. non-tiered greedy head).
             const double c_draft =
-                (rows == 1) ? 0.105 : ((rows == 2) ? 0.20 : ((rows <= 4) ? 0.35 : 0.58));
+                (rows == 1) ? 0.18 : ((rows == 2) ? 0.20 : ((rows <= 4) ? 0.35 : 0.58));
             auto rate_for = [&](std::uint32_t cand_k) -> double {
                 double exp_toks = 0.0;
                 for (std::size_t b = 0; b < rows; ++b) {
@@ -4434,9 +4519,9 @@ public:
         }
         if (K == 0) return false;
 
-        const std::int32_t B     = static_cast<std::int32_t>(rows);
-        const std::int32_t T_per = static_cast<std::int32_t>(K + 1);
-        const std::int32_t T_tot = B * T_per;
+        const std::int32_t B = static_cast<std::int32_t>(rows);
+        std::int32_t T_per   = static_cast<std::int32_t>(K + 1);
+        std::int32_t T_tot   = B * T_per;
         nvtx::ScopedRange round_range(nvtx::Name::DecodeMtpRound, nvtx::Category::Mtp, K);
 
         // Stage initial tokens (row 0 of d_draft_grid) and initial hidden states (d_mtp_h_a).
@@ -4454,13 +4539,6 @@ public:
                                    static_cast<std::size_t>(B) * sizeof(TokenId),
                                    cudaMemcpyHostToDevice, stream),
                    "the MTP initial tokens upload");
-
-        const bool use_screened =
-            options.fast_paths.screened_lm_head && params.output_head_screen.has_value();
-        const bool greedy_masked_screened =
-            (B == 1) && any_constrained && use_screened &&
-            !(masks != nullptr && masks->reasoning_ban(0).active()) &&
-            is_lane_greedy_screened(lanes[lane_ids[0]]);
 
         if (!all_greedy_unpenalized && !greedy_masked_screened) {
             std::array<ops::SamplingConfig, kMaximumConcurrency> batch_cfgs{};
@@ -4500,6 +4578,14 @@ public:
         }
 
         constexpr std::int32_t C = ops::kSparseSpeculativeCandidates; // 16
+        const float min_logprob =
+            use_min_p_cut ? static_cast<float>(std::log(options.draft_min_p))
+                          : -std::numeric_limits<float>::infinity();
+        const float cum_thresh =
+            enable_conf_gate ? lanes[lane_ids[0]].mtp_cum.current_threshold(!greedy_path) : 0.0F;
+        std::array<float, 8> step_lps{};
+        float cum_prob       = 1.0F;
+        std::uint32_t K_kept = K;
         for (std::uint32_t d = 0; d < K; ++d) {
             nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp, d);
             std::uint8_t* in_h  = (d & 1U) == 0U ? d_mtp_h_a : d_mtp_h_b;
@@ -4508,16 +4594,20 @@ public:
             Tensor tok_out(d_draft_grid + static_cast<std::size_t>(d + 1) * B, DType::I32, {B});
             Tensor prev_t(in_h, DType::BF16, {H, B});
             Tensor next_t(out_h, DType::BF16, {H, B});
-            if (all_greedy_unpenalized || greedy_masked_screened) {
-                if (use_screened) {
+            Tensor conf_d(d_conf_step, DType::FP32, {B});
+            if (greedy_path) {
+                if (use_screened_draft) {
+                    Tensor* conf_arg = enable_conf_gate ? &conf_d : nullptr;
                     execution::MtpStepGraph* mg =
                         options.use_cuda_graph
                             ? select_mtp_graph(B, tok_in.data, in_h, out_h, nullptr, tok_out.data,
-                                               st_ptrs)
+                                               st_ptrs, nullptr, nullptr,
+                                               conf_arg != nullptr ? conf_arg->data : nullptr)
                             : nullptr;
                     execution::mtp_step_batch(params, config, B, tok_in, prev_t, next_t, nullptr,
                                               &tok_out, *arena, execution, st_ptrs.data(),
-                                              &moe_side, mg, options.fast_paths);
+                                              &moe_side, mg, options.fast_paths, nullptr, nullptr,
+                                              conf_arg);
                 } else {
                     Tensor lg_b(logits, logit_dtype(), {vocab, B});
                     execution::mtp_step_batch(params, config, B, tok_in, prev_t, next_t, &lg_b,
@@ -4528,7 +4618,7 @@ public:
             } else {
                 Tensor top_rows_t(d_top_rows, DType::I32, {C, B});
                 Tensor top_lps_t(d_top_lps, DType::FP32, {C, B});
-                if (use_screened) {
+                if (use_screened_draft) {
                     execution::MtpStepGraph* mg =
                         options.use_cuda_graph
                             ? select_mtp_graph(B, tok_in.data, in_h, out_h, nullptr, nullptr,
@@ -4555,7 +4645,6 @@ public:
                 Tensor pos_t(d_draft_pos, DType::I32, {B});
                 Tensor cand_d(d_cand_step + static_cast<std::size_t>(d) * B * C, DType::I32, {C, B});
                 Tensor q_d(d_q_step + static_cast<std::size_t>(d) * B * C, DType::FP32, {C, B});
-                Tensor conf_d(d_conf_step, DType::FP32, {B});
                 Tensor prior_d;
                 if (d > 0) {
                     prior_d = Tensor(d_draft_grid + B, DType::I32, {B, static_cast<std::int32_t>(d)});
@@ -4565,6 +4654,34 @@ public:
                     reinterpret_cast<const ops::SamplingConfig*>(d_batch_configs), pos_t, d,
                     tok_out, cand_d, q_d, conf_d, stream, prior_d);
             }
+            if (enable_conf_gate) {
+                float step_lp = 0.0F;
+                check_cuda(cudaMemcpyAsync(&step_lp, d_conf_step, sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream),
+                           "the MTP step confidence D2H");
+                check_cuda(cudaStreamSynchronize(stream), "the MTP step confidence sync");
+                step_lps[d] = step_lp;
+                bool cut    = false;
+                if (use_min_p_cut) {
+                    cut = (step_lp < min_logprob);
+                } else {
+                    cum_prob *= Lane::MtpCumGate::rate_for(step_lp, !greedy_path);
+                    cut = (cum_prob < cum_thresh);
+                }
+                if (cut) {
+                    K_kept = d;
+                    break;
+                }
+            }
+        }
+        if (K_kept == 0U) {
+            st_ptrs[0]->mtp_position = start_pos[0] > 0 ? start_pos[0] - 1 : 0;
+            return false;
+        }
+        if (K_kept < K) {
+            K     = K_kept;
+            T_per = static_cast<std::int32_t>(K + 1U);
+            T_tot = B * T_per;
         }
 
         // Transpose [B, K+1] d_draft_grid -> lane-major [K+1, B] d_batch_ids with zero sync.
@@ -4604,7 +4721,7 @@ public:
             Tensor argmax_t(d_batch_argmax, DType::I32, {T_tot});
             {
                 nvtx::ScopedRange target_range(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp, T_tot);
-                if (use_screened) {
+                if (use_screened_target) {
                     execution::BatchDecodeGraph* bg =
                         options.use_cuda_graph
                             ? select_batch_graph(B, T_per, true, allow_draft_prune, base_mask,
@@ -4710,7 +4827,7 @@ public:
                 check_cuda(cudaStreamSynchronize(stream), "the MTP constrained draft ids sync");
             }
             constexpr std::int32_t kCompactCap = 64;
-            const bool use_compact             = use_screened && !any_constrained && !any_banned;
+            const bool use_compact             = use_screened_target && !any_constrained && !any_banned;
             execution::CompactHeadOutput compact_out{};
             Tensor lg_t;
             {
@@ -4914,6 +5031,9 @@ public:
 
             const std::uint32_t accepted_drafts = accepted - 1U;
             lane.mtp_accept.observe(K, accepted_drafts);
+            if (enable_conf_gate && b == 0) {
+                lane.mtp_cum.observe(step_lps.data(), K, accepted_drafts, !greedy_path);
+            }
             dflash_global_accept.observe(K, accepted_drafts);
             lane.speculative_rounds += 1;
             lane.speculative_drafted += K;

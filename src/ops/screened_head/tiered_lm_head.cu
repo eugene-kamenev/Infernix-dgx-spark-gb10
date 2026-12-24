@@ -1459,7 +1459,8 @@ namespace {
 
 __global__ __launch_bounds__(32) void argmax_from_compact_kernel(
     const int32_t* __restrict__ in_ids, const float* __restrict__ in_logits,
-    const int32_t* __restrict__ counts, int T, int cap, int32_t* __restrict__ out_tokens) {
+    const int32_t* __restrict__ counts, int T, int cap, int32_t* __restrict__ out_tokens,
+    float* __restrict__ out_top_logprob) {
     const int col  = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     if (col >= T) { return; }
@@ -1482,6 +1483,19 @@ __global__ __launch_bounds__(32) void argmax_from_compact_kernel(
         if (o_sc > best_sc || (o_sc == best_sc && o_id < best_id)) {
             best_sc = o_sc;
             best_id = o_id;
+        }
+    }
+    if (out_top_logprob != nullptr) {
+        float sum_exp = 0.0f;
+        for (int i = lane; i < n; i += 32) {
+            sum_exp += __expf(in_logits[in_base + i] - best_sc);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_exp += __shfl_xor_sync(0xffffffffu, sum_exp, off);
+        }
+        if (lane == 0) {
+            out_top_logprob[col] = (n > 0) ? -__logf(fmaxf(sum_exp, 1.0f)) : 0.0f;
         }
     }
     if (lane == 0) { out_tokens[col] = (best_id == 0x7fffffff) ? 0 : best_id; }
@@ -1540,6 +1554,71 @@ __global__ __launch_bounds__(32) void sort_top16_from_compact_kernel(
     }
 }
 
+// Same Top-16 descending sort over Top-64 exact-rescored candidates, subtracting the Top-64
+// log-sum-exp so outputs are normalized log-probabilities (`<= 0`) with exact relative logit diffs.
+__global__ __launch_bounds__(32) void sort_top16_logprobs_from_compact_kernel(
+    const int32_t* __restrict__ in_ids, const float* __restrict__ in_logits,
+    const int32_t* __restrict__ counts, int T, int cap, int32_t* __restrict__ out_ids,
+    float* __restrict__ out_logprobs) {
+    const int col  = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (col >= T) { return; }
+    const int n            = counts[col];
+    const int64_t in_base  = static_cast<int64_t>(col) * cap;
+    const int64_t out_base = static_cast<int64_t>(col) * 16;
+
+    const int i0 = lane;
+    const int i1 = lane + 32;
+    int id0      = (i0 < n) ? in_ids[in_base + i0] : 0x7fffffff;
+    float sc0    = (i0 < n) ? in_logits[in_base + i0] : -3.402823466e38f;
+    int id1      = (i1 < n) ? in_ids[in_base + i1] : 0x7fffffff;
+    float sc1    = (i1 < n) ? in_logits[in_base + i1] : -3.402823466e38f;
+
+    float max_sc = fmaxf(sc0, sc1);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        max_sc = fmaxf(max_sc, __shfl_xor_sync(0xffffffffu, max_sc, off));
+    }
+    float sum_exp = ((i0 < n) ? __expf(sc0 - max_sc) : 0.0f) +
+                    ((i1 < n) ? __expf(sc1 - max_sc) : 0.0f);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_exp += __shfl_xor_sync(0xffffffffu, sum_exp, off);
+    }
+    const float log_sum = __logf(fmaxf(sum_exp, 1.0f));
+
+#pragma unroll 1
+    for (int rank = 0; rank < 16; ++rank) {
+        const bool pick1 = (sc1 > sc0) || (sc1 == sc0 && id1 < id0);
+        float best_sc    = pick1 ? sc1 : sc0;
+        int best_id      = pick1 ? id1 : id0;
+        int best_slot    = pick1 ? i1 : i0;
+
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o_sc = __shfl_xor_sync(0xffffffffu, best_sc, off);
+            const int o_id   = __shfl_xor_sync(0xffffffffu, best_id, off);
+            const int o_slot = __shfl_xor_sync(0xffffffffu, best_slot, off);
+            if (o_sc > best_sc || (o_sc == best_sc && o_id < best_id)) {
+                best_sc   = o_sc;
+                best_id   = o_id;
+                best_slot = o_slot;
+            }
+        }
+        if (lane == 0) {
+            out_ids[out_base + rank]      = (best_id == 0x7fffffff) ? 0 : best_id;
+            out_logprobs[out_base + rank] = fminf(0.0f, (best_sc - max_sc) - log_sum);
+        }
+        if (best_slot == i0) {
+            sc0 = -3.402823466e38f;
+            id0 = 0x7fffffff;
+        } else if (best_slot == i1) {
+            sc1 = -3.402823466e38f;
+            id1 = 0x7fffffff;
+        }
+    }
+}
+
 } // namespace
 
 void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
@@ -1566,13 +1645,19 @@ void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight&
     CUDA_CHECK(cudaGetLastError());
 }
 
-void tiered_lm_head_argmax(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
-                           const TieredLmHeadWeights& tiered, Tensor& token_out,
-                           WorkspaceArena& work, cudaStream_t stream) {
+void tiered_lm_head_top_logprobs(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
+                                 const TieredLmHeadWeights& tiered, Tensor& rows_out,
+                                 Tensor& logprobs_out, WorkspaceArena& work, cudaStream_t stream,
+                                 std::int32_t max_scan_rows) {
     const std::int32_t T = static_cast<std::int32_t>(x.ne[1]);
-    require(token_out.data != nullptr && token_out.dtype == DType::I32 &&
-                token_out.is_contiguous() && token_out.ne[0] >= T,
-            "tiered_lm_head_argmax: token_out must be contiguous I32 [>= T]");
+    require(rows_out.data != nullptr && logprobs_out.data != nullptr &&
+                rows_out.is_contiguous() && logprobs_out.is_contiguous() &&
+                rows_out.dtype == DType::I32 && logprobs_out.dtype == DType::FP32 &&
+                rows_out.ne[0] == 16 && rows_out.ne[1] == T &&
+                rows_out.ne[2] == 1 && rows_out.ne[3] == 1 &&
+                logprobs_out.ne[0] == 16 && logprobs_out.ne[1] == T &&
+                logprobs_out.ne[2] == 1 && logprobs_out.ne[3] == 1,
+            "tiered_lm_head_top_logprobs: rows_out/logprobs_out must be contiguous [16, T]");
     constexpr std::int32_t kCap = 64;
     auto scope                  = work.scope();
     Tensor tmp_ids              = work.alloc(DType::I32, {kCap, T});
@@ -1580,11 +1665,41 @@ void tiered_lm_head_argmax(const Tensor& x, const Tensor& bf16_head, const Weigh
     Tensor tmp_counts           = work.alloc(DType::I32, {T});
     ScreenedHeadPolicy policy{.margin = std::numeric_limits<float>::max(), .rescored = kCap};
     tiered_lm_head_compact(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts,
-                           work, stream);
+                           work, stream, max_scan_rows);
+    sort_top16_logprobs_from_compact_kernel<<<T, 32, 0, stream>>>(
+        static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),
+        static_cast<const int32_t*>(tmp_counts.data), T, kCap,
+        static_cast<int32_t*>(rows_out.data), static_cast<float*>(logprobs_out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tiered_lm_head_argmax(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
+                           const TieredLmHeadWeights& tiered, Tensor& token_out,
+                           WorkspaceArena& work, cudaStream_t stream, Tensor* top_logprob_out,
+                           std::int32_t max_scan_rows) {
+    const std::int32_t T = static_cast<std::int32_t>(x.ne[1]);
+    require(token_out.data != nullptr && token_out.dtype == DType::I32 &&
+                token_out.is_contiguous() && token_out.ne[0] >= T,
+            "tiered_lm_head_argmax: token_out must be contiguous I32 [>= T]");
+    float* conf_ptr = nullptr;
+    if (top_logprob_out != nullptr) {
+        require(top_logprob_out->data != nullptr && top_logprob_out->dtype == DType::FP32 &&
+                    top_logprob_out->is_contiguous() && top_logprob_out->ne[0] >= T,
+                "tiered_lm_head_argmax: top_logprob_out must be contiguous FP32 [>= T]");
+        conf_ptr = static_cast<float*>(top_logprob_out->data);
+    }
+    constexpr std::int32_t kCap = 64;
+    auto scope                  = work.scope();
+    Tensor tmp_ids              = work.alloc(DType::I32, {kCap, T});
+    Tensor tmp_logits           = work.alloc(DType::FP32, {kCap, T});
+    Tensor tmp_counts           = work.alloc(DType::I32, {T});
+    ScreenedHeadPolicy policy{.margin = std::numeric_limits<float>::max(), .rescored = kCap};
+    tiered_lm_head_compact(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts,
+                           work, stream, max_scan_rows);
     argmax_from_compact_kernel<<<T, 32, 0, stream>>>(
         static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),
         static_cast<const int32_t*>(tmp_counts.data), T, kCap,
-        static_cast<int32_t*>(token_out.data));
+        static_cast<int32_t*>(token_out.data), conf_ptr);
     CUDA_CHECK(cudaGetLastError());
 }
 
