@@ -1,6 +1,7 @@
 # NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 GB10 MTP-only serving recipe:
-# 8 lanes at 262,144 max context (2,097,152 per-lane FP8 KV tokens + 524,288 shared block-paged
-# prefix KV cache pool), 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
+# 8 lanes at 262,144 max context sharing one dynamic 2,097,152-token VMM KV pool (main FP8 DSA +
+# MTP KV; prefix cache bounded separately by INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB, default 8192 MiB),
+# 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
 # Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
 # (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), lossless adaptive MTP + SuffixAutomaton n-gram.
 reasoning-effort = "high"
@@ -16,7 +17,7 @@ max-context = 262144
 max-concurrency = 8
 max-pending-requests = 7
 pending-timeout-ms = 60000
-kv-capacity = 524288
+kv-capacity = 2097152
 kv-dtype = "fp8"
 prefill-chunk = 20480
 default-max-tokens = 65536

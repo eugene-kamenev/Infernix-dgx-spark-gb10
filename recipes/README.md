@@ -118,6 +118,15 @@ All non-exact base presets (`presets/qwen4-35b-a3b-*.sh`) and experimental prese
 
 See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for the full kernel attribution, reverted experiments, and copy-paste CLI commands to reproduce every benchmark and oracle test.
 
+## NemoChonk-Nano-95B-A7B recipes
+
+The `nemochonk-nano-*.toml` recipes serve `NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix` with a dynamic shared CUDA VMM physical KV pool sized by `--kv-capacity`:
+
+- Main trunk FP8 DSA KV, optional MTP KV (omitted when DFlash2 is active), and DFlash2 full-attention layer 4 KV all draw from one shared 2 MiB-granularity physical chunk pool.
+- Fixed per-lane GDP state, FP8 scales, indexer `cached_idx`, and DFlash2 cyclic sliding-window rings remain statically resident for pointer stability across CUDA Graphs.
+- `kv-capacity = 2097152` supports up to 8 concurrent 262K lanes (or e.g. 4 concurrent 1M lanes with `--max-context 1048576 --kv-capacity 4194304`); `kv-capacity = "auto"` fits up to `max-context * max-concurrency` within free memory minus `--ram-free-mib` and headroom.
+- The block-deduplicated device prefix cache is bounded separately by `INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB` (default `8192`; `0` disables). Cyclic DFlash2 sliding layers are snapshotted per entry rather than placed in shared prefix blocks.
+
 ### Experimental Qwen4-35B-A3B & Swift recipes (`recipes/experiments/`, `presets/experiments/`)
 
 | File | Target artifact | Drafter | Window | KV dtype | Prefill chunk | Notes |

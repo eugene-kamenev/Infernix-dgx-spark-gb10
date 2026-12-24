@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fast GB10 serving launcher for NemoChonk-Nano-95B-A7B-Preview NVFP4 (recipes/nemochonk-nano-fastest.toml):
-# 8 lanes at 262,144 max context (512K shared block-paged prefix KV pool), 20,480-token prefill chunks,
+# 8 lanes at 262,144 max context sharing one dynamic 2,097,152-token VMM KV pool, 20,480-token prefill chunks,
 # Pixtral + Mistral3 patch_merge vision (--vision), 1-term NVFP4 TMA A4 + MoE A4 OMMA, FP8 KV + indexer,
 # FP16 GDP, INT8 wide residual, DFlash2 companion drafter (with automatic MTP fallback when absent).
 set -euo pipefail
