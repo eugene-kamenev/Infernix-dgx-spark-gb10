@@ -1493,6 +1493,7 @@ struct VisionImageBudget {
 struct PromptSummary {
     bool starts_in_reasoning    = false;
     bool opens_reasoning        = false;
+    bool allows_reasoning       = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
     // One entry per media item, in prompt order.

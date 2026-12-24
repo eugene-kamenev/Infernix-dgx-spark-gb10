@@ -1,5 +1,6 @@
 #include "runtime/engine/nemochonk_instance.h"
 
+#include "core/cuda_vmm.h"
 #include "core/device.h"
 #include "core/startup.h"
 #include "models/nemochonk/load.h"
@@ -236,8 +237,10 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
                                           : vram.device_free;
     const std::uint64_t os_reserve = vram.integrated ? options.ram_free_bytes : 0ULL;
     const std::uint64_t headroom   = 2ULL << 30;
+    const std::size_t vmm_gran =
+        vmm::supported(device.device) ? vmm::granularity(device.device) : (2ULL << 20);
     const models::nemochonk::ProgramDevicePlan fixed_plan =
-        models::nemochonk::Program::plan_device(program_options, plan.config());
+        models::nemochonk::Program::plan_device(program_options, plan.config(), vmm_gran);
 
     if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
         if (options.kv_capacity.explicit_tokens < options.max_context) {
@@ -259,7 +262,7 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         }
     }
     const models::nemochonk::ProgramDevicePlan device_plan =
-        models::nemochonk::Program::plan_device(program_options, plan.config());
+        models::nemochonk::Program::plan_device(program_options, plan.config(), vmm_gran);
     if (planned != nullptr) {
         plan_readings(*planned, device.props.name, vram, host, options);
         planned->architecture = std::string(models::architecture_name(models::Architecture::NemoChonk));
@@ -272,17 +275,20 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         planned->vram.kv_tokens = device_plan.kv_tokens;
         planned->vram.bytes_per_page_group = device_plan.kv_bytes_per_token;
         planned->vram.page_group_tokens = 1U;
-        planned->vram.headroom_bytes =
-            options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0;
+        const std::uint64_t required_headroom =
+            options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0ULL;
+        planned->vram.headroom_bytes = required_headroom;
         planned->vram.minimum_reservation_bytes = device_plan.fixed_bytes();
         planned->vram.planned_bytes = weights_bytes + device_plan.fixed_bytes() + device_plan.kv_pool;
-        const std::uint64_t total_required = planned->vram.planned_bytes + os_reserve;
+        const std::uint64_t total_required =
+            planned->vram.planned_bytes + os_reserve + required_headroom;
         planned->vram.left_bytes = total_required <= avail_bytes ? avail_bytes - total_required : 0;
         if (total_required > avail_bytes) {
             plan_refuse(*planned,
                         "NemoChonk: weights + fixed buffers + VMM KV pool (" +
                             std::to_string(planned->vram.planned_bytes >> 20) +
                             " MiB) + os_reserve (" + std::to_string(os_reserve >> 20) +
+                            " MiB) + headroom (" + std::to_string(required_headroom >> 20) +
                             " MiB) exceed available memory (" +
                             std::to_string(avail_bytes >> 20) + " MiB)");
         }

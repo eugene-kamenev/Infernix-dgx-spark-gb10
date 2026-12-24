@@ -493,19 +493,19 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         infernix::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled,
                                   queue_retry_after_seconds());
-        prepared.enable_thinking =
-            prompt.summary().starts_in_reasoning ||
-            (semantics.enable_thinking != false &&
-             engine_->load_summary().architecture == "NemoChonkForCausalLM");
+        const infernix::PromptSummary prompt_summary = prompt.summary();
+        prepared.enable_thinking = prompt_summary.starts_in_reasoning ||
+                                   prompt_summary.opens_reasoning ||
+                                   prompt_summary.allows_reasoning;
         if (!prepared.enable_thinking) {
             request_options.execution.thinking.budget.reset();
             prepared.thinking_budget.reset();
-        } else if (semantics.enable_thinking != false && !request.thinking_budget) {
+        } else if (!request_options.execution.thinking.budget) {
             // The answer room follows the limit the request actually has: a prompt that leaves
             // less context than max_tokens would otherwise think to the end of the context.
             const std::uint32_t limit = effective_output_limit(
                 request_options.execution.requested_output_tokens,
-                engine_->options().max_context, prompt.summary().prompt_tokens);
+                engine_->options().max_context, prompt_summary.prompt_tokens);
             const auto room_budget = thinking_answer_room_budget(options_, limit);
             if (!request_options.execution.thinking.budget) {
                 request_options.execution.thinking.budget = room_budget;
@@ -524,7 +524,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             }
             prepared.thinking_budget = request_options.execution.thinking.budget;
         }
-        prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);
+        prepared.prompt_tokens           = static_cast<int>(prompt_summary.prompt_tokens);
         // The request log's output-overlap figure (candidates CF-07): the prompt's 4-grams before the
         // Engine takes the prompt; and its ids for the prefix-miss record (CF-08).
         if (const auto ids = prompt.token_ids(); !options_.request_log_jsonl.empty()) {

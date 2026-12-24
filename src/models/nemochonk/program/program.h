@@ -319,7 +319,9 @@ public:
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
 
-    [[nodiscard]] static ProgramDevicePlan plan_device(const ProgramOptions& options, const Config& config);
+    [[nodiscard]] static ProgramDevicePlan plan_device(const ProgramOptions& options,
+                                                       const Config& config,
+                                                       std::size_t vmm_chunk_bytes);
     [[nodiscard]] const ProgramDevicePlan& device_plan() const noexcept;
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options);

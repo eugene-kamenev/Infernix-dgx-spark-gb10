@@ -289,10 +289,14 @@ std::size_t parse_prefix_cache_budget_bytes(bool enabled) {
     if (!enabled) { return 0U; }
     constexpr std::size_t kDefaultMib = 8192U;
     const char* s                     = std::getenv("INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB");
-    if (s == nullptr || s[0] == '\0') { return kDefaultMib << 20; }
-    char* end                = nullptr;
+    if (s == nullptr || s[0] < '0' || s[0] > '9') { return kDefaultMib << 20; }
+    errno                        = 0;
+    char* end                    = nullptr;
     const unsigned long long mib = std::strtoull(s, &end, 10);
-    if (end == s || *end != '\0') { return kDefaultMib << 20; }
+    if (errno == ERANGE || end == s || *end != '\0' ||
+        mib > (static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max()) >> 20)) {
+        return kDefaultMib << 20;
+    }
     return static_cast<std::size_t>(mib) << 20;
 }
 
@@ -392,8 +396,9 @@ public:
         plan.workspace = forward_bytes + sample_bytes;
         plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(vocab), static_cast<std::uint32_t>(H),
                            head_bytes);
+        const std::size_t base_io_bytes = static_cast<std::size_t>(plan.io);
         arena = std::make_unique<DeviceArena>(static_cast<std::size_t>(plan.workspace));
-        check_cuda(cudaMalloc(&io, static_cast<std::size_t>(plan.io)), "the io allocation");
+        check_cuda(cudaMalloc(&io, base_io_bytes), "the io allocation");
         std::uint8_t* cursor = static_cast<std::uint8_t*>(io);
         const auto align = [&](std::uint64_t x) {
             cursor = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(cursor) + 15) & ~std::uintptr_t{15});
@@ -456,6 +461,15 @@ public:
                    "the mtp_h_b allocation");
         check_cuda(cudaMalloc(&d_prefill_carry, kMaximumConcurrency * static_cast<std::size_t>(H) * 2),
                    "the prefill_carry allocation");
+        if (options.context_cache_enabled) {
+            const std::size_t saved_hidden_bytes =
+                kMaximumConcurrency * static_cast<std::size_t>(H) * 2U;
+            check_cuda(cudaMalloc(&d_lane_saved_hidden, saved_hidden_bytes),
+                       "the lane_saved_hidden allocation");
+            check_cuda(cudaMemsetAsync(d_lane_saved_hidden, 0, saved_hidden_bytes, stream),
+                       "the lane_saved_hidden zero");
+            plan.io += saved_hidden_bytes;
+        }
         for (auto& g : batch_graphs) { g.shared = &batch_graph_scratch; }
         if (mtp_draft_tokens > 0 || ngram_draft_tokens > 0 || dflash2_draft_tokens > 0) {
             gdp_replay_records.resize(concurrency);
@@ -574,8 +588,7 @@ public:
             plan.workspace += ws_b + feat_b;
             plan.io += dflash_io_bytes;
         }
-        check_cuda(cudaMemsetAsync(io, 0, static_cast<std::size_t>(plan.io - dflash_io_bytes), stream),
-                   "the io zero");
+        check_cuda(cudaMemsetAsync(io, 0, base_io_bytes, stream), "the io zero");
     }
 
     ~ProgramImpl() {
@@ -636,6 +649,7 @@ public:
         if (d_top_rows != nullptr) cudaFree(d_top_rows);
         if (d_batch_configs != nullptr) cudaFree(d_batch_configs);
         if (d_verify_logits != nullptr) cudaFree(d_verify_logits);
+        if (d_lane_saved_hidden != nullptr) cudaFree(d_lane_saved_hidden);
         if (d_prefill_carry != nullptr) cudaFree(d_prefill_carry);
         if (d_mtp_h_b != nullptr) cudaFree(d_mtp_h_b);
         if (d_mtp_h_a != nullptr) cudaFree(d_mtp_h_a);
@@ -1403,7 +1417,7 @@ public:
 
     bool restore_prefix_snapshot(std::uint32_t lane_index, PrefixSnapshot& snap) {
         const std::uint32_t len = static_cast<std::uint32_t>(snap.tokens.size());
-        if (vmm_kv_pool && !vmm_kv_pool->ensure_lane_mapped(lane_index, kv_target_for_span(len))) {
+        if (vmm_kv_pool && !vmm_kv_pool->ensure_lane_mapped(lane_index, kv_target_for_span(len), stream)) {
             return false;
         }
         snap.lru_tick           = ++prefix_lru_clock;
@@ -1439,7 +1453,15 @@ public:
         st.position     = static_cast<std::int32_t>(len);
         st.mtp_position = len > 0 ? static_cast<std::int32_t>(len - 1) : 0;
         st.invalidate_indexer_cache();
-        lanes[lane_index].saved_prefix_hidden = snap.last_hidden_buf;
+        if (snap.last_hidden_buf != nullptr && d_lane_saved_hidden != nullptr) {
+            std::uint8_t* dst = d_lane_saved_hidden + static_cast<std::size_t>(lane_index) * H * 2;
+            check_cuda(cudaMemcpyAsync(dst, snap.last_hidden_buf, static_cast<std::size_t>(H) * 2,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "the lane saved_prefix_hidden copy");
+            lanes[lane_index].saved_prefix_hidden = dst;
+        } else {
+            lanes[lane_index].saved_prefix_hidden = nullptr;
+        }
         prefix_stats_.snapshot_hits += 1;
         prefix_stats_.reused_tokens += len;
         return true;
@@ -1637,6 +1659,7 @@ public:
     std::uint8_t* d_mtp_h_a = nullptr;
     std::uint8_t* d_mtp_h_b = nullptr;
     std::uint8_t* d_prefill_carry = nullptr;
+    std::uint8_t* d_lane_saved_hidden = nullptr;
     std::uint8_t* d_verify_logits = nullptr;
     void* d_batch_configs = nullptr;
     std::int32_t* d_top_rows = nullptr;
@@ -1723,7 +1746,7 @@ public:
     }
     bool ensure_lane_kv(std::uint32_t lane_idx, std::uint32_t target_tokens) {
         if (!vmm_kv_pool) { return true; }
-        return vmm_kv_pool->ensure_lane_mapped(lane_idx, target_tokens);
+        return vmm_kv_pool->ensure_lane_mapped(lane_idx, target_tokens, stream);
     }
     void release_lane_kv(std::uint32_t lane_idx) noexcept {
         if (vmm_kv_pool) { vmm_kv_pool->release_lane(lane_idx, stream); }
@@ -5562,6 +5585,10 @@ public:
                 throw std::invalid_argument(
                     "nemochonk append_forced: forced span exceeds state capacity");
             }
+            if (!ensure_lane_kv(idx, kv_target_for_span(static_cast<std::uint32_t>(st.position) +
+                                                        row_stride))) {
+                throw std::runtime_error("nemochonk append_forced: VMM KV pool exhausted");
+            }
             std::int32_t max_chunk = static_cast<std::int32_t>(options.prefill_chunk);
             if (dflash2_draft_tokens > 0U) {
                 max_chunk = std::min<std::int32_t>(
@@ -6051,7 +6078,8 @@ Program::Program(const execution::Parameters& parameters, DeviceContext& device,
     : impl_(std::make_unique<detail::ProgramImpl>(parameters, device, std::move(options))) {}
 Program::~Program() noexcept = default;
 
-ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Config& config) {
+ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Config& config,
+                                       std::size_t vmm_chunk_bytes) {
     const TextConfig& text = config.text;
     ProgramDevicePlan plan;
     const std::uint32_t concurrency =
@@ -6069,9 +6097,11 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     const std::uint32_t requested_kv_tokens =
         options.kv_capacity_tokens > 0U ? options.kv_capacity_tokens
                                         : (options.max_context * concurrency);
-    constexpr std::size_t kDefaultVmmChunkBytes = 2ULL << 20;
+    if (vmm_chunk_bytes == 0U) {
+        throw std::invalid_argument("nemochonk plan_device: vmm_chunk_bytes must be positive");
+    }
     const VmmKvGeometry kv_geo = plan_nemochonk_vmm_kv(
-        text, config.dflash2, options.max_context, requested_kv_tokens, kDefaultVmmChunkBytes,
+        text, config.dflash2, options.max_context, requested_kv_tokens, vmm_chunk_bytes,
         options.fast_paths.fp8_kv_cache, options.fast_paths.fp8_indexer, allocate_mtp,
         use_dflash2_kv);
     plan.kv_pool            = kv_geo.pool_bytes;
@@ -6104,6 +6134,9 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     plan.workspace = forward_bytes + sample_bytes;
     plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(text.vocab_size),
                        static_cast<std::uint32_t>(text.hidden_size), text.head_fp32 ? 4U : 2U);
+    if (options.context_cache_enabled) {
+        plan.io += kMaximumConcurrency * static_cast<std::uint64_t>(text.hidden_size) * 2U;
+    }
     if (options.dflash2_draft_tokens > 0U && config.dflash2.has_value()) {
         const auto& dc        = *config.dflash2;
         const std::uint32_t k = std::min<std::uint32_t>(

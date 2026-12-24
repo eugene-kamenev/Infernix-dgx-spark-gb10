@@ -33,6 +33,7 @@ PromptSummary PreparedPrompt::summary() const {
     if (data_) {
         out.prompt_tokens = static_cast<std::uint32_t>(data_->token_ids.size());
         out.opens_reasoning = data_->opens_reasoning;
+        out.allows_reasoning = data_->allows_reasoning;
         out.starts_in_reasoning = false;
         out.has_media = !data_->images.empty();
         for (const PreparedVisionImage& img : data_->images) {
@@ -277,6 +278,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->tap_frontiers = std::move(encoded.tap_frontiers);
     data->tools         = std::move(tools);
     data->opens_reasoning = false;
+    // NemoChonk (Mistral V15) has no non-reasoning mode: even enable_thinking=false / effort=none
+    // maps to "low" effort and may still emit [THINK], so reasoning budgets always remain active.
+    data->allows_reasoning = true;
     data->continue_final_assistant = options.continue_final_assistant;
     data->reusable = true;
     data->media_preprocess_seconds = encoded.media_preprocess_seconds;
@@ -304,8 +308,9 @@ VisionImageBudget Frontend::vision_image_budget() const noexcept {
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool allow_prefix_identity) const {
     auto data = std::make_unique<PreparedPromptData>();
-    data->token_ids = std::move(token_ids);
-    data->reusable = allow_prefix_identity;
+    data->token_ids        = std::move(token_ids);
+    data->reusable         = allow_prefix_identity;
+    data->allows_reasoning = true;
     return PreparedPrompt(std::move(data));
 }
 
@@ -369,7 +374,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.controls         = impl_->resources.controls;
     settings.output           = output;
     settings.thinking         = thinking;
-    settings.opens_reasoning  = prompt.summary().opens_reasoning;
+    // NemoChonk never prefills [THINK] at the prompt's end: the output session always starts in
+    // Content and transitions into Reasoning when the model emits [THINK].
+    settings.opens_reasoning  = false;
     settings.answer_opened    = false;
     settings.tools            = tool_choice.mode == ToolChoiceMode::None ? nullptr : prompt.data().tools;
     settings.grammar          = std::move(matcher);

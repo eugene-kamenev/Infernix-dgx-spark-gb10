@@ -90,10 +90,47 @@ int main() {
             check(prompt.summary().prompt_tokens == prompt.token_ids().size(), "summary size");
             check(!prompt.summary().starts_in_reasoning && !prompt.summary().opens_reasoning,
                   "the Mistral prompt never starts in reasoning");
+            check(prompt.summary().allows_reasoning,
+                  "default NemoChonk prompt allows reasoning during generation");
             check(frontend.count_tokens(single_user()) == prompt.token_ids().size(), "count_tokens differs");
             check(prompt.data().reusable, "a chat prompt is reusable");
             check(prompt.token_ids().size() > 0 && prompt.token_ids().back() == resources.controls.end_inst,
                   "the prompt does not end with [/INST]");
+
+            // NemoChonk has no non-reasoning mode: even disable-thinking kwargs map to "low" effort
+            // and keep allows_reasoning=true (so thinking budgets remain active) while opens_reasoning stays false.
+            {
+                PromptInput input = single_user();
+                input.options.chat_template_kwargs_json = R"({"enable_thinking": false})";
+                const PreparedPrompt p = frontend.prepare(std::move(input));
+                check(!p.summary().opens_reasoning && p.summary().allows_reasoning,
+                      "kwargs enable_thinking=false keeps allows_reasoning=true on Mistral");
+            }
+            {
+                PromptInput input = single_user();
+                input.options.chat_template_kwargs_json = R"({"reasoning_effort": "none"})";
+                const PreparedPrompt p = frontend.prepare(std::move(input));
+                check(!p.summary().opens_reasoning && p.summary().allows_reasoning,
+                      "kwargs reasoning_effort=none keeps allows_reasoning=true on Mistral");
+            }
+            // ContinueFinalAssistant still allows reasoning (OutputSession enters Reasoning on [THINK]).
+            {
+                PromptInput input = single_user();
+                input.messages.push_back(ChatMessage{
+                    .role  = ChatRole::Assistant,
+                    .parts = {MessagePart{.kind = MessagePartKind::Text, .text = "Partial"}},
+                });
+                input.options.continuation = PromptContinuationMode::ContinueFinalAssistant;
+                const PreparedPrompt p = frontend.prepare(std::move(input));
+                check(!p.summary().opens_reasoning && p.summary().allows_reasoning,
+                      "ContinueFinalAssistant preserves allows_reasoning");
+            }
+            // Raw token prompts also allow reasoning on NemoChonk.
+            {
+                const PreparedPrompt p = frontend.prepare_tokens({resources.controls.bos, 42}, false);
+                check(!p.summary().opens_reasoning && p.summary().allows_reasoning,
+                      "prepare_tokens preserves allows_reasoning");
+            }
         }
         // Effort mapping: NemoChonk accepts low/high/max with thinking always enabled.
         // Standard values map to the nearest accepted effort (ties rounding up), and

@@ -8,7 +8,6 @@
 //   sized to the configured `--kv-capacity` token budget.
 // - Maps chunks onto active lanes on demand as sequences grow and recycles them back to the
 //   shared freelist immediately when lanes finish, abort, cancel, or pause.
-// - Provides a pure, CPU-testable `water_fill_kv_budgets()` helper for fair per-lane allocation.
 
 #include "core/cyclic_kv_cache.h"
 #include "models/nemochonk/config.h"
@@ -19,35 +18,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace infernix::models::nemochonk {
-
-struct KvLaneDemand {
-    std::uint32_t floor_tokens   = 0;
-    std::uint32_t desired_tokens = 0;
-    std::uint32_t mapped_tokens  = 0;
-    bool active                  = false;
-};
-
-struct KvBudgetResult {
-    bool feasible = false;
-    std::vector<std::uint32_t> targets;
-    std::uint32_t shortage_tokens = 0;
-};
-
-// Fair water-filling across active lanes inside `pool_chunks` physical chunks.
-// `cost_fn(tokens)` must return the monotone non-decreasing physical chunk count needed by one
-// lane for `tokens` tokens, with `cost_fn(0) == 0`.
-[[nodiscard]] KvBudgetResult water_fill_kv_budgets(
-    std::span<const KvLaneDemand> demands,
-    std::uint32_t pool_chunks,
-    std::uint32_t quantum_tokens,
-    std::uint32_t max_context,
-    const std::function<std::uint32_t(std::uint32_t)>& cost_fn);
 
 struct VmmKvGeometry {
     std::uint64_t paged_bytes_per_token = 0;
@@ -109,9 +84,11 @@ public:
     [[nodiscard]] std::uint32_t additional_chunks_needed(std::uint32_t lane,
                                                          std::uint32_t tokens) const noexcept;
 
-    // Maps enough physical chunks for `lane` to cover `target_tokens` (clamped to max_context).
-    // Atomic: returns false without mutating mappings if the shared freelist lacks enough chunks.
-    [[nodiscard]] bool ensure_lane_mapped(std::uint32_t lane, std::uint32_t target_tokens);
+    // Maps enough physical chunks for `lane` to cover `target_tokens` (clamped to max_context),
+    // zeroing newly mapped chunks on `stream`. Atomic: returns false without mutating mappings
+    // if the shared freelist lacks enough chunks.
+    [[nodiscard]] bool ensure_lane_mapped(std::uint32_t lane, std::uint32_t target_tokens,
+                                          cudaStream_t stream = nullptr);
 
     // Synchronizes `stream` (only when `lane` has mapped chunks), unmaps all chunks of `lane`,
     // and returns their physical handles to the shared freelist.

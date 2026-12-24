@@ -24,16 +24,6 @@ std::uint32_t ceil_div_u64_to_u32(std::uint64_t num, std::uint64_t den) {
     return static_cast<std::uint32_t>(q);
 }
 
-std::uint32_t round_up_quantum(std::uint32_t tokens, std::uint32_t quantum,
-                               std::uint32_t max_context) noexcept {
-    if (tokens == 0) { return 0; }
-    const std::uint32_t clamped = std::min(tokens, max_context);
-    if (quantum <= 1U) { return clamped; }
-    const std::uint64_t rounded =
-        (static_cast<std::uint64_t>(clamped) + quantum - 1ULL) / quantum * quantum;
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(rounded, max_context));
-}
-
 std::uint64_t single_lane_exact_chunks(const TextConfig& text,
                                        const std::optional<DFlash2Config>& dflash2,
                                        std::uint32_t tokens,
@@ -85,70 +75,6 @@ std::uint32_t compute_dflash2_padded_cap(const DFlash2Config& dc, std::uint32_t 
 }
 
 } // namespace
-
-KvBudgetResult water_fill_kv_budgets(
-    std::span<const KvLaneDemand> demands,
-    std::uint32_t pool_chunks,
-    std::uint32_t quantum_tokens,
-    std::uint32_t max_context,
-    const std::function<std::uint32_t(std::uint32_t)>& cost_fn) {
-    KvBudgetResult out;
-    out.targets.assign(demands.size(), 0U);
-    if (demands.empty()) {
-        out.feasible = true;
-        return out;
-    }
-
-    const std::uint32_t q = std::max<std::uint32_t>(1U, quantum_tokens);
-    std::vector<std::uint32_t> desired(demands.size(), 0U);
-    std::uint64_t used_chunks = 0;
-    for (std::size_t i = 0; i < demands.size(); ++i) {
-        if (!demands[i].active) { continue; }
-        const std::uint32_t fl = round_up_quantum(demands[i].floor_tokens, q, max_context);
-        const std::uint32_t ds = round_up_quantum(
-            std::max(demands[i].desired_tokens, fl), q, max_context);
-        out.targets[i] = fl;
-        desired[i]     = ds;
-        used_chunks += cost_fn(fl);
-    }
-
-    if (used_chunks > pool_chunks) {
-        out.feasible = false;
-        const std::uint64_t deficit_chunks = used_chunks - pool_chunks;
-        const std::uint32_t one_q = std::max<std::uint32_t>(1U, cost_fn(q));
-        const std::uint64_t est_toks = (deficit_chunks + one_q - 1ULL) / one_q * q;
-        out.shortage_tokens = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(std::max<std::uint64_t>(est_toks, 1ULL),
-                                    std::numeric_limits<std::uint32_t>::max()));
-        return out;
-    }
-
-    out.feasible = true;
-    // Water-fill one quantum at a time to the active lane with the smallest current target
-    // (tie-breaking by lane index) until no hungry lane can take another quantum.
-    while (true) {
-        std::size_t best_lane    = demands.size();
-        std::uint32_t best_toks  = std::numeric_limits<std::uint32_t>::max();
-        std::uint32_t best_delta = 0;
-        for (std::size_t i = 0; i < demands.size(); ++i) {
-            if (!demands[i].active || out.targets[i] >= desired[i]) { continue; }
-            const std::uint32_t next_toks = std::min(desired[i], out.targets[i] + q);
-            const std::uint32_t cur_cost  = cost_fn(out.targets[i]);
-            const std::uint32_t nxt_cost  = cost_fn(next_toks);
-            const std::uint32_t delta     = nxt_cost > cur_cost ? nxt_cost - cur_cost : 0U;
-            if (used_chunks + delta > pool_chunks) { continue; }
-            if (out.targets[i] < best_toks) {
-                best_toks  = out.targets[i];
-                best_lane  = i;
-                best_delta = delta;
-            }
-        }
-        if (best_lane == demands.size()) { break; }
-        out.targets[best_lane] = std::min(desired[best_lane], out.targets[best_lane] + q);
-        used_chunks += best_delta;
-    }
-    return out;
-}
 
 std::uint64_t nemochonk_paged_kv_bytes_per_token(
     const TextConfig& text,
@@ -206,11 +132,18 @@ VmmKvGeometry plan_nemochonk_vmm_kv(
         chunk_bytes;
     const std::uint64_t one_lane_min = single_lane_exact_chunks(
         text, dflash2, max_context, chunk_bytes, fp8_kv, fp8_indexer, include_mtp, include_dflash2_full);
-    // Guarantee that every full `max_context` sequence implied by `target_tokens` fits even when
-    // `max_context` is smaller than one 2 MiB VMM page per tensor (e.g. 128-token unit tests).
-    const std::uint64_t full_lanes_implied =
-        std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(target_tokens) / max_context);
-    const std::uint64_t chunks = std::max(by_tokens, full_lanes_implied * one_lane_min);
+    // Guarantee that every full `max_context` sequence plus any partial final lane implied by
+    // `target_tokens` fits even when `max_context` or the remainder is smaller than one VMM page
+    // per tensor (e.g. 128-token unit tests with requested_pool_tokens = 129).
+    const std::uint64_t full_lanes = static_cast<std::uint64_t>(target_tokens) / max_context;
+    const std::uint32_t rem_tokens = static_cast<std::uint32_t>(target_tokens % max_context);
+    const std::uint64_t rem_chunks =
+        rem_tokens > 0U
+            ? single_lane_exact_chunks(text, dflash2, rem_tokens, chunk_bytes, fp8_kv, fp8_indexer,
+                                       include_mtp, include_dflash2_full)
+            : 0ULL;
+    const std::uint64_t exact_min = std::max(one_lane_min, full_lanes * one_lane_min + rem_chunks);
+    const std::uint64_t chunks    = std::max(by_tokens, exact_min);
     if (chunks > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("nemochonk vmm kv: chunk count exceeds uint32");
     }
@@ -456,7 +389,8 @@ std::uint32_t VmmKvPool::additional_chunks_needed(std::uint32_t lane,
     return need;
 }
 
-bool VmmKvPool::ensure_lane_mapped(std::uint32_t lane, std::uint32_t target_tokens) {
+bool VmmKvPool::ensure_lane_mapped(std::uint32_t lane, std::uint32_t target_tokens,
+                                   cudaStream_t stream) {
     if (lane >= lanes_.size()) {
         throw std::out_of_range("nemochonk vmm kv: lane index out of range");
     }
@@ -500,7 +434,15 @@ bool VmmKvPool::ensure_lane_mapped(std::uint32_t lane, std::uint32_t target_toke
                     }
                     try {
                         vmm::set_access(va, chunk_bytes_, device_);
+                        const cudaError_t zrc =
+                            cudaMemsetAsync(reinterpret_cast<void*>(va), 0, chunk_bytes_, stream);
+                        if (zrc != cudaSuccess) {
+                            throw std::runtime_error(
+                                std::string("nemochonk vmm kv: cudaMemsetAsync failed: ") +
+                                cudaGetErrorString(zrc));
+                        }
                     } catch (...) {
+                        (void)cudaStreamSynchronize(stream);
                         (void)cuMemUnmap(va, chunk_bytes_);
                         free_handles_.push_back(handle);
                         throw;
@@ -510,6 +452,7 @@ bool VmmKvPool::ensure_lane_mapped(std::uint32_t lane, std::uint32_t target_toke
             }
         }
     } catch (...) {
+        (void)cudaStreamSynchronize(stream);
         for (auto it = added.rbegin(); it != added.rend(); ++it) {
             (void)cuMemUnmap(it->va, chunk_bytes_);
             free_handles_.push_back(it->handle);
@@ -563,13 +506,13 @@ void VmmKvPool::release_lane_locked(std::uint32_t lane) noexcept {
 
 void VmmKvPool::release_lane(std::uint32_t lane, cudaStream_t stream) noexcept {
     if (lane >= lanes_.size() || lanes_[lane].total_chunks == 0U) { return; }
-    if (stream != nullptr) { (void)cudaStreamSynchronize(stream); }
+    (void)cudaStreamSynchronize(stream);
     release_lane_locked(lane);
 }
 
 void VmmKvPool::release_all(cudaStream_t stream) noexcept {
     if (mapped_chunks_ == 0U) { return; }
-    if (stream != nullptr) { (void)cudaStreamSynchronize(stream); }
+    (void)cudaStreamSynchronize(stream);
     for (std::uint32_t lane = 0; lane < lanes_.size(); ++lane) { release_lane_locked(lane); }
 }
 

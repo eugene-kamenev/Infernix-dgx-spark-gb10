@@ -1,9 +1,12 @@
 #include "models/nemochonk/program/vmm_kv_pool.h"
 
+#include "core/cuda_vmm.h"
+
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
-#include <random>
 #include <vector>
 
 namespace {
@@ -54,6 +57,93 @@ std::uint32_t cost_2mib_fp8_dflash(std::uint32_t tokens) {
     return static_cast<std::uint32_t>(8ULL * (2ULL * kv_c + ik_c) + 16ULL * kv_c);
 }
 
+void test_gpu_vmm_lifecycle(const TextConfig& text, const DFlash2Config& dc) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::cout << "infernix_nemochonk_vmm_kv_test: GPU lifecycle skipped (no CUDA device)\n";
+        return;
+    }
+    if (cudaSetDevice(0) != cudaSuccess || !infernix::vmm::supported(0)) {
+        std::cout << "infernix_nemochonk_vmm_kv_test: GPU lifecycle skipped (no VMM support)\n";
+        return;
+    }
+
+    // Non-multiple sub-page pool: max_context=128, requested_pool=129, concurrency=3.
+    // Must fit 1 full lane (128 tok) + 1 partial lane (1 tok), and atomically reject lane 2.
+    VmmKvPool pool(0, text, dc, /*concurrency=*/3U, /*max_context=*/128U,
+                   /*requested_pool_tokens=*/129U, /*fp8_kv=*/true, /*fp8_indexer=*/true,
+                   /*include_mtp=*/false, /*include_dflash2_full=*/true);
+    const std::uint32_t total = pool.total_chunks();
+    check(total == 80U, "GPU VmmKvPool 129-token DFlash2 pool has 80 chunks (2 * 40)");
+    check(pool.free_chunks() == total && pool.mapped_chunks() == 0U, "initial freelist full");
+
+    std::vector<execution::SequenceState> states(3);
+    for (auto& st : states) { st.layers.resize(text.num_hidden_layers); }
+    pool.attach_sequence_states(states);
+    const auto df_view = pool.dflash2_full_layer_view(4);
+    check(df_view.k.data != nullptr && df_view.v.data != nullptr, "DFlash2 layer 4 VA attached");
+
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreate(&stream) == cudaSuccess, "create CUDA stream");
+
+    // Map lane 0 (128 tokens) and lane 1 (1 token); lane 2 must fail atomically without mutating state.
+    check(pool.ensure_lane_mapped(0U, 128U, stream), "map lane 0 (128 tokens)");
+    check(pool.ensure_lane_mapped(1U, 1U, stream), "map lane 1 (1 token in non-multiple pool)");
+    check(pool.free_chunks() == 0U && pool.mapped_chunks() == total, "pool fully mapped across 2 lanes");
+    check(!pool.ensure_lane_mapped(2U, 1U, stream), "lane 2 rejected atomically when pool exhausted");
+    check(pool.lane_mapped_chunks(2U) == 0U && pool.free_chunks() == 0U, "failed map mutated nothing");
+
+    // Write non-zero sentinel into lane 0's DSA K cache and DFlash2 layer 4 K plane.
+    constexpr std::size_t kProbeBytes = 4096U;
+    check(cudaMemsetAsync(states[0].layers[3].k_cache.data, 0x5A, kProbeBytes, stream) == cudaSuccess,
+          "write sentinel to lane 0 DSA K");
+    check(cudaMemsetAsync(df_view.k.data, 0xA5, kProbeBytes, stream) == cudaSuccess,
+          "write sentinel to lane 0 DFlash2 K");
+    check(cudaStreamSynchronize(stream) == cudaSuccess, "sync after sentinel writes");
+
+    // Release both lanes and verify every physical handle returns to the freelist.
+    pool.release_lane(0U, stream);
+    pool.release_lane(1U, stream);
+    check(pool.free_chunks() == total && pool.mapped_chunks() == 0U, "all chunks returned to freelist");
+
+    // Remap lane 0 and verify newly mapped/reused chunks are zeroed.
+    check(pool.ensure_lane_mapped(0U, 128U, stream), "remap lane 0");
+    std::vector<std::uint8_t> host_dsa(kProbeBytes, 0xFFU);
+    std::vector<std::uint8_t> host_df(kProbeBytes, 0xFFU);
+    check(cudaMemcpyAsync(host_dsa.data(), states[0].layers[3].k_cache.data, kProbeBytes,
+                          cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+          "readback remapped DSA K");
+    check(cudaMemcpyAsync(host_df.data(), df_view.k.data, kProbeBytes,
+                          cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+          "readback remapped DFlash2 K");
+    check(cudaStreamSynchronize(stream) == cudaSuccess, "sync readback");
+    check(std::all_of(host_dsa.begin(), host_dsa.end(), [](std::uint8_t b) { return b == 0U; }),
+          "remapped DSA K chunk is zeroed");
+    check(std::all_of(host_df.begin(), host_df.end(), [](std::uint8_t b) { return b == 0U; }),
+          "remapped DFlash2 full-attention K chunk is zeroed");
+
+    pool.release_all(stream);
+    check(pool.free_chunks() == total && pool.mapped_chunks() == 0U, "release_all empties pool");
+
+    // Default-stream (nullptr) lifecycle: map, write sentinel, release(nullptr), remap(nullptr), verify zeroed.
+    check(pool.ensure_lane_mapped(0U, 128U, nullptr), "map lane 0 on default stream");
+    check(cudaMemsetAsync(states[0].layers[3].k_cache.data, 0x3C, kProbeBytes, nullptr) == cudaSuccess,
+          "write sentinel on default stream");
+    pool.release_lane(0U, nullptr);
+    check(pool.free_chunks() == total && pool.mapped_chunks() == 0U, "release_lane(nullptr) syncs and frees");
+    check(pool.ensure_lane_mapped(0U, 128U, nullptr), "remap lane 0 on default stream");
+    std::fill(host_dsa.begin(), host_dsa.end(), 0xFFU);
+    check(cudaMemcpy(host_dsa.data(), states[0].layers[3].k_cache.data, kProbeBytes,
+                     cudaMemcpyDeviceToHost) == cudaSuccess,
+          "readback default-stream remapped DSA K");
+    check(std::all_of(host_dsa.begin(), host_dsa.end(), [](std::uint8_t b) { return b == 0U; }),
+          "default-stream remapped DSA K chunk is zeroed");
+    pool.release_all(nullptr);
+    check(pool.free_chunks() == total && pool.mapped_chunks() == 0U, "release_all(nullptr) empties pool");
+
+    (void)cudaStreamDestroy(stream);
+}
+
 } // namespace
 
 int main() {
@@ -90,72 +180,21 @@ int main() {
         check(gsmall.pool_chunks == 54U, "sub-page 2x128 MTP pool allocates 2 * 27 chunks");
         const auto gsmall_df = plan_nemochonk_vmm_kv(text, dc, 128U, 256U, k2M, true, true, false, true);
         check(gsmall_df.pool_chunks == 80U, "sub-page 2x128 DFlash2 pool allocates 2 * 40 chunks");
+
+        // Non-multiple sub-page pool (max_context=128, pool=129) must fit 1 full lane + partial 2nd lane.
+        const auto gnonmult = plan_nemochonk_vmm_kv(text, std::nullopt, 128U, 129U, k2M, true, true, true, false);
+        check(gnonmult.pool_chunks == 54U, "non-multiple 129-token MTP pool covers 1 full + 1 partial lane");
+        const auto gnonmult_df = plan_nemochonk_vmm_kv(text, dc, 128U, 129U, k2M, true, true, false, true);
+        check(gnonmult_df.pool_chunks == 80U, "non-multiple 129-token DFlash2 pool covers 1 full + 1 partial lane");
     }
 
-    // 2. 50,000 randomized property-based tests of water_fill_kv_budgets().
-    {
-        std::mt19937 rng(20261224U);
-        std::uniform_int_distribution<int> lanes_dist(1, 8);
-        std::uniform_int_distribution<int> active_dist(0, 1);
-        std::uniform_int_distribution<std::uint32_t> floor_dist(0, 524288U);
-        std::uniform_int_distribution<std::uint32_t> extra_dist(0, 1048576U);
-        std::uniform_int_distribution<std::uint32_t> pool_dist(128U, 20000U);
-        constexpr std::uint32_t kQuantum = 8192U;
-        constexpr std::uint32_t kMaxCtx  = 1048576U;
-
-        for (int trial = 0; trial < 50000; ++trial) {
-            const int n                 = lanes_dist(rng);
-            const std::uint32_t pool_c  = pool_dist(rng);
-            std::vector<KvLaneDemand> d(n);
-            std::uint64_t floor_chunks = 0;
-            for (int i = 0; i < n; ++i) {
-                d[i].active         = active_dist(rng) != 0;
-                d[i].floor_tokens   = floor_dist(rng);
-                d[i].desired_tokens = std::min<std::uint32_t>(kMaxCtx, d[i].floor_tokens + extra_dist(rng));
-                if (d[i].active && d[i].floor_tokens > 0) {
-                    const std::uint32_t rf =
-                        static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                            kMaxCtx, (std::uint64_t{d[i].floor_tokens} + kQuantum - 1ULL) / kQuantum * kQuantum));
-                    floor_chunks += cost_2mib_fp8_dflash(rf);
-                }
-            }
-            const auto res = water_fill_kv_budgets(d, pool_c, kQuantum, kMaxCtx, cost_2mib_fp8_dflash);
-            check(res.targets.size() == d.size(), "targets size matches demands");
-            if (floor_chunks > pool_c) {
-                check(!res.feasible && res.shortage_tokens > 0U, "infeasible when floors exceed pool");
-                continue;
-            }
-            check(res.feasible, "feasible when floors fit");
-            std::uint64_t used = 0;
-            for (std::size_t i = 0; i < d.size(); ++i) {
-                if (!d[i].active) {
-                    check(res.targets[i] == 0U, "inactive lane receives 0");
-                    continue;
-                }
-                const std::uint32_t rf =
-                    d[i].floor_tokens == 0
-                        ? 0U
-                        : static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                              kMaxCtx, (std::uint64_t{d[i].floor_tokens} + kQuantum - 1ULL) / kQuantum * kQuantum));
-                const std::uint32_t rd =
-                    d[i].desired_tokens == 0
-                        ? rf
-                        : static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                              kMaxCtx, std::max<std::uint64_t>(
-                                           rf, (std::uint64_t{d[i].desired_tokens} + kQuantum - 1ULL) / kQuantum * kQuantum)));
-                check(res.targets[i] >= rf, "target meets floor");
-                check(res.targets[i] <= rd, "target stays within desired");
-                check(res.targets[i] <= kMaxCtx, "target stays within max_context");
-                used += cost_2mib_fp8_dflash(res.targets[i]);
-            }
-            check(used <= pool_c, "total chunks never exceed pool");
-        }
-    }
+    // 2. Live GPU VMM pool lifecycle: map, non-multiple partial lane, atomic exhaustion, release, zero-on-remap.
+    test_gpu_vmm_lifecycle(text, dc);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " failure(s)\n";
         return 1;
     }
-    std::cout << "infernix_nemochonk_vmm_kv_test: OK (50000 fuzz trials)\n";
+    std::cout << "infernix_nemochonk_vmm_kv_test: OK\n";
     return 0;
 }
