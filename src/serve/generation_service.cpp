@@ -493,7 +493,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         infernix::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled,
                                   queue_retry_after_seconds());
-        prepared.enable_thinking = prompt.summary().starts_in_reasoning;
+        prepared.enable_thinking =
+            prompt.summary().starts_in_reasoning ||
+            (semantics.enable_thinking != false &&
+             engine_->load_summary().architecture == "NemoChonkForCausalLM");
         if (!prepared.enable_thinking) {
             request_options.execution.thinking.budget.reset();
             prepared.thinking_budget.reset();
