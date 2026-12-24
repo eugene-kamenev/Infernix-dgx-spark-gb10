@@ -141,6 +141,50 @@ dflash2_kv_cache_views(const DFlash2Config& config, std::int32_t lanes, std::uin
     return out;
 }
 
+std::size_t dflash2_sliding_kv_cache_bytes(const DFlash2Config& config, std::int32_t lanes) {
+    const std::size_t d  = config.attention.head_dim;
+    const std::size_t hk = config.attention.kv_heads;
+    std::size_t total    = 0;
+    for (std::size_t l = 0; l < config.layers; ++l) {
+        if (!config.layer_is_sliding[l]) { continue; }
+        const std::size_t cap   = layer_padded_capacity(config.window);
+        const std::size_t plane = align256(d * cap * hk * static_cast<std::size_t>(lanes) * 2U);
+        total += 2U * plane;
+    }
+    return total;
+}
+
+std::vector<CyclicKVCacheLayerView>
+dflash2_sliding_kv_cache_views(const DFlash2Config& config, std::int32_t lanes,
+                               std::uint8_t* base) {
+    const std::int32_t d  = dim(config.attention.head_dim);
+    const std::int32_t hk = dim(config.attention.kv_heads);
+    std::vector<CyclicKVCacheLayerView> out;
+    out.reserve(config.layers);
+    std::size_t offset = 0;
+    for (std::size_t l = 0; l < config.layers; ++l) {
+        CyclicKVCacheLayerView view{};
+        if (config.layer_is_sliding[l]) {
+            const std::uint32_t cap    = config.window;
+            const std::uint32_t padded = layer_padded_capacity(cap);
+            const std::size_t plane =
+                align256(static_cast<std::size_t>(d) * padded * static_cast<std::size_t>(hk) *
+                         static_cast<std::size_t>(lanes) * 2U);
+            view.k               = Tensor(base + offset, DType::BF16, {d, dim(padded), hk, lanes});
+            offset              += plane;
+            view.v               = Tensor(base + offset, DType::FP16, {d, dim(padded), hk, lanes});
+            offset              += plane;
+            view.capacity        = cap;
+            view.padded_capacity = padded;
+            view.num_kv_heads    = config.attention.kv_heads;
+            view.head_dim        = config.attention.head_dim;
+            view.lane_capacity   = lanes;
+        }
+        out.push_back(view);
+    }
+    return out;
+}
+
 DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, DeviceContext& device,
                  WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> kv_layers,
                  std::uint32_t max_context)

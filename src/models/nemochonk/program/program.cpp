@@ -18,6 +18,7 @@
 #include "models/nemochonk/execution/dflash2.h"
 #include "models/nemochonk/execution/forward.h"
 #include "models/nemochonk/execution/vision_tower.h"
+#include "models/nemochonk/program/vmm_kv_pool.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "runtime/speculative/draft_length.h"
 
@@ -284,6 +285,17 @@ float parse_env_float_nonneg(const char* name) {
     return (end != s && std::isfinite(v) && v > 0.0F) ? v : 0.0F;
 }
 
+std::size_t parse_prefix_cache_budget_bytes(bool enabled) {
+    if (!enabled) { return 0U; }
+    constexpr std::size_t kDefaultMib = 8192U;
+    const char* s                     = std::getenv("INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB");
+    if (s == nullptr || s[0] == '\0') { return kDefaultMib << 20; }
+    char* end                = nullptr;
+    const unsigned long long mib = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0') { return kDefaultMib << 20; }
+    return static_cast<std::size_t>(mib) << 20;
+}
+
 void check_cuda(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string("nemochonk program: ") + what + ": " + cudaGetErrorString(status));
@@ -316,23 +328,42 @@ public:
         max_cached_tokens     = options.fast_paths.free_cache_resume
                                     ? max_context
                                     : std::min<std::uint32_t>(max_context, fp8_kv ? 65536U : 32768U);
-        // State capacity follows the full request window; prompt activation/workspace storage
-        // follows the bounded prefill chunk. DSA still needs one max-context-by-256 score tile.
+        prefix_cache_budget_bytes_ = parse_prefix_cache_budget_bytes(options.context_cache_enabled);
+        mtp_draft_tokens = params.mtp.has_value() ? std::min<std::uint32_t>(options.mtp_draft_tokens, 7U) : 0U;
+        dflash2_draft_tokens =
+            (params.dflash2.has_value() && config.dflash2.has_value() && options.dflash2_draft_tokens > 0U)
+                ? std::min<std::uint32_t>(options.dflash2_draft_tokens,
+                                          std::min<std::uint32_t>(15U, config.dflash2->block_size - 1U))
+                : 0U;
+        ngram_draft_tokens = std::min<std::uint32_t>(options.ngram_draft_tokens, 15U);
+        ngram_min_match    = std::clamp<std::uint32_t>(options.ngram_min_match, 4U, 64U);
+        const bool allocate_mtp = (mtp_draft_tokens > 0U && params.mtp.has_value());
+        const bool use_dflash2_kv = (dflash2_draft_tokens > 0U && config.dflash2.has_value());
+        const std::uint32_t requested_kv_tokens =
+            options.kv_capacity_tokens > 0U ? options.kv_capacity_tokens : (max_context * concurrency);
+
+        // Fixed per-lane state (GDP conv/SSM, FP8 scales, indexer cached_idx) stays resident;
+        // all bulk KV planes (DSA + optional MTP + DFlash2 full-attention layers) live in one
+        // dynamic shared CUDA VMM physical pool so idle/short lanes share capacity freely.
         state_bytes = execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context),
-                                                      ssm_dtype, fp8_kv, fp8_ik);
+                                                      ssm_dtype, fp8_kv, fp8_ik,
+                                                      /*allocate_kv=*/false, allocate_mtp);
         lanes.resize(concurrency);
         h_configs.resize(concurrency);
         dflash_pooled_greedy_cal.reset();
         dflash_pooled_sampled_cal.reset_sampled();
 
-        // The states: one decode state image per lane.
-        check_cuda(cudaMalloc(&state_base, state_bytes * concurrency), "the state allocation");
+        check_cuda(cudaMalloc(&state_base, state_bytes * concurrency), "the fixed state allocation");
         states.reserve(concurrency);
         for (std::uint32_t i = 0; i < concurrency; ++i) {
             states.push_back(execution::sequence_state_view(
                 text, static_cast<std::int32_t>(max_context), state_base + state_bytes * i,
-                ssm_dtype, fp8_kv, fp8_ik));
+                ssm_dtype, fp8_kv, fp8_ik, /*allocate_kv=*/false, allocate_mtp));
         }
+        vmm_kv_pool = std::make_unique<VmmKvPool>(
+            device.device, text, config.dflash2, concurrency, max_context, requested_kv_tokens,
+            fp8_kv, fp8_ik, allocate_mtp, use_dflash2_kv);
+        vmm_kv_pool->attach_sequence_states(states);
         const std::uint32_t workspace_columns = std::min(max_context, prefill_chunk);
         std::uint64_t forward_bytes =
             forward_workspace_bytes(config, workspace_columns, max_context);
@@ -355,6 +386,9 @@ public:
                 vocab, ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
                 static_cast<std::int32_t>(spec_max_k), 1, static_cast<std::int32_t>(concurrency)));
         plan.state = state_bytes * concurrency;
+        plan.kv_pool = vmm_kv_pool->pool_bytes();
+        plan.kv_tokens = vmm_kv_pool->pool_tokens();
+        plan.kv_bytes_per_token = vmm_kv_pool->paged_bytes_per_token();
         plan.workspace = forward_bytes + sample_bytes;
         plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(vocab), static_cast<std::uint32_t>(H),
                            head_bytes);
@@ -422,14 +456,6 @@ public:
                    "the mtp_h_b allocation");
         check_cuda(cudaMalloc(&d_prefill_carry, kMaximumConcurrency * static_cast<std::size_t>(H) * 2),
                    "the prefill_carry allocation");
-        mtp_draft_tokens = params.mtp.has_value() ? std::min<std::uint32_t>(options.mtp_draft_tokens, 7U) : 0U;
-        dflash2_draft_tokens =
-            (params.dflash2.has_value() && config.dflash2.has_value() && options.dflash2_draft_tokens > 0U)
-                ? std::min<std::uint32_t>(options.dflash2_draft_tokens,
-                                          std::min<std::uint32_t>(15U, config.dflash2->block_size - 1U))
-                : 0U;
-        ngram_draft_tokens = std::min<std::uint32_t>(options.ngram_draft_tokens, 15U);
-        ngram_min_match    = std::clamp<std::uint32_t>(options.ngram_min_match, 4U, 64U);
         for (auto& g : batch_graphs) { g.shared = &batch_graph_scratch; }
         if (mtp_draft_tokens > 0 || ngram_draft_tokens > 0 || dflash2_draft_tokens > 0) {
             gdp_replay_records.resize(concurrency);
@@ -478,13 +504,21 @@ public:
                        "the spec target dummy allocation");
         }
         if (dflash2_draft_tokens > 0U) {
-            const auto& dc          = *config.dflash2;
-            const std::size_t kv_b  = execution::dflash2_kv_cache_bytes(
-                dc, static_cast<std::int32_t>(concurrency), max_context);
-            check_cuda(cudaMalloc(&dflash_kv_base, kv_b), "the DFlash2 KV cache allocation");
-            check_cuda(cudaMemsetAsync(dflash_kv_base, 0, kv_b, stream), "the DFlash2 KV zero");
-            dflash_kv_views = execution::dflash2_kv_cache_views(
-                dc, static_cast<std::int32_t>(concurrency), max_context, dflash_kv_base);
+            const auto& dc         = *config.dflash2;
+            const std::size_t kv_b = execution::dflash2_sliding_kv_cache_bytes(
+                dc, static_cast<std::int32_t>(concurrency));
+            if (kv_b > 0U) {
+                check_cuda(cudaMalloc(&dflash_kv_base, kv_b), "the DFlash2 sliding KV allocation");
+                check_cuda(cudaMemsetAsync(dflash_kv_base, 0, kv_b, stream),
+                           "the DFlash2 sliding KV zero");
+            }
+            dflash_kv_views = execution::dflash2_sliding_kv_cache_views(
+                dc, static_cast<std::int32_t>(concurrency), dflash_kv_base);
+            for (std::size_t l = 0; l < dc.layers; ++l) {
+                if (!dc.layer_is_sliding[l]) {
+                    dflash_kv_views[l] = vmm_kv_pool->dflash2_full_layer_view(l);
+                }
+            }
 
             const std::int32_t max_w = static_cast<std::int32_t>(dflash2_draft_tokens + 1U);
             const std::size_t ws_b   = execution::DFlash2::workspace_bytes(
@@ -575,6 +609,7 @@ public:
         for (auto& snap : prefix_cache) {
             if (snap.gdp_buf != nullptr) cudaFree(snap.gdp_buf);
             if (snap.tail_kv_buf != nullptr) cudaFree(snap.tail_kv_buf);
+            if (snap.dflash_sliding_buf != nullptr) cudaFree(snap.dflash_sliding_buf);
             if (snap.last_hidden_buf != nullptr) cudaFree(snap.last_hidden_buf);
         }
         prefix_cache.clear();
@@ -582,6 +617,7 @@ public:
             if (blk.device_buf != nullptr) cudaFree(blk.device_buf);
         }
         kv_blocks.clear();
+        prefix_cache_bytes_ = 0U;
         if (d_target_dummy != nullptr) cudaFree(d_target_dummy);
         if (d_spec_licensed != nullptr) cudaFree(d_spec_licensed);
         if (d_spec_accepted != nullptr) cudaFree(d_spec_accepted);
@@ -619,6 +655,10 @@ public:
         if (io != nullptr) cudaFree(io);
         if (h_masks != nullptr) cudaFreeHost(h_masks);
         if (state_base != nullptr) cudaFree(state_base);
+        if (vmm_kv_pool) {
+            vmm_kv_pool->release_all(stream);
+            vmm_kv_pool.reset();
+        }
         arena.reset();
     }
 
@@ -724,9 +764,10 @@ public:
 
     static constexpr std::size_t kMaxPrefixEntries  = 48;
     static constexpr std::uint32_t kPrefixBlockToks = 2048;
-    static constexpr std::size_t kMaxPrefixBlocks   = 256; // 524,288 deduplicated KV tokens (512K shared pool)
-    static constexpr std::uint32_t kTapStep         = 4096;
+    static constexpr std::uint32_t kKvSafetyMargin  = 64;
     std::uint32_t max_cached_tokens                 = 32768;
+    std::size_t prefix_cache_budget_bytes_          = 0;
+    std::size_t prefix_cache_bytes_                 = 0;
 
     struct PrefixKvBlock {
         bool valid                   = false;
@@ -743,15 +784,19 @@ public:
     struct PrefixSnapshot {
         std::vector<TokenId> tokens;
         std::vector<ImageTag> image_tags;
-        bool is_endpoint             = false;
-        std::uint64_t lru_tick       = 0;
+        bool is_endpoint                 = false;
+        std::uint64_t lru_tick           = 0;
         std::vector<std::uint32_t> block_ids;
-        std::uint32_t tail_len       = 0;
-        std::uint8_t* gdp_buf        = nullptr;
-        std::size_t gdp_cap          = 0;
-        std::uint8_t* tail_kv_buf    = nullptr;
-        std::size_t tail_kv_cap      = 0;
-        std::uint8_t* last_hidden_buf = nullptr;
+        std::uint32_t tail_len           = 0;
+        std::uint8_t* gdp_buf            = nullptr;
+        std::size_t gdp_cap              = 0;
+        std::uint8_t* tail_kv_buf        = nullptr;
+        std::size_t tail_kv_cap          = 0;
+        std::uint8_t* dflash_sliding_buf = nullptr;
+        std::size_t dflash_sliding_cap   = 0;
+        std::uint32_t dflash_sliding_len = 0;
+        std::uint8_t* last_hidden_buf    = nullptr;
+        std::size_t last_hidden_cap      = 0;
     };
 
     static std::vector<ImageTag> build_image_tags(const std::vector<PreparedVisionImage>& imgs) {
@@ -851,12 +896,67 @@ public:
         std::size_t dflash_bytes = 0;
         if (dflash2_draft_tokens > 0U && config.dflash2.has_value() && !dflash_kv_views.empty()) {
             const auto& dc = *config.dflash2;
-            // All layers store BF16 K + FP16 V [128, count, kv_heads] = 4 * head_dim * kv_heads bytes/token.
-            dflash_bytes = static_cast<std::size_t>(dc.layers) * static_cast<std::size_t>(count) *
+            // Only linear full-attention DFlash2 layers live in shared deduplicated prefix blocks;
+            // cyclic sliding-window layers are snapshotted per entry via copy_dflash_sliding().
+            std::size_t full_layers = 0;
+            for (std::size_t l = 0; l < dc.layers && l < dflash_kv_views.size(); ++l) {
+                if (!dc.layer_is_sliding[l]) { ++full_layers; }
+            }
+            dflash_bytes = full_layers * static_cast<std::size_t>(count) *
                            static_cast<std::size_t>(dc.attention.kv_heads) *
                            static_cast<std::size_t>(dc.attention.head_dim) * 4U;
         }
         return dsa_layers * per_layer + mtp_bytes + dflash_bytes;
+    }
+
+    std::size_t dflash_sliding_snapshot_bytes(std::uint32_t total_len) const {
+        if (total_len == 0U || dflash2_draft_tokens == 0U || !config.dflash2.has_value() ||
+            dflash_kv_views.empty()) {
+            return 0U;
+        }
+        const auto& dc    = *config.dflash2;
+        std::size_t bytes = 0U;
+        for (std::size_t l = 0; l < dc.layers && l < dflash_kv_views.size(); ++l) {
+            if (!dc.layer_is_sliding[l]) { continue; }
+            const auto& v          = dflash_kv_views[l];
+            const std::uint32_t cn = std::min<std::uint32_t>(total_len, v.capacity);
+            bytes += static_cast<std::size_t>(cn) * static_cast<std::size_t>(dc.attention.kv_heads) *
+                     static_cast<std::size_t>(dc.attention.head_dim) * 4U;
+        }
+        return bytes;
+    }
+
+    void copy_dflash_sliding(std::uint32_t lane_index, std::uint8_t* buf, std::uint32_t total_len,
+                             bool to_state) {
+        if (total_len == 0U || buf == nullptr || dflash2_draft_tokens == 0U ||
+            !config.dflash2.has_value() || dflash_kv_views.empty()) {
+            return;
+        }
+        const auto& dc       = *config.dflash2;
+        const std::size_t d  = dc.attention.head_dim;
+        const std::size_t hk = dc.attention.kv_heads;
+        std::size_t off      = 0U;
+        for (std::size_t l = 0; l < dc.layers && l < dflash_kv_views.size(); ++l) {
+            if (!dc.layer_is_sliding[l]) { continue; }
+            const auto& v                = dflash_kv_views[l];
+            const std::uint32_t cn       = std::min<std::uint32_t>(total_len, v.capacity);
+            const std::size_t head_pitch = static_cast<std::size_t>(v.padded_capacity) * d * 2U;
+            const std::size_t lane_base  = static_cast<std::size_t>(lane_index) * hk * head_pitch;
+            const std::size_t row_b      = static_cast<std::size_t>(cn) * d * 2U;
+            for (void* plane : {v.k.data, v.v.data}) {
+                auto* lane_p = static_cast<std::uint8_t*>(plane) + lane_base;
+                if (to_state) {
+                    check_cuda(cudaMemcpy2DAsync(lane_p, head_pitch, buf + off, row_b, row_b, hk,
+                                                 cudaMemcpyDeviceToDevice, stream),
+                               "prefix dflash2 sliding restore");
+                } else {
+                    check_cuda(cudaMemcpy2DAsync(buf + off, row_b, lane_p, head_pitch, row_b, hk,
+                                                 cudaMemcpyDeviceToDevice, stream),
+                               "prefix dflash2 sliding save");
+                }
+                off += row_b * hk;
+            }
+        }
     }
 
     void copy_kv_range(std::uint32_t lane_index, std::uint8_t* buf, std::uint32_t start_col,
@@ -915,41 +1015,25 @@ public:
             const std::size_t d  = dc.attention.head_dim;
             const std::size_t hk = dc.attention.kv_heads;
             for (std::size_t l = 0; l < dflash_kv_views.size(); ++l) {
+                if (dc.layer_is_sliding[l]) { continue; }
                 const auto& v                = dflash_kv_views[l];
-                const std::uint32_t s0       = dc.layer_is_sliding[l] ? (start_col % v.capacity) : start_col;
-                const std::uint32_t first_n  = dc.layer_is_sliding[l]
-                                                   ? std::min<std::uint32_t>(count, v.capacity - s0)
-                                                   : count;
-                const std::uint32_t second_n = count - first_n;
                 const std::size_t head_pitch = static_cast<std::size_t>(v.padded_capacity) * d * 2U;
                 const std::size_t lane_base  = static_cast<std::size_t>(lane_index) * hk * head_pitch;
                 const std::size_t row_b      = static_cast<std::size_t>(count) * d * 2U;
-                const std::size_t first_b    = static_cast<std::size_t>(first_n) * d * 2U;
-                const std::size_t second_b   = static_cast<std::size_t>(second_n) * d * 2U;
                 for (void* plane : {v.k.data, v.v.data}) {
                     auto* lane_p = static_cast<std::uint8_t*>(plane) + lane_base;
-                    if (to_state) {
-                        check_cuda(cudaMemcpy2DAsync(lane_p + static_cast<std::size_t>(s0) * d * 2U,
-                                                     head_pitch, buf + koff, row_b, first_b, hk,
-                                                     cudaMemcpyDeviceToDevice, stream),
-                                   "prefix dflash2 kv restore");
-                        if (second_n > 0U) {
-                            check_cuda(cudaMemcpy2DAsync(lane_p, head_pitch, buf + koff + first_b,
-                                                         row_b, second_b, hk,
-                                                         cudaMemcpyDeviceToDevice, stream),
-                                       "prefix dflash2 kv restore wrap");
-                        }
-                    } else {
-                        check_cuda(cudaMemcpy2DAsync(buf + koff, row_b,
-                                                     lane_p + static_cast<std::size_t>(s0) * d * 2U,
-                                                     head_pitch, first_b, hk,
-                                                     cudaMemcpyDeviceToDevice, stream),
-                                   "prefix dflash2 kv save");
-                        if (second_n > 0U) {
-                            check_cuda(cudaMemcpy2DAsync(buf + koff + first_b, row_b, lane_p,
-                                                         head_pitch, second_b, hk,
-                                                         cudaMemcpyDeviceToDevice, stream),
-                                       "prefix dflash2 kv save wrap");
+                    // Use per-head 1D copies instead of cudaMemcpy2DAsync: full-attention DFlash2
+                    // planes are VMM-backed with unmapped VA holes between heads beyond the
+                    // mapped frontier, and pitches reach 256 MiB at 1M context.
+                    for (std::size_t h = 0; h < hk; ++h) {
+                        auto* head_p = lane_p + h * head_pitch + static_cast<std::size_t>(start_col) * d * 2U;
+                        auto* buf_p  = buf + koff + h * row_b;
+                        if (to_state) {
+                            check_cuda(cudaMemcpyAsync(head_p, buf_p, row_b, cudaMemcpyDeviceToDevice, stream),
+                                       "prefix dflash2 full kv restore");
+                        } else {
+                            check_cuda(cudaMemcpyAsync(buf_p, head_p, row_b, cudaMemcpyDeviceToDevice, stream),
+                                       "prefix dflash2 full kv save");
                         }
                     }
                     koff += row_b * hk;
@@ -958,7 +1042,37 @@ public:
         }
     }
 
-    void release_snapshot_blocks(PrefixSnapshot& s) {
+    void free_snapshot_buffers(PrefixSnapshot& s) noexcept {
+        if (s.gdp_buf != nullptr) {
+            cudaFree(s.gdp_buf);
+            s.gdp_buf = nullptr;
+            prefix_cache_bytes_ = prefix_cache_bytes_ >= s.gdp_cap ? prefix_cache_bytes_ - s.gdp_cap : 0U;
+            s.gdp_cap = 0U;
+        }
+        if (s.tail_kv_buf != nullptr) {
+            cudaFree(s.tail_kv_buf);
+            s.tail_kv_buf = nullptr;
+            prefix_cache_bytes_ = prefix_cache_bytes_ >= s.tail_kv_cap ? prefix_cache_bytes_ - s.tail_kv_cap : 0U;
+            s.tail_kv_cap = 0U;
+        }
+        if (s.dflash_sliding_buf != nullptr) {
+            cudaFree(s.dflash_sliding_buf);
+            s.dflash_sliding_buf = nullptr;
+            prefix_cache_bytes_ =
+                prefix_cache_bytes_ >= s.dflash_sliding_cap ? prefix_cache_bytes_ - s.dflash_sliding_cap : 0U;
+            s.dflash_sliding_cap = 0U;
+        }
+        s.dflash_sliding_len = 0U;
+        if (s.last_hidden_buf != nullptr) {
+            cudaFree(s.last_hidden_buf);
+            s.last_hidden_buf = nullptr;
+            prefix_cache_bytes_ =
+                prefix_cache_bytes_ >= s.last_hidden_cap ? prefix_cache_bytes_ - s.last_hidden_cap : 0U;
+            s.last_hidden_cap = 0U;
+        }
+    }
+
+    void release_snapshot_blocks(PrefixSnapshot& s) noexcept {
         for (std::uint32_t bid : s.block_ids) {
             if (bid < kv_blocks.size() && kv_blocks[bid].ref_count > 0) {
                 kv_blocks[bid].ref_count -= 1;
@@ -968,82 +1082,136 @@ public:
         s.tail_len = 0;
     }
 
-    void evict_snapshot_index(std::size_t snap_idx) {
+    void free_block_buffer(PrefixKvBlock& b) noexcept {
+        if (b.device_buf != nullptr) {
+            cudaFree(b.device_buf);
+            b.device_buf = nullptr;
+            prefix_cache_bytes_ =
+                prefix_cache_bytes_ >= b.device_cap ? prefix_cache_bytes_ - b.device_cap : 0U;
+            b.device_cap = 0U;
+        }
+        b.valid = false;
+        b.tokens.clear();
+        b.key_hash    = 0;
+        b.prev_hash   = 0;
+        b.block_index = 0;
+        b.lru_tick    = 0;
+    }
+
+    void free_unused_kv_blocks_until(std::size_t extra_bytes, bool& synced) noexcept {
+        while (prefix_cache_bytes_ + extra_bytes > prefix_cache_budget_bytes_) {
+            std::size_t oldest_blk    = kv_blocks.size();
+            std::uint64_t oldest_tick = UINT64_MAX;
+            for (std::size_t i = 0; i < kv_blocks.size(); ++i) {
+                if (kv_blocks[i].valid && kv_blocks[i].ref_count == 0U &&
+                    kv_blocks[i].device_buf != nullptr && kv_blocks[i].lru_tick < oldest_tick) {
+                    oldest_tick = kv_blocks[i].lru_tick;
+                    oldest_blk  = i;
+                }
+            }
+            if (oldest_blk >= kv_blocks.size()) { break; }
+            if (!synced) {
+                (void)cudaStreamSynchronize(stream);
+                synced = true;
+            }
+            free_block_buffer(kv_blocks[oldest_blk]);
+            prefix_stats_.evicted_blocks += 1;
+        }
+    }
+
+    void evict_snapshot_index(std::size_t snap_idx, bool free_buffers = false) noexcept {
         if (snap_idx >= prefix_cache.size()) return;
         release_snapshot_blocks(prefix_cache[snap_idx]);
+        if (free_buffers) {
+            (void)cudaStreamSynchronize(stream);
+            free_snapshot_buffers(prefix_cache[snap_idx]);
+            bool synced = true;
+            for (auto& b : kv_blocks) {
+                if (b.valid && b.ref_count == 0U && b.device_buf != nullptr) {
+                    free_block_buffer(b);
+                    prefix_stats_.evicted_blocks += 1;
+                }
+            }
+            (void)synced;
+        }
         prefix_cache[snap_idx].tokens.clear();
         prefix_cache[snap_idx].image_tags.clear();
-        prefix_cache[snap_idx].lru_tick = 0;
+        prefix_cache[snap_idx].is_endpoint = false;
+        prefix_cache[snap_idx].lru_tick    = 0;
         ++prefix_cache_epoch_;
     }
 
-    std::uint32_t acquire_kv_block(std::uint32_t lane_index, std::uint32_t block_index,
-                                   std::uint64_t key_hash, std::uint64_t prev_hash,
-                                   const TokenId* block_toks) {
-        // 1. Content-addressed dedup hit across all cached prefixes & taps.
-        for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
-            auto& b = kv_blocks[i];
-            if (b.valid && b.block_index == block_index && b.key_hash == key_hash &&
-                b.prev_hash == prev_hash && b.tokens.size() == kPrefixBlockToks &&
-                std::equal(b.tokens.begin(), b.tokens.end(), block_toks)) {
-                b.ref_count += 1;
-                b.lru_tick = ++prefix_lru_clock;
-                prefix_stats_.blocks_reattached += 1;
-                return i;
-            }
-        }
-        // 2. Reuse a zero-refcount LRU block slot if available or at pool cap.
-        std::uint32_t slot = UINT32_MAX;
-        std::uint64_t best_lru = UINT64_MAX;
-        for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
-            if (!kv_blocks[i].valid || kv_blocks[i].ref_count == 0) {
-                if (kv_blocks[i].lru_tick < best_lru) {
-                    best_lru = kv_blocks[i].lru_tick;
-                    slot     = i;
-                }
-            }
-        }
-        if (slot == UINT32_MAX && kv_blocks.size() < kMaxPrefixBlocks) {
-            slot = static_cast<std::uint32_t>(kv_blocks.size());
-            kv_blocks.emplace_back();
-        }
-        // 3. If every block is referenced and we are at cap, evict oldest snapshot(s) to free blocks.
-        while (slot == UINT32_MAX && !prefix_cache.empty()) {
-            std::size_t oldest_idx = 0;
+    bool ensure_prefix_budget_for(std::size_t extra_bytes, std::size_t skip_snap_idx) noexcept {
+        if (extra_bytes > prefix_cache_budget_bytes_) { return false; }
+        bool synced = false;
+        free_unused_kv_blocks_until(extra_bytes, synced);
+        while (prefix_cache_bytes_ + extra_bytes > prefix_cache_budget_bytes_) {
+            std::size_t oldest_idx    = prefix_cache.size();
             std::uint64_t oldest_tick = UINT64_MAX;
             for (std::size_t i = 0; i < prefix_cache.size(); ++i) {
-                if (!prefix_cache[i].tokens.empty() && prefix_cache[i].lru_tick < oldest_tick) {
+                if (i == skip_snap_idx || prefix_cache[i].tokens.empty()) { continue; }
+                if (prefix_cache[i].lru_tick < oldest_tick) {
                     oldest_tick = prefix_cache[i].lru_tick;
                     oldest_idx  = i;
                 }
             }
-            if (oldest_tick == UINT64_MAX) break;
-            evict_snapshot_index(oldest_idx);
-            for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
-                if (kv_blocks[i].ref_count == 0 && kv_blocks[i].lru_tick < best_lru) {
-                    best_lru = kv_blocks[i].lru_tick;
-                    slot     = i;
-                }
+            if (oldest_idx >= prefix_cache.size()) { break; }
+            if (!synced) {
+                (void)cudaStreamSynchronize(stream);
+                synced = true;
+            }
+            release_snapshot_blocks(prefix_cache[oldest_idx]);
+            free_snapshot_buffers(prefix_cache[oldest_idx]);
+            prefix_cache[oldest_idx].tokens.clear();
+            prefix_cache[oldest_idx].image_tags.clear();
+            prefix_cache[oldest_idx].is_endpoint = false;
+            prefix_cache[oldest_idx].lru_tick    = 0;
+            ++prefix_cache_epoch_;
+            free_unused_kv_blocks_until(extra_bytes, synced);
+        }
+        return prefix_cache_bytes_ + extra_bytes <= prefix_cache_budget_bytes_;
+    }
+
+    std::uint32_t find_kv_block(std::uint32_t block_index, std::uint64_t key_hash,
+                                std::uint64_t prev_hash, const TokenId* block_toks) const noexcept {
+        for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
+            const auto& b = kv_blocks[i];
+            if (b.valid && b.block_index == block_index && b.key_hash == key_hash &&
+                b.prev_hash == prev_hash && b.tokens.size() == kPrefixBlockToks &&
+                std::equal(b.tokens.begin(), b.tokens.end(), block_toks)) {
+                return i;
             }
         }
-        if (slot == UINT32_MAX) return UINT32_MAX;
+        return UINT32_MAX;
+    }
 
-        auto& b = kv_blocks[slot];
-        if (b.valid) { prefix_stats_.evicted_blocks += 1; }
-        const std::uint32_t start_col = block_index * kPrefixBlockToks;
-        const std::size_t need = kv_range_bytes(start_col, kPrefixBlockToks);
-        if (need > b.device_cap) {
-            if (b.device_buf != nullptr) cudaFree(b.device_buf);
-            b.device_buf = nullptr;
-            check_cuda(cudaMalloc(&b.device_buf, need), "prefix kv block alloc");
-            b.device_cap = need;
+    std::uint32_t allocate_kv_block_slot(std::uint32_t lane_index, std::uint32_t block_index,
+                                         std::uint64_t key_hash, std::uint64_t prev_hash,
+                                         const TokenId* block_toks) {
+        std::uint32_t slot = UINT32_MAX;
+        for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
+            if (!kv_blocks[i].valid && kv_blocks[i].ref_count == 0U &&
+                kv_blocks[i].device_buf == nullptr) {
+                slot = i;
+                break;
+            }
         }
+        if (slot == UINT32_MAX) {
+            slot = static_cast<std::uint32_t>(kv_blocks.size());
+            kv_blocks.emplace_back();
+        }
+        auto& b                       = kv_blocks[slot];
+        const std::uint32_t start_col = block_index * kPrefixBlockToks;
+        const std::size_t need        = kv_range_bytes(start_col, kPrefixBlockToks);
+        check_cuda(cudaMalloc(&b.device_buf, need), "prefix kv block alloc");
+        b.device_cap = need;
+        prefix_cache_bytes_ += need;
         copy_kv_range(lane_index, b.device_buf, start_col, kPrefixBlockToks, /*to_state=*/false);
         b.valid       = true;
         b.key_hash    = key_hash;
         b.prev_hash   = prev_hash;
         b.block_index = block_index;
-        b.ref_count   = 1;
+        b.ref_count   = 1U;
         b.lru_tick    = ++prefix_lru_clock;
         b.tokens.assign(block_toks, block_toks + kPrefixBlockToks);
         prefix_stats_.blocks_inserted += 1;
@@ -1052,7 +1220,7 @@ public:
 
     void save_prefix_snapshot(std::uint32_t lane_index, const std::vector<TokenId>& toks,
                               const std::uint8_t* last_h_ptr, bool is_endpoint) {
-        if (!options.context_cache_enabled) return;
+        if (!options.context_cache_enabled || prefix_cache_budget_bytes_ == 0U) return;
         if (lanes[lane_index].options && !lanes[lane_index].options->allow_prefix_reuse) return;
         const std::uint32_t len = static_cast<std::uint32_t>(toks.size());
         if (len == 0 || len > max_cached_tokens || last_h_ptr == nullptr) return;
@@ -1062,7 +1230,7 @@ public:
         // Reuse existing exact-match slot if present (zero KV copy!).
         for (auto& s : prefix_cache) {
             if (s.tokens == toks && s.image_tags == prefix_tags) {
-                s.lru_tick = ++prefix_lru_clock;
+                s.lru_tick    = ++prefix_lru_clock;
                 s.is_endpoint = s.is_endpoint || is_endpoint;
                 for (std::uint32_t bid : s.block_ids) {
                     if (bid < kv_blocks.size()) kv_blocks[bid].lru_tick = s.lru_tick;
@@ -1070,94 +1238,159 @@ public:
                 return;
             }
         }
-        PrefixSnapshot* target = nullptr;
-        for (auto& s : prefix_cache) {
-            if (s.tokens.empty()) {
-                target = &s;
-                break;
-            }
-        }
-        if (target == nullptr) {
-            if (prefix_cache.size() >= kMaxPrefixEntries) {
-                auto oldest = std::min_element(
-                    prefix_cache.begin(), prefix_cache.end(),
-                    [](const PrefixSnapshot& a, const PrefixSnapshot& b) {
-                        return a.lru_tick < b.lru_tick;
-                    });
-                release_snapshot_blocks(*oldest);
-                target = &(*oldest);
-            } else {
-                prefix_cache.emplace_back();
-                target = &prefix_cache.back();
-            }
-        }
 
+        // Compute block hashes and pin any already-cached blocks before checking budget / evicting.
         const std::uint32_t num_blocks = len / kPrefixBlockToks;
         const std::uint32_t tail_len   = len % kPrefixBlockToks;
-        std::vector<std::uint32_t> new_blocks;
-        new_blocks.reserve(num_blocks);
-        std::uint64_t rolling_hash = 0xCBF29CE484222325ULL;
+        struct BlockPlan {
+            std::uint32_t existing = UINT32_MAX;
+            std::uint64_t key_hash = 0;
+            std::uint64_t prev_h   = 0;
+            std::size_t bytes      = 0;
+        };
+        std::vector<BlockPlan> block_plans(num_blocks);
+        std::vector<std::uint32_t> pinned_hits;
+        std::size_t new_block_bytes = 0U;
+        std::uint64_t rolling_hash  = 0xCBF29CE484222325ULL;
         for (std::uint32_t b = 0; b < num_blocks; ++b) {
             const std::uint64_t prev_h = rolling_hash;
             rolling_hash = hash_block_step(prev_h, b, toks.data() + b * kPrefixBlockToks,
                                            kPrefixBlockToks, prefix_tags);
-            const std::uint32_t bid = acquire_kv_block(
-                lane_index, b, rolling_hash, prev_h, toks.data() + b * kPrefixBlockToks);
-            if (bid == UINT32_MAX) {
-                for (std::uint32_t got : new_blocks) {
-                    if (got < kv_blocks.size() && kv_blocks[got].ref_count > 0) {
-                        kv_blocks[got].ref_count -= 1;
-                    }
-                }
-                return;
+            const std::uint32_t hit =
+                find_kv_block(b, rolling_hash, prev_h, toks.data() + b * kPrefixBlockToks);
+            block_plans[b] = BlockPlan{hit, rolling_hash, prev_h,
+                                       kv_range_bytes(b * kPrefixBlockToks, kPrefixBlockToks)};
+            if (hit != UINT32_MAX) {
+                kv_blocks[hit].ref_count += 1U;
+                pinned_hits.push_back(hit);
+            } else {
+                new_block_bytes += block_plans[b].bytes;
             }
-            new_blocks.push_back(bid);
         }
-
-        target->tokens      = toks;
-        target->image_tags  = prefix_tags;
-        target->is_endpoint = is_endpoint;
-        target->lru_tick    = ++prefix_lru_clock;
-        target->block_ids   = std::move(new_blocks);
-        target->tail_len    = tail_len;
+        const auto unpin_hits = [&]() {
+            for (std::uint32_t bid : pinned_hits) {
+                if (bid < kv_blocks.size() && kv_blocks[bid].ref_count > 0U) {
+                    kv_blocks[bid].ref_count -= 1U;
+                }
+            }
+            pinned_hits.clear();
+        };
 
         const std::size_t gb = gdp_snapshot_bytes();
         const std::size_t tb = kv_range_bytes(num_blocks * kPrefixBlockToks, tail_len);
-        const std::size_t hb = static_cast<std::size_t>(H) * 2;
-        if (gb > target->gdp_cap) {
-            if (target->gdp_buf != nullptr) cudaFree(target->gdp_buf);
-            target->gdp_buf = nullptr;
-            check_cuda(cudaMalloc(&target->gdp_buf, gb), "prefix gdp alloc");
-            target->gdp_cap = gb;
-        }
-        if (tb > target->tail_kv_cap) {
-            if (target->tail_kv_buf != nullptr) cudaFree(target->tail_kv_buf);
-            target->tail_kv_buf = nullptr;
-            check_cuda(cudaMalloc(&target->tail_kv_buf, tb), "prefix tail kv alloc");
-            target->tail_kv_cap = tb;
-        }
-        if (target->last_hidden_buf == nullptr) {
-            check_cuda(cudaMalloc(&target->last_hidden_buf, hb), "prefix hidden alloc");
+        const std::size_t sb = dflash_sliding_snapshot_bytes(len);
+        const std::size_t hb = static_cast<std::size_t>(H) * 2U;
+        const std::size_t snap_bytes = new_block_bytes + gb + tb + sb + hb;
+        if (snap_bytes > prefix_cache_budget_bytes_) {
+            unpin_hits();
+            return;
         }
 
-        auto& st = states[lane_index];
-        std::size_t goff = 0;
+        // Find a free slot or recycle the oldest slot if at kMaxPrefixEntries.
+        std::size_t target_idx = prefix_cache.size();
+        for (std::size_t i = 0; i < prefix_cache.size(); ++i) {
+            if (prefix_cache[i].tokens.empty()) {
+                target_idx = i;
+                break;
+            }
+        }
+        if (target_idx == prefix_cache.size()) {
+            if (prefix_cache.size() >= kMaxPrefixEntries) {
+                std::size_t oldest_idx    = 0U;
+                std::uint64_t oldest_tick = UINT64_MAX;
+                for (std::size_t i = 0; i < prefix_cache.size(); ++i) {
+                    if (prefix_cache[i].lru_tick < oldest_tick) {
+                        oldest_tick = prefix_cache[i].lru_tick;
+                        oldest_idx  = i;
+                    }
+                }
+                target_idx = oldest_idx;
+            } else {
+                prefix_cache.emplace_back();
+                target_idx = prefix_cache.size() - 1U;
+            }
+        }
+
+        if (!ensure_prefix_budget_for(snap_bytes, target_idx)) {
+            unpin_hits();
+            return;
+        }
+
+        PrefixSnapshot& target = prefix_cache[target_idx];
+        if (!target.tokens.empty() || target.gdp_buf != nullptr || target.tail_kv_buf != nullptr ||
+            target.dflash_sliding_buf != nullptr || target.last_hidden_buf != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            release_snapshot_blocks(target);
+            free_snapshot_buffers(target);
+            target.tokens.clear();
+            target.image_tags.clear();
+        }
+
+        std::vector<std::uint32_t> new_blocks;
+        new_blocks.reserve(num_blocks);
+        for (std::uint32_t b = 0; b < num_blocks; ++b) {
+            const auto& bp = block_plans[b];
+            if (bp.existing != UINT32_MAX) {
+                kv_blocks[bp.existing].lru_tick = ++prefix_lru_clock;
+                prefix_stats_.blocks_reattached += 1;
+                new_blocks.push_back(bp.existing);
+            } else {
+                const std::uint32_t bid = allocate_kv_block_slot(
+                    lane_index, b, bp.key_hash, bp.prev_h, toks.data() + b * kPrefixBlockToks);
+                new_blocks.push_back(bid);
+            }
+        }
+        // Ownership of pinned hits transferred to new_blocks.
+        pinned_hits.clear();
+
+        if (gb > 0U) {
+            check_cuda(cudaMalloc(&target.gdp_buf, gb), "prefix gdp alloc");
+            target.gdp_cap = gb;
+            prefix_cache_bytes_ += gb;
+        }
+        if (tb > 0U) {
+            check_cuda(cudaMalloc(&target.tail_kv_buf, tb), "prefix tail kv alloc");
+            target.tail_kv_cap = tb;
+            prefix_cache_bytes_ += tb;
+        }
+        if (sb > 0U) {
+            check_cuda(cudaMalloc(&target.dflash_sliding_buf, sb), "prefix dflash sliding alloc");
+            target.dflash_sliding_cap = sb;
+            prefix_cache_bytes_ += sb;
+        }
+        check_cuda(cudaMalloc(&target.last_hidden_buf, hb), "prefix hidden alloc");
+        target.last_hidden_cap = hb;
+        prefix_cache_bytes_ += hb;
+
+        target.tokens             = toks;
+        target.image_tags         = prefix_tags;
+        target.is_endpoint        = is_endpoint;
+        target.lru_tick           = ++prefix_lru_clock;
+        target.block_ids          = std::move(new_blocks);
+        target.tail_len           = tail_len;
+        target.dflash_sliding_len = sb > 0U ? len : 0U;
+
+        auto& st         = states[lane_index];
+        std::size_t goff = 0U;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
             if (text.layer_types[l] != MixerKind::Gdp) continue;
             auto& ls = st.layers[l];
             for (const Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
                 const std::size_t b = t->bytes();
-                check_cuda(cudaMemcpyAsync(target->gdp_buf + goff, t->data, b,
+                check_cuda(cudaMemcpyAsync(target.gdp_buf + goff, t->data, b,
                                            cudaMemcpyDeviceToDevice, stream),
                            "prefix gdp save");
                 goff += b;
             }
         }
-        if (tail_len > 0) {
-            copy_kv_range(lane_index, target->tail_kv_buf, num_blocks * kPrefixBlockToks, tail_len,
+        if (tail_len > 0U) {
+            copy_kv_range(lane_index, target.tail_kv_buf, num_blocks * kPrefixBlockToks, tail_len,
                           /*to_state=*/false);
         }
-        check_cuda(cudaMemcpyAsync(target->last_hidden_buf, last_h_ptr, hb,
+        if (sb > 0U) {
+            copy_dflash_sliding(lane_index, target.dflash_sliding_buf, len, /*to_state=*/false);
+        }
+        check_cuda(cudaMemcpyAsync(target.last_hidden_buf, last_h_ptr, hb,
                                    cudaMemcpyDeviceToDevice, stream),
                    "prefix hidden save");
         if (is_endpoint) {
@@ -1168,8 +1401,11 @@ public:
         ++prefix_cache_epoch_;
     }
 
-    void restore_prefix_snapshot(std::uint32_t lane_index, PrefixSnapshot& snap) {
+    bool restore_prefix_snapshot(std::uint32_t lane_index, PrefixSnapshot& snap) {
         const std::uint32_t len = static_cast<std::uint32_t>(snap.tokens.size());
+        if (vmm_kv_pool && !vmm_kv_pool->ensure_lane_mapped(lane_index, kv_target_for_span(len))) {
+            return false;
+        }
         snap.lru_tick           = ++prefix_lru_clock;
         auto& st                = states[lane_index];
         std::size_t goff        = 0;
@@ -1196,12 +1432,17 @@ public:
                           static_cast<std::uint32_t>(snap.block_ids.size()) * kPrefixBlockToks,
                           snap.tail_len, /*to_state=*/true);
         }
+        if (snap.dflash_sliding_buf != nullptr && snap.dflash_sliding_len > 0U) {
+            copy_dflash_sliding(lane_index, snap.dflash_sliding_buf, snap.dflash_sliding_len,
+                                /*to_state=*/true);
+        }
         st.position     = static_cast<std::int32_t>(len);
         st.mtp_position = len > 0 ? static_cast<std::int32_t>(len - 1) : 0;
         st.invalidate_indexer_cache();
         lanes[lane_index].saved_prefix_hidden = snap.last_hidden_buf;
         prefix_stats_.snapshot_hits += 1;
         prefix_stats_.reused_tokens += len;
+        return true;
     }
 
     struct Lane {
@@ -1421,6 +1662,7 @@ public:
     std::uint64_t graph_lru_clock = 0;
     std::size_t state_bytes = 0;
     std::uint8_t* state_base = nullptr;
+    std::unique_ptr<VmmKvPool> vmm_kv_pool;
     std::vector<execution::SequenceState> states;
     std::vector<std::unique_ptr<execution::DecodeGraph>> decode_graphs;
     std::unique_ptr<DeviceArena> arena;
@@ -1474,6 +1716,17 @@ public:
     execution::SequenceState& state_for(std::uint32_t idx) { return states[idx]; }
     std::uint32_t lane_index_of(const Lane& lane) const {
         return static_cast<std::uint32_t>(&lane - lanes.data());
+    }
+    std::uint32_t kv_target_for_span(std::uint32_t end_pos) const noexcept {
+        const std::uint64_t want = static_cast<std::uint64_t>(end_pos) + kKvSafetyMargin;
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(want, max_context));
+    }
+    bool ensure_lane_kv(std::uint32_t lane_idx, std::uint32_t target_tokens) {
+        if (!vmm_kv_pool) { return true; }
+        return vmm_kv_pool->ensure_lane_mapped(lane_idx, target_tokens);
+    }
+    void release_lane_kv(std::uint32_t lane_idx) noexcept {
+        if (vmm_kv_pool) { vmm_kv_pool->release_lane(lane_idx, stream); }
     }
     DType logit_dtype() const noexcept { return text.head_fp32 ? DType::FP32 : DType::BF16; }
     Tensor logits_tensor(std::uint32_t lane) {
@@ -2098,7 +2351,7 @@ public:
             const std::uint32_t slen = static_cast<std::uint32_t>(s.tokens.size());
             if (slen == 0 || slen <= best_len) continue;
             if (allow_exact ? (slen > req.size()) : (slen >= req.size())) continue;
-            if (!options.fast_paths.free_cache_resume && (slen % kTapStep) != 0 && !s.is_endpoint) {
+            if (!options.fast_paths.free_cache_resume && (slen % kPrefixBlockToks) != 0 && !s.is_endpoint) {
                 continue;
             }
             if (tags_cut_mid_image(req_tags, slen)) continue;
@@ -2127,8 +2380,35 @@ public:
         if (lane_id.value >= lanes.size() || lanes[lane_id.value].bound) {
             throw std::logic_error("nemochonk: the binding's lane is not free");
         }
-        const BasePlanImpl& b = *base.impl_;
+        const BasePlanImpl& b     = *base.impl_;
         const ResumeStateImpl* rs = ContractAccess::resume(resume);
+        // Defensive sweep: ensure an unbound lane holds no leaked VMM chunks.
+        release_lane_kv(lane_id.value);
+        const std::uint32_t first_chunk =
+            std::min<std::uint32_t>(prefill_chunk, static_cast<std::uint32_t>(b.tokens.size()));
+        const std::uint32_t initial_target =
+            kv_target_for_span(source.reused_tokens > 0U ? source.reused_tokens : first_chunk);
+        if (vmm_kv_pool) {
+            const std::uint32_t need =
+                vmm_kv_pool->additional_chunks_needed(lane_id.value, initial_target);
+            const std::uint32_t avail = vmm_kv_pool->free_chunks();
+            if (need > avail) {
+                BindingReservation out;
+                out.reserved               = false;
+                out.source_valid           = true;
+                out.capacity_possible      = true;
+                out.shortage.main_kv_pages = need - avail;
+                return out;
+            }
+            if (!ensure_lane_kv(lane_id.value, initial_target)) {
+                BindingReservation out;
+                out.reserved               = false;
+                out.source_valid           = true;
+                out.capacity_possible      = true;
+                out.shortage.main_kv_pages = std::max<std::uint32_t>(1U, need - avail);
+                return out;
+            }
+        }
         Lane& lane = lanes[lane_id.value];
         free_lane_vision(lane);
         const std::uint64_t next_epoch = lane.epoch + 1;
@@ -2151,8 +2431,7 @@ public:
                     s.tokens.size() <= lane.history_tokens.size() &&
                     std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin()) &&
                     tags_match_prefix(s.image_tags, lane.image_tags, source.reused_tokens)) {
-                    restore_prefix_snapshot(lane_id.value, s);
-                    restored = true;
+                    restored = restore_prefix_snapshot(lane_id.value, s);
                     break;
                 }
             }
@@ -2160,6 +2439,16 @@ public:
         if (!restored) {
             lane.reused_tokens = 0;
             lane.reuse_path    = PrefixReusePath::Root;
+            if (!ensure_lane_kv(lane_id.value, kv_target_for_span(first_chunk))) {
+                release_lane_kv(lane_id.value);
+                lane.bound = false;
+                BindingReservation out;
+                out.reserved               = false;
+                out.source_valid           = true;
+                out.capacity_possible      = true;
+                out.shortage.main_kv_pages = 1U;
+                return out;
+            }
             zero_gdp_state(lane_id.value);
         }
         check_cuda(cudaMemsetAsync(counts + static_cast<std::size_t>(lane_id.value) * vocab, 0,
@@ -2277,6 +2566,7 @@ public:
                 save_prefix_snapshot(pausing_lane, rs->tokens, h_ptr, false);
             }
             free_lane_vision(lane);
+            release_lane_kv(pausing_lane);
             lane.bound        = false;
             lane.decode_ready = false;
             lane.replaying    = false;
@@ -2304,6 +2594,7 @@ public:
     bool context_blocks(SequenceHandle) const noexcept { return false; }
 
     runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units) {
+        std::array<std::uint32_t, kMaximumConcurrency> lane_targets{};
         for (const ExecutionUnit& u : units) {
             const std::uint32_t ln = ContractAccess::lane(u.sequence);
             if (ContractAccess::owner(u.sequence) != this || ln >= lanes.size() || !lanes[ln].bound ||
@@ -2313,7 +2604,58 @@ public:
                 out.shortage = runtime::ContextResourceUsage{};
                 return out;
             }
-            if (u.kind == ExecutionUnitKind::Decode) { lanes[ln].step_budget = u.tokens; }
+            const Lane& lane = lanes[ln];
+            const auto& st   = states[ln];
+            std::uint32_t end_pos = 0U;
+            if (u.kind == ExecutionUnitKind::Prefill) {
+                const auto n = static_cast<std::uint32_t>(lane.prompt.size());
+                const std::uint32_t rem = n > lane.prefill_cursor ? n - lane.prefill_cursor : 0U;
+                end_pos = lane.prefill_cursor + std::min<std::uint32_t>(prefill_chunk, rem);
+            } else if (u.kind == ExecutionUnitKind::Replay) {
+                const std::uint32_t rem =
+                    lane.replay_target > lane.replay_cursor ? lane.replay_target - lane.replay_cursor : 0U;
+                end_pos = lane.replay_cursor + std::min<std::uint32_t>(prefill_chunk, rem);
+            } else if (u.kind == ExecutionUnitKind::Control) {
+                const std::uint32_t cur =
+                    static_cast<std::uint32_t>(std::max<std::int32_t>(0, std::max(lane.pos, st.position)));
+                end_pos = cur + u.tokens;
+            } else if (u.kind == ExecutionUnitKind::Decode) {
+                // UnitKind::Decode carries the full remaining output budget in `u.tokens`; one
+                // verify round consumes at most 32 positions (plus safety margin).
+                const std::uint32_t cur =
+                    static_cast<std::uint32_t>(std::max<std::int32_t>(0, std::max(lane.pos, st.position)));
+                end_pos = cur + 32U;
+            }
+            const std::uint32_t target = kv_target_for_span(end_pos);
+            lane_targets[ln]           = std::max(lane_targets[ln], target);
+        }
+        if (vmm_kv_pool) {
+            std::uint32_t total_need = 0U;
+            for (std::uint32_t ln = 0; ln < lanes.size(); ++ln) {
+                if (lane_targets[ln] > 0U) {
+                    total_need += vmm_kv_pool->additional_chunks_needed(ln, lane_targets[ln]);
+                }
+            }
+            const std::uint32_t avail = vmm_kv_pool->free_chunks();
+            if (total_need > avail) {
+                runtime::ResourceReservation out;
+                out.reserved               = false;
+                out.shortage.main_kv_pages = total_need - avail;
+                return out;
+            }
+            for (std::uint32_t ln = 0; ln < lanes.size(); ++ln) {
+                if (lane_targets[ln] > 0U && !ensure_lane_kv(ln, lane_targets[ln])) {
+                    runtime::ResourceReservation out;
+                    out.reserved               = false;
+                    out.shortage.main_kv_pages = std::max<std::uint32_t>(1U, total_need - avail);
+                    return out;
+                }
+            }
+        }
+        for (const ExecutionUnit& u : units) {
+            if (u.kind == ExecutionUnitKind::Decode) {
+                lanes[ContractAccess::lane(u.sequence)].step_budget = u.tokens;
+            }
         }
         runtime::ResourceReservation out;
         out.reserved = true;
@@ -2526,6 +2868,9 @@ public:
             }
         }
         const bool is_final = (begin + count >= n);
+        if (!ensure_lane_kv(idx, kv_target_for_span(begin + count))) {
+            throw std::runtime_error("nemochonk prefill: VMM KV pool exhausted");
+        }
         encode_chunk_vision_images(lane, begin, count);
         {
             auto scope = arena->scope();
@@ -2591,10 +2936,10 @@ public:
             progress.processed_prompt_tokens = count;
             const std::uint8_t* last_col = static_cast<const std::uint8_t*>(hidden_part.data) +
                                            static_cast<std::size_t>(count - 1) * H * 2;
-            // Save prefix tap snapshot at prompt end (<= max_cached_tokens), structural tap, or tap boundary.
+            // Save prefix snapshot at prompt end or structural tap boundaries (avoid mid-prefill
+            // periodic taps that churn kMaxPrefixEntries and evict live conversations).
             if (lane.options && lane.options->allow_prefix_reuse &&
-                next_pos <= max_cached_tokens &&
-                (is_final || is_structural_tap || (next_pos % kTapStep) == 0)) {
+                next_pos <= max_cached_tokens && (is_final || is_structural_tap)) {
                 std::vector<TokenId> prefix_toks(lane.prompt.begin(),
                                                  lane.prompt.begin() + next_pos);
                 save_prefix_snapshot(idx, prefix_toks, last_col, is_structural_tap);
@@ -5160,6 +5505,15 @@ public:
         batch_stride = 1;
         batch_failures.fill(runtime::PendingRowFailure::None);
         const auto active_seq = sequences.first(rows);
+        for (std::size_t i = 0; i < rows; ++i) {
+            Lane& lane              = lane_for(active_seq[i]);
+            const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(active_seq[i]));
+            const std::int32_t cur  = std::max<std::int32_t>(0, std::max(lane.pos, states[idx].position));
+            // Derive demand strictly from live position (never ratchet off mapped_tokens).
+            if (!ensure_lane_kv(idx, kv_target_for_span(static_cast<std::uint32_t>(cur)))) {
+                throw std::runtime_error("nemochonk decode: VMM KV pool exhausted");
+            }
+        }
         if (!run_ngram_round(active_seq, masks) && !run_dflash2_batch(active_seq, masks) &&
             !run_mtp_batch(active_seq, masks)) {
             if (rows > 1 && !options.fast_paths.batched_decode) {
@@ -5220,6 +5574,9 @@ public:
                 const std::int32_t p0  = st.position;
                 const std::int32_t cnt = static_cast<std::int32_t>(
                     std::min<std::uint32_t>(static_cast<std::uint32_t>(max_chunk), row_stride - off));
+                if (!ensure_lane_kv(idx, kv_target_for_span(static_cast<std::uint32_t>(p0 + cnt)))) {
+                    throw std::runtime_error("nemochonk append_forced: VMM KV pool exhausted");
+                }
                 auto scope   = arena->scope();
                 Tensor ids_t = arena->alloc(DType::I32, {cnt});
                 Tensor hid_t = arena->alloc(DType::BF16, {H, cnt});
@@ -5284,11 +5641,15 @@ public:
             const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(batch_rows[i]));
             if (d.cancelled) {
                 row.disposition = runtime::CommitDisposition::CancelledReleased;
+                free_lane_vision(lane);
+                release_lane_kv(idx);
                 lane.bound = false;
                 continue;
             }
             if (d.failed) {
                 row.disposition = runtime::CommitDisposition::FailedReleased;
+                free_lane_vision(lane);
+                release_lane_kv(idx);
                 lane.bound = false;
                 continue;
             }
@@ -5427,6 +5788,7 @@ public:
                 }
             }
             free_lane_vision(lane);
+            release_lane_kv(lane_index_of(lane));
             lane.bound = false;
             lane.terminal = true;
             out.status = runtime::ConsumeStatus::Consumed;
@@ -5441,6 +5803,7 @@ public:
             Lane& lane = lane_for(sequence);
             lane_timings(lane, out.timings);
             free_lane_vision(lane);
+            release_lane_kv(lane_index_of(lane));
             lane.bound = false;
             out.status = runtime::ConsumeStatus::Consumed;
         } catch (...) {
@@ -5455,6 +5818,7 @@ public:
             lane.decode_ready = false;
             lane.replaying = false;
         }
+        if (vmm_kv_pool) { vmm_kv_pool->release_all(stream); }
         binding = false;
         pausing = false;
         batch_row_count = 0;
@@ -5463,7 +5827,7 @@ public:
 
     MemoryUsage memory_usage() const noexcept {
         MemoryUsage out;
-        out.device.state = plan.state;
+        out.device.state = plan.state + plan.kv_pool;
         out.device.workspace = plan.workspace + plan.io;
         out.device.reserved = reserved_bytes;
         return out;
@@ -5472,11 +5836,14 @@ public:
     MemorySummary memory_summary() const noexcept {
         MemorySummary out;
         out.max_context = max_context;
-        out.kv_capacity = max_context * concurrency;
+        out.kv_capacity = vmm_kv_pool ? vmm_kv_pool->pool_tokens() : plan.kv_tokens;
         out.kv_cache    = options.fast_paths.fp8_kv_cache ? KvCacheStorage::Fp8E4M3Row256
                                                           : KvCacheStorage::BFloat16;
-        out.sequence.capacity_bytes = plan.state;
-        out.sequence.used_bytes = plan.state;
+        out.sequence.capacity_bytes = plan.state + plan.kv_pool;
+        out.sequence.used_bytes =
+            plan.state + (vmm_kv_pool ? static_cast<std::uint64_t>(vmm_kv_pool->mapped_chunks()) *
+                                            vmm_kv_pool->chunk_bytes()
+                                      : 0ULL);
         out.workspace.capacity_bytes = plan.workspace + plan.io;
         out.workspace.used_bytes = plan.workspace + plan.io;
         out.workspace_logical_peak_bytes = plan.workspace + plan.io;
@@ -5507,9 +5874,17 @@ public:
         for (const Lane& lane : lanes) bound += lane.bound ? 1 : 0;
         out.occupied.state_slots = bound;
         out.capacity.state_slots = concurrency;
+        if (vmm_kv_pool) {
+            out.occupied.main_kv_pages = vmm_kv_pool->mapped_chunks();
+            out.capacity.main_kv_pages = vmm_kv_pool->total_chunks();
+        }
         return out;
     }
-    bool reclaim(runtime::ContextResourceUsage) {
+    bool reclaim(runtime::ContextResourceUsage shortage) {
+        // Prefix snapshots occupy separate cudaMalloc buffers, not VMM KV pool chunks.
+        // Returning false on a VMM chunk shortage lets EngineCore pause a younger lane directly
+        // instead of draining useful cached prefixes.
+        if (shortage.main_kv_pages > 0U) { return false; }
         std::size_t oldest_idx    = prefix_cache.size();
         std::uint64_t oldest_tick = UINT64_MAX;
         for (std::size_t i = 0; i < prefix_cache.size(); ++i) {
@@ -5519,7 +5894,7 @@ public:
             }
         }
         if (oldest_idx >= prefix_cache.size()) return false;
-        evict_snapshot_index(oldest_idx);
+        evict_snapshot_index(oldest_idx, /*free_buffers=*/true);
         return true;
     }
     void hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>) {}
@@ -5576,6 +5951,9 @@ public:
                 : prefill_chunk;
         const std::uint32_t count = std::min(step_chunk, remaining);
         const bool is_final       = (begin + count >= lane.replay_target);
+        if (!ensure_lane_kv(idx, kv_target_for_span(begin + count))) {
+            throw std::runtime_error("nemochonk replay: VMM KV pool exhausted");
+        }
         encode_chunk_vision_images(lane, begin, count);
         {
             auto scope = arena->scope();
@@ -5681,10 +6059,24 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     const DType ssm_dtype = options.fast_paths.fp16_gdn_state
                                 ? DType::FP16
                                 : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
+    const bool allocate_mtp   = options.mtp_draft_tokens > 0U && config.mtp.has_value();
+    const bool use_dflash2_kv = options.dflash2_draft_tokens > 0U && config.dflash2.has_value();
     plan.state = execution::sequence_state_bytes(text, static_cast<std::int32_t>(options.max_context),
                                                  ssm_dtype, options.fast_paths.fp8_kv_cache,
-                                                 options.fast_paths.fp8_indexer) *
+                                                 options.fast_paths.fp8_indexer,
+                                                 /*allocate_kv=*/false, allocate_mtp) *
                  concurrency;
+    const std::uint32_t requested_kv_tokens =
+        options.kv_capacity_tokens > 0U ? options.kv_capacity_tokens
+                                        : (options.max_context * concurrency);
+    constexpr std::size_t kDefaultVmmChunkBytes = 2ULL << 20;
+    const VmmKvGeometry kv_geo = plan_nemochonk_vmm_kv(
+        text, config.dflash2, options.max_context, requested_kv_tokens, kDefaultVmmChunkBytes,
+        options.fast_paths.fp8_kv_cache, options.fast_paths.fp8_indexer, allocate_mtp,
+        use_dflash2_kv);
+    plan.kv_pool            = kv_geo.pool_bytes;
+    plan.kv_tokens          = kv_geo.pool_tokens;
+    plan.kv_bytes_per_token = kv_geo.paged_bytes_per_token;
     const std::uint32_t workspace_columns = std::min(options.max_context,
                                                      std::max<std::uint32_t>(1, options.prefill_chunk));
     const std::uint32_t spec_max_k = std::min<std::uint32_t>(
@@ -5716,8 +6108,8 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
         const auto& dc        = *config.dflash2;
         const std::uint32_t k = std::min<std::uint32_t>(
             options.dflash2_draft_tokens, std::min<std::uint32_t>(15U, dc.block_size - 1U));
-        plan.state += execution::dflash2_kv_cache_bytes(
-            dc, static_cast<std::int32_t>(concurrency), options.max_context);
+        plan.state += execution::dflash2_sliding_kv_cache_bytes(
+            dc, static_cast<std::int32_t>(concurrency));
         const std::uint64_t ws_b = std::max(
             execution::DFlash2::workspace_bytes(
                 text, dc, static_cast<std::int32_t>(concurrency), static_cast<std::int32_t>(k + 1U),

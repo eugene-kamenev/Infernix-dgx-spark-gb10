@@ -4,6 +4,7 @@
 #include "core/startup.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/program/fast_paths.h"
+#include "models/nemochonk/program/vmm_kv_pool.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 
@@ -216,25 +217,74 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         (options.fast_paths || cand_pv8) && plan.config().text.indexer.fp8_kv_cache;
     program_options.fast_paths.fp8_indexer =
         (options.fast_paths || cand_pv8) && plan.config().text.indexer.fp8_indexer;
+
+    const bool include_mtp = program_options.mtp_draft_tokens > 0U && plan.config().mtp.has_value();
+    const bool include_df_full =
+        program_options.dflash2_draft_tokens > 0U && plan.config().dflash2.has_value();
+    const std::uint64_t paged_bpt = models::nemochonk::nemochonk_paged_kv_bytes_per_token(
+        plan.config().text, plan.config().dflash2, program_options.fast_paths.fp8_kv_cache,
+        program_options.fast_paths.fp8_indexer, include_mtp, include_df_full);
+    const std::uint32_t max_pool_tokens = options.max_context * concurrency;
+    const VramSnapshot vram = open_vram_budget_source(device.device, options.vram_past_budget)->query();
+    const HostMemorySnapshot host = host_memory_snapshot();
+    const std::uint64_t weights_bytes = plan.device_bytes();
+    const std::uint64_t avail_bytes = vram.integrated
+                                          ? (vram.device_total != 0
+                                                 ? std::min<std::uint64_t>(vram.device_free + vram.reclaimable,
+                                                                            vram.device_total)
+                                                 : vram.device_free + vram.reclaimable)
+                                          : vram.device_free;
+    const std::uint64_t os_reserve = vram.integrated ? options.ram_free_bytes : 0ULL;
+    const std::uint64_t headroom   = 2ULL << 30;
+    const models::nemochonk::ProgramDevicePlan fixed_plan =
+        models::nemochonk::Program::plan_device(program_options, plan.config());
+
+    if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
+        if (options.kv_capacity.explicit_tokens < options.max_context) {
+            throw std::invalid_argument("NemoChonk: --kv-capacity must be at least --max-context");
+        }
+        program_options.kv_capacity_tokens = options.kv_capacity.explicit_tokens;
+    } else {
+        // Automatic: fit up to max_context * concurrency inside available memory minus OS reserve and headroom.
+        const std::uint64_t overhead = weights_bytes + fixed_plan.fixed_bytes() + os_reserve + headroom;
+        if (avail_bytes > overhead && paged_bpt > 0) {
+            const std::uint64_t fit_tokens = (avail_bytes - overhead) / paged_bpt;
+            const std::uint64_t aligned_fit =
+                fit_tokens >= 16384ULL ? (fit_tokens / 16384ULL) * 16384ULL : fit_tokens;
+            const std::uint64_t chosen =
+                std::min<std::uint64_t>(max_pool_tokens, std::max<std::uint64_t>(options.max_context, aligned_fit));
+            program_options.kv_capacity_tokens = static_cast<std::uint32_t>(chosen);
+        } else {
+            program_options.kv_capacity_tokens = options.max_context;
+        }
+    }
     const models::nemochonk::ProgramDevicePlan device_plan =
         models::nemochonk::Program::plan_device(program_options, plan.config());
     if (planned != nullptr) {
-        const VramSnapshot vram = open_vram_budget_source(device.device, options.vram_past_budget)->query();
-        const HostMemorySnapshot host = host_memory_snapshot();
         plan_readings(*planned, device.props.name, vram, host, options);
         planned->architecture = std::string(models::architecture_name(models::Architecture::NemoChonk));
         planned->max_context = options.max_context;
-        planned->vram.weights_bytes = plan.device_bytes();
+        planned->vram.weights_bytes = weights_bytes;
         planned->vram.state_bytes = device_plan.state;
-        planned->vram.workspace_bytes = device_plan.workspace + device_plan.io;
-        planned->vram.kv_bytes = 0;
+        planned->vram.workspace_bytes = device_plan.workspace;
+        planned->vram.io_bytes = device_plan.io;
+        planned->vram.kv_bytes = device_plan.kv_pool;
+        planned->vram.kv_tokens = device_plan.kv_tokens;
+        planned->vram.bytes_per_page_group = device_plan.kv_bytes_per_token;
+        planned->vram.page_group_tokens = 1U;
+        planned->vram.headroom_bytes =
+            options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0;
         planned->vram.minimum_reservation_bytes = device_plan.fixed_bytes();
-        planned->vram.planned_bytes = plan.device_bytes() + device_plan.fixed_bytes();
-        planned->vram.left_bytes = planned->vram.planned_bytes <= vram.device_free
-                                       ? vram.device_free - planned->vram.planned_bytes
-                                       : 0;
-        if (planned->vram.planned_bytes > vram.device_free) {
-            plan_refuse(*planned, "NemoChonk: the model and the Program's fixed buffers exceed the free device memory");
+        planned->vram.planned_bytes = weights_bytes + device_plan.fixed_bytes() + device_plan.kv_pool;
+        const std::uint64_t total_required = planned->vram.planned_bytes + os_reserve;
+        planned->vram.left_bytes = total_required <= avail_bytes ? avail_bytes - total_required : 0;
+        if (total_required > avail_bytes) {
+            plan_refuse(*planned,
+                        "NemoChonk: weights + fixed buffers + VMM KV pool (" +
+                            std::to_string(planned->vram.planned_bytes >> 20) +
+                            " MiB) + os_reserve (" + std::to_string(os_reserve >> 20) +
+                            " MiB) exceed available memory (" +
+                            std::to_string(avail_bytes >> 20) + " MiB)");
         }
         return {nullptr, LoadSummary{}, ModelMetadata{}, options};
     }
@@ -244,18 +294,20 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         models::nemochonk::select_fast_paths(instance->parameters, instance->model->config().text, options);
     program_options.fast_paths = fast.forward();
     instance->program = std::make_unique<models::nemochonk::Program>(instance->parameters, device, program_options);
-    // The state capacity resolution (the Program's per-lane FP8/BF16 KV + 512K shared block-paged prefix pool).
+    const auto& final_plan = instance->program->device_plan();
     KvCapacityResolution& resolution = instance->kv_capacity_resolution;
-    resolution.mode = KvCapacityMode::Explicit;
+    resolution.mode = options.kv_capacity.mode;
     resolution.main_page_groups = 1;
     resolution.maximum_main_page_groups = 1;
-    resolution.resolved_tokens = instance->capacity * concurrency;
-    resolution.minimum_runtime_reservation_bytes = device_plan.fixed_bytes();
-    resolution.runtime_reservation_bytes = device_plan.fixed_bytes();
+    resolution.resolved_tokens = final_plan.kv_tokens;
+    resolution.minimum_runtime_reservation_bytes = final_plan.fixed_bytes();
+    resolution.runtime_reservation_bytes = final_plan.fixed_bytes() + final_plan.kv_pool;
     resolution.bytes_per_additional_main_page_group = 0;
-    resolution.available_after_weights_bytes = 0;
+    resolution.available_after_weights_bytes =
+        avail_bytes > weights_bytes ? avail_bytes - weights_bytes : 0;
     resolution.available_after_startup_bytes = 0;
-    resolution.automatic_headroom_bytes = 0;
+    resolution.automatic_headroom_bytes =
+        options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0;
     resolution.planned_slack_bytes = 0;
 
     const auto& stats = instance->model->storage_stats();

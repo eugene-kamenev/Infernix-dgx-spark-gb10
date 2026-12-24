@@ -71,6 +71,14 @@ struct DFlash2ProposalCall {
 dflash2_kv_cache_views(const DFlash2Config& config, std::int32_t lanes, std::uint32_t max_context,
                        std::uint8_t* base);
 
+// Bytes and views for only the fixed cyclic sliding-window DFlash2 layers (full-attention layers
+// are left empty so callers can back them from a dynamic shared VMM pool).
+[[nodiscard]] std::size_t dflash2_sliding_kv_cache_bytes(const DFlash2Config& config,
+                                                           std::int32_t lanes);
+[[nodiscard]] std::vector<CyclicKVCacheLayerView>
+dflash2_sliding_kv_cache_views(const DFlash2Config& config, std::int32_t lanes,
+                               std::uint8_t* base);
+
 class DFlash2 {
 public:
     static constexpr std::int32_t kMaxContextChunk       = 2048;

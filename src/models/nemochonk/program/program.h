@@ -276,6 +276,8 @@ struct ContextProgress {
 struct ProgramOptions {
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 1;
+    // Shared physical VMM KV pool capacity in tokens (0 defaults to max_context * max_concurrency).
+    std::uint32_t kv_capacity_tokens = 0;
     bool causal_scoring           = false;
     // Retained for the Engine's option surface: the Mistral forward prefills the whole prompt in
     // one call (the workspace follows max_context, like DeepSeek-V4.1's).
@@ -301,7 +303,10 @@ struct ProgramOptions {
 
 // Device memory the Program allocates, from the options and the configuration alone.
 struct ProgramDevicePlan {
-    std::uint64_t state      = 0;  // the lanes' decode states (max_concurrency images)
+    std::uint64_t state      = 0;  // fixed per-lane GDP/scales/cached_idx + DFlash2 sliding ring KV
+    std::uint64_t kv_pool    = 0;  // shared physical VMM KV pool (DSA + optional MTP + DFlash2 full)
+    std::uint32_t kv_tokens  = 0;  // configured pool token budget (shared across all lanes)
+    std::uint64_t kv_bytes_per_token = 0; // paged KV bytes per token
     std::uint64_t workspace  = 0;  // the forward workspace, the sampling workspace
     std::uint64_t io         = 0;  // the per-lane logits rows, token buffers, sampling configs and counts
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return state + workspace + io; }

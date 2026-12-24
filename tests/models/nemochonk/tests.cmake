@@ -1,3 +1,8 @@
+# NemoChonk dynamic VMM KV pool geometry and water-filling budget properties.
+infernix_add_test(infernix_nemochonk_vmm_kv_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vmm_kv.cpp"
+  LIBRARIES infernix_model_runtime)
+
 # NemoChonk fast-path selection and reproducible-route contract.
 infernix_add_test(infernix_nemochonk_fast_paths_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fast_paths.cpp"
