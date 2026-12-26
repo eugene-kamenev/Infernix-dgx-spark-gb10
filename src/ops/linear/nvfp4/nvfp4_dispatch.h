@@ -34,4 +34,7 @@ void nvfp4_gated_rmsnorm_dispatch(const Tensor& x, const Tensor& z, const Tensor
                                   WorkspaceArena* workspace, cudaStream_t stream,
                                   LinearRoutes routes = LinearRoutes::Exact);
 
+bool nvfp4_multi_k3072_launch(const Tensor& x, std::span<const Weight* const> weights,
+                              std::span<Tensor* const> outs, cudaStream_t stream);
+
 } // namespace infernix::ops::detail

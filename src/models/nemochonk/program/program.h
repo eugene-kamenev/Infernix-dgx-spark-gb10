@@ -45,6 +45,7 @@ struct ResumeStateImpl;
 }  // namespace detail
 
 inline constexpr std::size_t kMaximumConcurrency = 8;
+inline constexpr std::size_t kMaxPrefixEntries   = 128;
 
 struct PhysicalUsageSnapshot {
     runtime::ContextResourceUsage occupied;
@@ -279,9 +280,13 @@ struct ProgramOptions {
     // Shared physical VMM KV pool capacity in tokens (0 defaults to max_context * max_concurrency).
     std::uint32_t kv_capacity_tokens = 0;
     bool causal_scoring           = false;
+    bool lossless                 = false;
+    bool design_reference         = false;
+    bool bf16_logits              = false;
     // Retained for the Engine's option surface: the Mistral forward prefills the whole prompt in
     // one call (the workspace follows max_context, like DeepSeek-V4.1's).
     std::uint32_t prefill_chunk = 256;
+    double decode_share         = 0.0;
     bool use_cuda_graph         = false;
     std::uint32_t mtp_draft_tokens     = 0;
     bool mtp_draft_tokens_auto         = false;
@@ -294,9 +299,12 @@ struct ProgramOptions {
     std::uint32_t ngram_draft_tokens   = 0;
     std::uint32_t ngram_min_match    = 12;
     bool context_cache_enabled       = true;
+    // 0 selects the environment / hardware-aware default budget.
+    std::size_t prefix_cache_budget_bytes = 0;
     bool enable_vision               = false;
     bool reproducible                = false;
     std::uint32_t vision_max_patches = 0;
+    std::uint32_t expert_cache_frames = 0;
     execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;
 };
@@ -391,7 +399,7 @@ public:
         return std::nullopt;
     }
     [[nodiscard]] std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
-    [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return std::nullopt; }
+    [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
     [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool = false) {
@@ -406,6 +414,8 @@ public:
     [[nodiscard]] std::uint32_t pause_replay_tokens(SequenceHandle sequence) const noexcept;
     [[nodiscard]] bool start_pause(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
+    [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target,
+                                           const ScoreOptions& options);
 
 private:
     std::unique_ptr<detail::ProgramImpl> impl_;

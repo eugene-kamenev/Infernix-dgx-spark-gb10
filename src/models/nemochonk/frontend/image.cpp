@@ -10,8 +10,12 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <list>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace infernix::models::nemochonk::frontend {
 namespace {
@@ -218,6 +222,191 @@ PreparedVisionImage process_pixtral_image(const OwnedMedia& media, const VisionC
     out.content_hash  = hash_patches(g.patch_height, g.patch_width, *patches);
     out.patches       = std::move(patches);
     return out;
+}
+
+namespace {
+
+struct MediaCacheKey {
+    std::uint64_t hash_a             = 0;
+    std::uint64_t hash_b             = 0;
+    std::size_t byte_len             = 0;
+    std::uint32_t max_merged_tokens  = 0;
+    std::uint32_t max_long_side      = 0;
+    std::uint32_t patch_size         = 0;
+    std::uint32_t merge_size         = 0;
+    std::uint32_t max_image_size     = 0;
+    std::uint8_t resize_policy       = 0;
+
+    bool operator==(const MediaCacheKey&) const noexcept = default;
+};
+
+struct MediaCacheKeyHash {
+    std::size_t operator()(const MediaCacheKey& k) const noexcept {
+        std::uint64_t h = k.hash_a ^ (k.hash_b * 0x9e3779b97f4a7c15ULL);
+        h               = mix64(h, k.byte_len);
+        h               = mix64(h, (std::uint64_t{k.max_merged_tokens} << 32U) | k.max_long_side);
+        h               = mix64(h, (std::uint64_t{k.patch_size} << 32U) | (std::uint64_t{k.merge_size} << 16U) |
+                                       k.resize_policy);
+        return static_cast<std::size_t>(mix64(h, k.max_image_size));
+    }
+};
+
+MediaCacheKey make_media_cache_key(const OwnedMedia& media, const VisionConfig& config,
+                                   std::uint32_t max_merged_tokens) noexcept {
+    std::uint64_t ha     = 0x6e656d6f63686e6bULL;
+    std::uint64_t hb     = 0xcbf29ce484222325ULL;
+    const auto* data     = media.bytes.data();
+    const std::size_t n  = media.bytes.size();
+    std::size_t i        = 0;
+    for (; i + 8U <= n; i += 8U) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, data + i, sizeof(w));
+        ha = mix64(ha, w);
+        hb ^= w;
+        hb *= 0x100000001b3ULL;
+        hb = std::rotl(hb, 27);
+    }
+    if (i < n) {
+        std::uint64_t tail = 0;
+        std::memcpy(&tail, data + i, n - i);
+        ha = mix64(ha, tail ^ (std::uint64_t{n - i} << 56U));
+        hb ^= tail;
+        hb *= 0x100000001b3ULL;
+    }
+    ha = mix64(ha, n);
+    hb = mix64(hb, n ^ 0x517cc1b727220a95ULL);
+    return MediaCacheKey{
+        .hash_a            = ha,
+        .hash_b            = hb,
+        .byte_len          = n,
+        .max_merged_tokens = max_merged_tokens,
+        .max_long_side     = media.image_max_long_side,
+        .patch_size        = config.patch_size,
+        .merge_size        = config.spatial_merge_size,
+        .max_image_size    = config.max_image_size,
+        .resize_policy     = static_cast<std::uint8_t>(media.image_resize_policy),
+    };
+}
+
+} // namespace
+
+struct PixtralMediaCache::Impl {
+    struct Entry {
+        MediaCacheKey key;
+        PreparedVisionImage image;
+        std::size_t bytes = 0;
+    };
+
+    explicit Impl(std::size_t cap_bytes, std::uint32_t threads)
+        : capacity_bytes(cap_bytes), preprocess_threads(threads) {}
+
+    mutable std::mutex mutex;
+    std::size_t capacity_bytes       = 0;
+    std::size_t retained_bytes       = 0;
+    std::uint32_t preprocess_threads = 0;
+    std::uint64_t hits               = 0;
+    std::uint64_t misses             = 0;
+    std::uint64_t evictions          = 0;
+    std::uint64_t oversize_bypasses  = 0;
+    std::list<Entry> lru;
+    std::unordered_map<MediaCacheKey, std::list<Entry>::iterator, MediaCacheKeyHash> index;
+};
+
+PixtralMediaCache::PixtralMediaCache(std::size_t capacity_bytes, std::uint32_t preprocess_threads)
+    : impl_(std::make_unique<Impl>(capacity_bytes, preprocess_threads)) {}
+
+PixtralMediaCache::~PixtralMediaCache() = default;
+
+PreparedVisionImage PixtralMediaCache::process_or_get(const OwnedMedia& media,
+                                                      const VisionConfig& config,
+                                                      std::uint32_t max_merged_tokens,
+                                                      const std::function<void()>& checkpoint,
+                                                      bool* cache_hit) {
+    if (cache_hit != nullptr) { *cache_hit = false; }
+    if (media.kind != MediaKind::Image || impl_->capacity_bytes == 0U) {
+        return process_pixtral_image(media, config, max_merged_tokens, checkpoint);
+    }
+    const MediaCacheKey key = make_media_cache_key(media, config, max_merged_tokens);
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto it = impl_->index.find(key);
+        if (it != impl_->index.end()) {
+            impl_->lru.splice(impl_->lru.begin(), impl_->lru, it->second);
+            ++impl_->hits;
+            if (cache_hit != nullptr) { *cache_hit = true; }
+            return it->second->image;
+        }
+        ++impl_->misses;
+    }
+
+    PreparedVisionImage built = process_pixtral_image(media, config, max_merged_tokens, checkpoint);
+    const std::size_t payload_bytes =
+        built.patches ? built.patches->size() * sizeof(std::uint16_t) : 0U;
+    PreparedVisionImage stored = built;
+    stored.first_token         = 0U;
+    stored.token_count         = 0U;
+
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (payload_bytes > impl_->capacity_bytes) {
+            ++impl_->oversize_bypasses;
+            return built;
+        }
+        const auto existing = impl_->index.find(key);
+        if (existing != impl_->index.end()) {
+            impl_->lru.splice(impl_->lru.begin(), impl_->lru, existing->second);
+            return existing->second->image;
+        }
+        while (!impl_->lru.empty() &&
+               impl_->retained_bytes + payload_bytes > impl_->capacity_bytes) {
+            const auto& victim = impl_->lru.back();
+            impl_->retained_bytes =
+                impl_->retained_bytes >= victim.bytes ? impl_->retained_bytes - victim.bytes : 0U;
+            impl_->index.erase(victim.key);
+            impl_->lru.pop_back();
+            ++impl_->evictions;
+        }
+        impl_->lru.push_front(Impl::Entry{key, std::move(stored), payload_bytes});
+        impl_->index.emplace(key, impl_->lru.begin());
+        impl_->retained_bytes += payload_bytes;
+    }
+    return built;
+}
+
+PixtralImageGrid PixtralMediaCache::inspect_or_get_grid(const OwnedMedia& media,
+                                                        const VisionConfig& config,
+                                                        std::uint32_t max_merged_tokens,
+                                                        const std::function<void()>& checkpoint) {
+    if (media.kind == MediaKind::Image && impl_->capacity_bytes > 0U) {
+        const MediaCacheKey key = make_media_cache_key(media, config, max_merged_tokens);
+        std::lock_guard lock(impl_->mutex);
+        const auto it = impl_->index.find(key);
+        if (it != impl_->index.end()) {
+            impl_->lru.splice(impl_->lru.begin(), impl_->lru, it->second);
+            return PixtralImageGrid{
+                .patch_height = it->second->image.patch_height,
+                .patch_width  = it->second->image.patch_width,
+                .merge_size   = it->second->image.merge_size,
+            };
+        }
+    }
+    return inspect_pixtral_image_grid(media, config, max_merged_tokens, checkpoint);
+}
+
+MediaCacheSummary PixtralMediaCache::summary() const noexcept {
+    std::lock_guard lock(impl_->mutex);
+    return MediaCacheSummary{
+        .capacity_bytes      = impl_->capacity_bytes,
+        .live_capacity_bytes = 0U,
+        .retained_bytes      = impl_->retained_bytes,
+        .live_bytes          = 0U,
+        .entries             = impl_->lru.size(),
+        .preprocess_threads  = impl_->preprocess_threads,
+        .hits                = impl_->hits,
+        .misses              = impl_->misses,
+        .evictions           = impl_->evictions,
+        .oversize_bypasses   = impl_->oversize_bypasses,
+    };
 }
 
 } // namespace infernix::models::nemochonk::frontend

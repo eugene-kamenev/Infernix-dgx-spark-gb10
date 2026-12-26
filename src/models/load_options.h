@@ -63,6 +63,9 @@ struct LoadOptions {
     // copies), nothing has to be streamed or staged, and the kernel reads records straight from
     // their final home.
     bool device_experts = false;
+    // NemoChonk on a discrete GPU (e.g. RTX 5090): bind routed MXFP4 experts as HostPinned so
+    // they stay in system RAM behind a VRAM LFRU expert cache.
+    bool offload_experts = false;
     bool pack_bf16      = false;
     bool hc_q8_repack   = false;
     bool q8_weights     = false;

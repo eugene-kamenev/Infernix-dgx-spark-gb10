@@ -14,4 +14,7 @@ Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                    cudaStream_t stream);
 
+bool bf16_pair_skinny_launch(const Tensor& x, const Weight& w0, Tensor& out0, const Weight& w1,
+                             Tensor& out1, cudaStream_t stream);
+
 } // namespace infernix::ops::detail

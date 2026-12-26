@@ -118,6 +118,9 @@ ninja -C build-native infernix-serve
 # NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4) + DFlash2 drafter: 4 lanes at the native 1M context
 ./tools/download_models.sh --nemochonk-nano
 HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano.sh
+# Upstream 8-lane 262K fast/MTP launchers are also preserved:
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-mtp.sh
 
 # Muse Glimmer 1.5 30B (NVFP4): 8 lanes at the native 1M-token window, INT8 KV, DFlash2 and vision
 ./tools/download_models.sh --muse-glimmer

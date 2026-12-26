@@ -1768,19 +1768,31 @@ __launch_bounds__(64) __global__ void speculative_accept_compact_kernel(
         for (int i = 0; i <= extent; ++i) {
             const int col_idx      = row * cols + i;
             const int n            = min(cap, max(0, compact_counts[col_idx]));
+            bool valid             = false;
+            bool masked            = false;
+            int id                 = -1;
+            float raw              = 0.0f;
             unsigned long long key = 0ull;
             if (tid < n) {
-                const int id = compact_ids[static_cast<std::size_t>(col_idx) * cap + tid];
+                id = compact_ids[static_cast<std::size_t>(col_idx) * cap + tid];
                 if (id >= 0 && id < token_domain) {
-                    const float val = sampling_adjusted_logit(
-                        compact_logits[static_cast<std::size_t>(col_idx) * cap + tid], id, cfg, row_drafts, i);
+                    valid  = true;
+                    raw    = compact_logits[static_cast<std::size_t>(col_idx) * cap + tid];
+                    masked = sampling_token_masked(id, cfg, row_drafts, i);
+                    const float val =
+                        masked ? -CUDART_INF_F : sampling_adjusted_logit(raw, id, cfg, row_drafts, i);
                     key = sampling_sort_key(val, id);
                 }
             }
             const unsigned long long best = sampling_compact_max_key(key, warp_keys);
+            __syncthreads();
+            const bool finite      = (best != 0ull) && isfinite(sampling_key_float(best));
+            const float best_legal = finite ? sampling_key_float(best) : -CUDART_INF_F;
+            const bool masked_top  = sampling_compact_check_masked_and_nonfinite(
+                cfg, n, valid, raw, masked, id, best_legal, warp_keys);
             if (tid == 0) {
-                const bool finite  = (best != 0ull) && isfinite(sampling_key_float(best));
-                const int selected = finite ? sampling_key_index(best) : sampling_report_nonfinite(cfg);
+                const int selected = finite ? sampling_key_index(best)
+                                            : (masked_top ? 0 : sampling_report_nonfinite(cfg));
                 if (finite && i < extent && selected == row_drafts[i]) {
                     a_sh = i + 1;
                 } else {
@@ -2105,21 +2117,36 @@ __launch_bounds__(64) __global__ void speculative_accept_compact_sparse_tree_ker
         const int n                = min(cap, max(0, compact_counts[col_idx]));
         const std::size_t col_base = static_cast<std::size_t>(col_idx) * cap;
         if (greedy) {
+            bool valid             = false;
+            bool masked            = false;
+            int id                 = -1;
+            float raw              = 0.0f;
             unsigned long long key = 0ull;
             if (tid < n) {
-                const int id = compact_ids[col_base + tid];
+                id = compact_ids[col_base + tid];
                 if (id >= 0 && id < token_domain) {
-                    const float val = sampling_adjusted_logit(
-                        compact_logits[col_base + tid], id, cfg,
-                        need_overlay ? overlay : nullptr, need_overlay ? overlay_len : 0, col);
+                    valid  = true;
+                    raw    = compact_logits[col_base + tid];
+                    masked = sampling_token_masked(id, cfg, need_overlay ? overlay : nullptr,
+                                                   need_overlay ? overlay_len : 0);
+                    const float val =
+                        masked ? -CUDART_INF_F
+                               : sampling_adjusted_logit(raw, id, cfg,
+                                                         need_overlay ? overlay : nullptr,
+                                                         need_overlay ? overlay_len : 0, col);
                     key = sampling_sort_key(val, id);
                 }
             }
             const unsigned long long best = sampling_compact_max_key(key, warp_keys);
+            __syncthreads();
+            const bool finite      = (best != 0ull) && isfinite(sampling_key_float(best));
+            const float best_legal = finite ? sampling_key_float(best) : -CUDART_INF_F;
+            const bool masked_top  = sampling_compact_check_masked_and_nonfinite(
+                cfg, n, valid, raw, masked, id, best_legal, warp_keys);
             if (tid == 0) {
-                const bool finite = (best != 0ull) && isfinite(sampling_key_float(best));
                 dist_idx[sampling_dist_offset(col, 0)] =
-                    finite ? sampling_key_index(best) : sampling_report_nonfinite(cfg);
+                    finite ? sampling_key_index(best)
+                           : (masked_top ? 0 : sampling_report_nonfinite(cfg));
             }
         } else {
             sampling_compact_build_support(compact_ids + col_base, compact_logits + col_base, n,

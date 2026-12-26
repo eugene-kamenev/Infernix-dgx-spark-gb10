@@ -40,6 +40,23 @@ the Qwen4 target, its n-gram volume, the DFlash2-IncoAI and DSpine2 drafters and
 Multilingual-Fix LoRA. The Inkling 2 Mini and NemoChonk-Nano downloads include their drafters; the Muse Glimmer artifact
 contains its vision tower and drafter.
 
+### Upstream NemoChonk-Nano launchers (8-lane 262K & RTX 5090)
+
+Alongside the 1M-context 4-lane [`nemochonk-nano.sh`](nemochonk-nano.sh), the upstream launchers remain intact:
+
+| Script | Recipe | Use |
+|---|---|---|
+| [`nemochonk-nano-fast.sh`](nemochonk-nano-fast.sh) | [`nemochonk-nano-fastest.toml`](../recipes/nemochonk-nano-fastest.toml) | 8 lanes at 262,144 max context sharing one dynamic 2,097,152-token VMM KV pool, `--vision`, 20,480-token prefill chunks, DFlash2 companion drafter (automatic MTP fallback) |
+| [`nemochonk-nano-mtp.sh`](nemochonk-nano-mtp.sh) | [`nemochonk-nano-mtp.toml`](../recipes/nemochonk-nano-mtp.toml) | Same 8-lane 262,144-token serving profile pinned to native adaptive MTP + SuffixAutomaton n-gram |
+| — | [`nemochonk-nano-5090.toml`](../recipes/nemochonk-nano-5090.toml) | Discrete RTX 5090 host-offloaded expert cache recipe |
+
+`nemochonk-nano-fast.sh` exports GB10 fast-path defaults (`INFERNIX_PREFILL_NVFP4_A4_TERMS=1`,
+`INFERNIX_PREFILL_MOE_MASS_CAP=0.20`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
+`INFERNIX_DRAFT_EXPERT_PRUNE=0.12`, `INFERNIX_DRAFT_LEAD_EXPERTS=6`, `INFERNIX_TIERED_LM_HEAD=1`,
+`INFERNIX_DFLASH_DRAFT_SHORTLIST=65536`, `INFERNIX_MTP_MOE_TOPK=6`, `INFERNIX_MTP_MOE_MASS_CAP=0.28`,
+`INFERNIX_MTP_DRAFT_SHORTLIST=65536`). Set `INFERNIX_DRAFT_EXPERT_PRUNE=0` for unpruned verify,
+or also `INFERNIX_DECODE_MOE_MASS_CAP=0 INFERNIX_PREFILL_MOE_MASS_CAP=0` for full 10/10 routed experts.
+
 The launchers resolve files under `models/` by default. Set `MODELS_DIR`, or override `MODEL`,
 `NGRAM`, `DRAFT`, `RECIPE` and `BINARY`; `HOST`/`PORT` (or explicit server options) choose the
 listening address. The Qwen4 launcher also supports `QWEN4_SPEC=dspine`, `QWEN4_LORA=1` (or a PEFT

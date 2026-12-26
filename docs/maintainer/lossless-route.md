@@ -1,7 +1,7 @@
 # The lossless route (`--lossless`)
 
-Status: in development (branch `feat/lossless`, 2026-10-21): Qwen3.5 and Qwen3.8-Flash-Next scoring and
-generation. The owner's decisions behind it are
+Status: active (2026-12-25): Qwen3.5, Qwen3.8-Flash-Next, and NemoChonk (`NemoChonkForCausalLM`)
+scoring and generation. The owner's decisions behind it are
 recorded in [model quality §6.1](model-quality.md#61-the-reproducible-route-and-the-fast-paths); this document
 is the authority for what the route computes and how it is qualified.
 
@@ -149,6 +149,41 @@ casts to the logits' dtype); each selected expert in ascending id: its MLP (§2)
 and its gate as in Qwen3.5; out = bf16(experts + shared).
 
 **Head.** x = the final mixer's output (BF16, H); logits fp32(x W_head) as for Qwen3.5.
+
+## 2b. NemoChonk operations (`NemoChonkForCausalLM`)
+
+NemoChonk runs a 4-stream hyper-connection residual (`mhc_num_streams = 4`) across 32 `GdpAttention`
+layers, 8 `DsaAttention` layers, and 40 `Mxfp4Moe` layers, with standard `x * w` RMSNorm (not
+`x * (1 + w)` as in Qwen3.5), BF16 KV cache (`--kv-dtype bf16`), and FP32 logits (`--logits-dtype
+bf16` optional on the scoring route):
+
+- **RMSNorm** (`lossless_rmsnorm_std`): `bf16(fp32(x) * rsqrt(fp32(mean(x^2) + eps)) * fp32(w))`,
+  accumulated in FP32 and rounded once to BF16.
+- **4-stream Hyper-Connection Residual (`HcResidual`)**:
+  - `hc_read`: computes the exact FP32 per-stream weights `h_pre`, `h_post`, `h_res` (with Sinkhorn
+    normalization on `h_res` in FP32) and produces the BF16 layer input `x_in = bf16(sum_s h_pre[s] * S[s])`.
+  - `hc_write`: updates all 4 BF16 residual streams `S'[t] = bf16(sum_s h_res[t, s] * S[s] + h_post[t] * y)`
+    with exact FP32 accumulation rounded once to BF16.
+- **Gated Delta Product (`GdpAttention`)**: exact `lossless_linear` projections (`in_proj_qkv`,
+  `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj`), causal depthwise `conv1d` + SiLU in FP32
+  rounded to BF16, exact FP32 L2 normalization on `q`/`k` (`eps = 1e-6`), exact FP32 state-space
+  recurrence `S_t = exp(g_t) * S_{t-1} + k_t (v_t - S_{t-1}^T k_t)^T * beta_t` and `o_t = S_t^T q_t`
+  over persistent FP32 state (`gdp_state`), followed by standard gated RMSNorm `bf16(rmsnorm(o) * silu(z))`
+  and `out_proj`.
+- **DeepSeek Sparse Attention (`DsaAttention`)**: exact `lossless_linear` MLA projections (`q_a_proj`,
+  `q_b_proj`, `kv_a_proj_with_mqa`, `kv_b_proj`, `o_proj`) and indexer projections (`wq_b`, `wk`,
+  `weights_proj`), standard RMSNorm on `q_a`/`kv_a`/`wk`, exact `cos`/`sin` RoPE, BF16 KV cache
+  append (`--kv-dtype bf16` bit-for-bit), FP32 ReLU indexer scoring (`sum_h w_h * relu(q_h . k_i)`)
+  with deterministic tie-broken top-`k` (`k = 2048`, ties broken by lower token index), and exact
+  FP32-score softmax attention over the selected keys (`bf16(sum p_i v_i / sum p_i)`).
+- **512-expert `Mxfp4Moe`**: exact `lossless_linear` router (`bf16(x W_router)`), FP32 sigmoid
+  routing (`p = sigmoid(fp32(l)) + e_score_correction_bias`), top-`k` selection (ties broken by
+  lower expert id), normalization `w_e = fp32(p_e / sum p) * routed_scaling_factor`, per-expert
+  `relu^2` MLP (`up = lossless_linear`, `h = bf16(relu(up)^2)`, `down = lossless_linear`) summed
+  in ascending expert id with exact FP32 accumulation, plus shared expert MLP (`relu^2`) added in
+  BF16.
+- **Final collapse & LM head**: average of the 4 residual streams, standard final RMSNorm, and
+  `lossless_linear` LM head (`fp32(x W_head)`).
 
 ## 3. Kernels
 

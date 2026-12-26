@@ -31,6 +31,9 @@ struct FrontendOptions {
     std::uint32_t vision_max_merged_tokens = 3025;
     // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
     std::size_t grammar_cache_bytes = 0;
+    // Retained decoded-media cache capacity (EngineOptions::media_cache_bytes; 0 disables cache).
+    std::size_t media_cache_bytes = 0;
+    std::uint32_t media_preprocess_threads = 0;
 };
 
 struct PreparedPromptData {
@@ -46,6 +49,10 @@ struct PreparedPromptData {
     bool continue_final_assistant = false;
     double tokenize_seconds = 0.0;
     double media_preprocess_seconds = 0.0;
+    std::size_t media_cache_hits = 0;
+    std::size_t media_cache_misses = 0;
+    std::size_t built_patch_bytes = 0;
+    std::size_t reused_patch_bytes = 0;
 };
 
 class PreparedPrompt {
@@ -97,7 +104,7 @@ public:
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept { return sampling_defaults_; }
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
     [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept;
-    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
+    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept;
     void warm_constraints() const;
 
 private:

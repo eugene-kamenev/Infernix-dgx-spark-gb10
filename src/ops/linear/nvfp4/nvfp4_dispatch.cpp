@@ -113,7 +113,7 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
                               weight.k == 2048 || weight.k == 2560 || weight.k == 3072 ||
                               weight.k == 4096 || weight.k == 5120 || weight.k == 6144 ||
                               weight.k == 12288 || weight.k == 17408;
-        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 256 && k_tma_ok) {
+        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 64 && k_tma_ok) {
             const bool narrow = nvfp4_a4_prefer_narrow_token_tile(weight.n, weight.k, x.ne[1]);
             const Nvfp4ScaleLayout layout =
                 narrow ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;

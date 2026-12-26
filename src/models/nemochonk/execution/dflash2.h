@@ -57,6 +57,10 @@ struct DFlash2ProposalCall {
     // Optional upper bound on active context length (0 = max_context_) for right-sized
     // sliding_window_attention Direct vs SplitKv planning.
     std::uint32_t max_context_hint = 0;
+    // Optional medium-length (5..11-token) SuffixAutomaton n-gram hints (W2-T05):
+    // ngram_hints I32 [16, B] (-1 = none), ngram_match_lens I32 [B].
+    Tensor ngram_hints;
+    Tensor ngram_match_lens;
 };
 
 // Device bytes required for all DFlash2 per-layer KV caches across `lanes` lanes and `max_context`

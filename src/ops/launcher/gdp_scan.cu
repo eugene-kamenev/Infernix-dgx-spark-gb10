@@ -610,7 +610,11 @@ void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_
                                            const Tensor& beta_logits, const Tensor& a_log,
                                            const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
                                            Tensor& vc, Tensor& decay, Tensor& beta,
-                                           cudaStream_t stream, const Tensor* tree_rows) {
+                                           cudaStream_t stream, const Tensor* tree_rows,
+                                           const std::uint64_t* vout_rec_ptrs,
+                                           const std::uint64_t* knorm_rec_ptrs,
+                                           const std::uint64_t* decay_rec_ptrs,
+                                           const std::uint64_t* beta_rec_ptrs) {
     const std::int32_t v_w = v_raw.ne[0];
     const std::int32_t total_warps =
         cfg.heads * (1 + cfg.householder) + ((v_w + 127) >> 7);
@@ -634,7 +638,8 @@ void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_
             static_cast<__nv_bfloat16*>(vc.data), static_cast<float*>(decay.data),
             static_cast<float*>(beta.data),
             static_cast<const SpeculativeTreeRow*>(tree_rows->data), cfg.heads, cfg.householder,
-            v_w, tokens_per_lane, cfg.decay_lower_bound, cfg.has_decay_lower_bound);
+            v_w, tokens_per_lane, cfg.decay_lower_bound, cfg.has_decay_lower_bound,
+            vout_rec_ptrs, knorm_rec_ptrs, decay_rec_ptrs, beta_rec_ptrs);
     } else {
         gdp_conv_prepare_batched_lanes_kernel<<<grid, 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(q_raw.data),
@@ -651,7 +656,8 @@ void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_
             static_cast<float*>(q_norm.data), static_cast<float*>(k_norm.data),
             static_cast<__nv_bfloat16*>(vc.data), static_cast<float*>(decay.data),
             static_cast<float*>(beta.data), cfg.heads, cfg.householder, v_w, tokens_per_lane,
-            cfg.decay_lower_bound, cfg.has_decay_lower_bound);
+            cfg.decay_lower_bound, cfg.has_decay_lower_bound,
+            vout_rec_ptrs, knorm_rec_ptrs, decay_rec_ptrs, beta_rec_ptrs);
     }
     CUDA_CHECK(cudaGetLastError());
 }

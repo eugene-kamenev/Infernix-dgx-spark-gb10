@@ -115,10 +115,10 @@ struct ServeOptions {
     bool tolerant_tool_calls = false;
     // --ban-cjk: EngineOptions::ban_cjk.
     bool ban_cjk = false;
-    // --restore-tool-reasoning: a Chat Completions assistant turn whose client dropped the reasoning of a
-    // tool-calling response this server produced gets it back (serve/reasoning_store.h), so a tool loop's
-    // history renders as generated and keeps its prefix-cache match. Off by default: it changes the
-    // history the client sent.
+    // --restore-tool-reasoning: an OpenAI Chat Completions or Responses assistant turn whose client
+    // dropped the reasoning of a tool-calling response this server produced gets it back
+    // (serve/reasoning_store.h), so a tool loop's history renders as generated and keeps its
+    // prefix-cache match. Off by default: it changes the history the client sent.
     bool restore_tool_reasoning = false;
     // --any-model-name: the OpenAI routes serve a request whatever non-empty model name it gives (a
     // client's hard-coded or default name) and report the served model's name; off, any name but the

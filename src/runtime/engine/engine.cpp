@@ -352,20 +352,22 @@ public:
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
-    using MuseCore            = runtime::EngineCore<runtime::MuseGlimmerInstance>;
-    using MuseScoringCore     = runtime::CausalScoreCore<runtime::MuseGlimmerInstance>;
-    // NemoChonk (Mistral 5 Nano): the common core over its own frontend and Program.
-    using NemoChonkCore       = runtime::EngineCore<runtime::NemoChonkInstance>;
+    // NemoChonk (Mistral 5 Nano): the common cores over its own frontend and Program.
+    using NemoChonkCore        = runtime::EngineCore<runtime::NemoChonkInstance>;
+    using NemoChonkScoringCore = runtime::CausalScoreCore<runtime::NemoChonkInstance>;
+    using MuseCore             = runtime::EngineCore<runtime::MuseGlimmerInstance>;
+    using MuseScoringCore      = runtime::CausalScoreCore<runtime::MuseGlimmerInstance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Qwen4ExpScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
                               std::unique_ptr<MuseCore>, std::unique_ptr<MuseScoringCore>,
-                              std::unique_ptr<NemoChonkCore>>;
+                              std::unique_ptr<NemoChonkCore>, std::unique_ptr<NemoChonkScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<MuseScoringCore>>;
+                                     std::is_same_v<CoreState, std::unique_ptr<MuseScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<NemoChonkScoringCore>>;
 
     template <class CoreState>
     static auto take_prompt(PreparedPrompt::Impl::Value& value) {
@@ -395,7 +397,11 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             sampling_defaults   = nemochonk->frontend.sampling_defaults();
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            core = std::make_unique<NemoChonkCore>(*nemochonk, device, options);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<NemoChonkScoringCore>(*nemochonk, device);
+            } else {
+                core = std::make_unique<NemoChonkCore>(*nemochonk, device, options);
+            }
             finalize_phase.complete();
             return;
         }

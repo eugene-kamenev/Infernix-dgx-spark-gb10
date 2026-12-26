@@ -65,6 +65,10 @@ struct SamplingConfig {
     // Optional device-addressable I32 (pinned host memory serves under UVA), or null: the Op sets
     // it to 1 when the row's selection has no finite value, and never clears it. See sample().
     std::int32_t* nonfinite = nullptr;
+    // Optional device-addressable I32 set to 1 by compact screened-head sampling when a masked or
+    // banned candidate has raw logit >= the best legal candidate (including all-masked columns),
+    // signaling the caller to re-run on full-vocab logits without conflating masking with NaN/Inf.
+    std::int32_t* compact_masked_top = nullptr;
     // Positive-temperature draws by Gumbel-max (the reproducible and lossless routes): the token of
     // the truncated support maximizing log p_v + g_v, g_v a standard Gumbel variate keyed by (seed, the
     // produced token's position, v). Speculative verification then compares each draft with that

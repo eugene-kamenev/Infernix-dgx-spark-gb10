@@ -234,4 +234,36 @@ void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_
     CUDA_CHECK(cudaGetLastError());
 }
 
+void rmsnorm_dual_launch(const Tensor& x, const Tensor& w1, const Tensor& w2, float eps,
+                         Tensor& out1, Tensor& out2, cudaStream_t stream) {
+    const std::int32_t h      = x.ne[0];
+    const std::int32_t tokens = x.ne[1];
+    if (tokens <= 0) { return; }
+    const pdl::LaunchConfig cfg{dim3(static_cast<unsigned>(tokens)), dim3(256), 0, stream};
+    CUDA_CHECK(pdl::launch_with(
+        pdl::Dependency::Programmatic, cfg, rmsnorm_dual_bf16_vec8_kernel,
+        reinterpret_cast<const uint4*>(x.data), reinterpret_cast<const uint4*>(w1.data),
+        reinterpret_cast<const uint4*>(w2.data), reinterpret_cast<uint4*>(out1.data),
+        reinterpret_cast<uint4*>(out2.data), h, eps));
+}
+
+void mtp_embed_dual_rmsnorm_concat_launch(const Tensor& tokens, const Tensor& embedding_table,
+                                          const Tensor& prev_hiddens, const Tensor& emb_norm_weight,
+                                          const Tensor& hid_norm_weight, float eps, Tensor& cat_out,
+                                          cudaStream_t stream) {
+    const std::int32_t h     = prev_hiddens.ne[0];
+    const std::int32_t t     = prev_hiddens.ne[1];
+    const std::int32_t vocab = embedding_table.ne[1];
+    if (t <= 0) { return; }
+    const pdl::LaunchConfig cfg{dim3(static_cast<unsigned>(t), 2U), dim3(256), 0, stream};
+    CUDA_CHECK(pdl::launch_with(
+        pdl::Dependency::Programmatic, cfg, mtp_embed_dual_rmsnorm_concat_bf16_kernel,
+        static_cast<const std::int32_t*>(tokens.data),
+        reinterpret_cast<const uint4*>(embedding_table.data),
+        reinterpret_cast<const uint4*>(prev_hiddens.data),
+        reinterpret_cast<const uint4*>(emb_norm_weight.data),
+        reinterpret_cast<const uint4*>(hid_norm_weight.data),
+        reinterpret_cast<uint4*>(cat_out.data), h, vocab, eps));
+}
+
 } // namespace infernix::ops::detail

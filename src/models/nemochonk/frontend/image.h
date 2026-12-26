@@ -55,5 +55,31 @@ inspect_pixtral_image_grid(const OwnedMedia& media, const VisionConfig& config,
                            std::uint32_t max_merged_tokens,
                            const std::function<void()>& checkpoint = {});
 
+// Thread-safe content-addressed LRU cache of preprocessed Pixtral BF16 patch payloads so
+// multi-turn multimodal histories avoid re-decoding and re-resizing unchanged images on every turn.
+class PixtralMediaCache {
+public:
+    explicit PixtralMediaCache(std::size_t capacity_bytes, std::uint32_t preprocess_threads = 0);
+    ~PixtralMediaCache();
+    PixtralMediaCache(const PixtralMediaCache&)            = delete;
+    PixtralMediaCache& operator=(const PixtralMediaCache&) = delete;
+
+    [[nodiscard]] PreparedVisionImage
+    process_or_get(const OwnedMedia& media, const VisionConfig& config,
+                   std::uint32_t max_merged_tokens, const std::function<void()>& checkpoint = {},
+                   bool* cache_hit = nullptr);
+
+    [[nodiscard]] PixtralImageGrid
+    inspect_or_get_grid(const OwnedMedia& media, const VisionConfig& config,
+                        std::uint32_t max_merged_tokens,
+                        const std::function<void()>& checkpoint = {});
+
+    [[nodiscard]] MediaCacheSummary summary() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace frontend
 } // namespace infernix::models::nemochonk

@@ -85,7 +85,7 @@ infernix_add_test(infernix_prefix_miss_test
   LIBRARIES infernix_serve)
 infernix_add_test(infernix_reasoning_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_reasoning_store.cpp"
-  LIBRARIES infernix_serve)
+  LIBRARIES infernix_serve infernix_product_logging)
 infernix_add_test(infernix_console_stats_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_console_stats.cpp"
   LIBRARIES infernix_serve infernix_product_logging)

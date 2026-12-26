@@ -57,7 +57,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
                             std::uint64_t base_token_mask, float route_scale,
                             const Tensor* rmsnorm_weight, float rmsnorm_eps,
                             Tensor* normed_out, bool causal_decay, std::int32_t batch_lanes,
-                            std::uint64_t lead_token_mask) {
+                            std::uint64_t lead_token_mask, bool allow_a4) {
     constexpr std::int32_t kWarps      = 8;
     constexpr std::int32_t kRowsPerCta = kWarps * 4; // 4 rows/warp (8 lanes/row)
     constexpr std::int32_t kThreads    = 32 * kWarps;
@@ -66,9 +66,10 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
 
     constexpr std::int32_t kInterTile = 1024;
     const std::int32_t max_chunk      = (tokens <= 4) ? 4 : ((tokens <= 8) ? 8 : 12);
+    const std::int32_t down_max_chunk = (tokens <= 4) ? 4 : 8;
     const std::size_t up_dedup_smem   = static_cast<std::size_t>(max_chunk) * latent * sizeof(__half);
     const std::size_t down_dedup_smem =
-        static_cast<std::size_t>(max_chunk) * std::min<std::int32_t>(kInterTile, inter) * sizeof(__half);
+        static_cast<std::size_t>(down_max_chunk) * std::min<std::int32_t>(kInterTile, inter) * sizeof(__half);
     const std::int32_t max_dedup_toks = (experts <= 1024) ? 32 : 16;
     const std::int32_t slot_stride    = max_dedup_toks;
     const bool total_ok = (experts <= 1024) ? (total <= 320) : (total <= 160);
@@ -88,6 +89,13 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
                 ? (s_draft_budget + (lanes_clamped - 1))
                 : -1;
         const std::uint64_t eff_lead_mask = allow_draft_prune ? lead_token_mask : 0ULL;
+        // Root-coalesced multi-lane draft budgeting: 100% of cross-lane root-woken experts
+        // (s_has_base[e] == 1) remain free for all draft columns; scale marginal lead_experts
+        // down with batch concurrency to bound draft-only LPDDR5X reads at c=2..4.
+        const std::int32_t eff_lead_experts =
+            (lanes_clamped >= 3) ? std::min<std::int32_t>(s_lead_experts, 2)
+                                 : ((lanes_clamped == 2) ? std::min<std::int32_t>(s_lead_experts, 3)
+                                                         : s_lead_experts);
 
         auto scope        = workspace->scope();
         Tensor wt_eff     = workspace->alloc(DType::FP32, {topk, tokens});
@@ -110,7 +118,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
                 static_cast<std::int32_t*>(u_toks.data),
                 static_cast<std::int32_t*>(num_unique.data), experts, topk, tokens,
                 draft_prune_cutoff, draft_expert_budget, base_token_mask, eff_lead_mask,
-                s_lead_experts, route_scale, causal_decay));
+                eff_lead_experts, route_scale, causal_decay));
         } else {
             const pdl::LaunchConfig grp_cfg{dim3(1), dim3(32), 0, stream};
             CUDA_CHECK(pdl::launch_with(
@@ -124,55 +132,119 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
                 static_cast<std::int32_t*>(u_toks.data),
                 static_cast<std::int32_t*>(num_unique.data), experts, topk, tokens,
                 draft_prune_cutoff, draft_expert_budget, base_token_mask, eff_lead_mask,
-                s_lead_experts, route_scale, causal_decay));
+                eff_lead_experts, route_scale, causal_decay));
         }
 
-        constexpr std::int32_t kUpRowsPerSubWarp = 4;
-        constexpr std::int32_t kUpRowsPerCta     = kRowsPerCta * kUpRowsPerSubWarp; // 128 rows/CTA
-        const pdl::LaunchConfig up_cfg{
-            dim3(static_cast<std::uint32_t>((inter + kUpRowsPerCta - 1) / kUpRowsPerCta),
-                 static_cast<std::uint32_t>(total)),
-            dim3(kThreads), up_dedup_smem, stream};
-        CUDA_CHECK(pdl::launch_with(
-            pdl::Dependency::Serialized, up_cfg,
-            (tokens <= 4) ? mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 4>
-                          : ((tokens <= 8) ? mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 8>
-                                           : mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 12>),
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint64_t*>(table.data),
-            static_cast<const std::int32_t*>(u_expert.data),
-            static_cast<const std::int32_t*>(u_count.data),
-            static_cast<const std::int32_t*>(u_slots.data),
-            static_cast<const std::int32_t*>(u_toks.data),
-            static_cast<const std::int32_t*>(num_unique.data),
-            static_cast<__half*>(act.data), latent, inter, clamp_scale, slot_stride));
+        static const int s_narrow_a4_env = []() {
+            const char* s = std::getenv("INFERNIX_NARROW_MOE_A4");
+            if (s == nullptr || s[0] == '\0') return -1;
+            return (s[0] == '1') ? 1 : 0;
+        }();
+        const bool use_narrow_omma =
+            ((s_narrow_a4_env >= 0) ? (s_narrow_a4_env == 1) : allow_a4) &&
+            (latent % 64 == 0) && (inter % 64 == 0);
 
-        constexpr std::int32_t kDownRowsPerSubWarp = 1;
-        constexpr std::int32_t kDownRowsPerCta     = kRowsPerCta * kDownRowsPerSubWarp; // 32 rows/CTA
-        const pdl::LaunchConfig down_cfg{
-            dim3(static_cast<std::uint32_t>((latent + kDownRowsPerCta - 1) / kDownRowsPerCta),
-                 static_cast<std::uint32_t>(total)),
-            dim3(kThreads), down_dedup_smem, stream};
-        CUDA_CHECK(pdl::launch_with(
-            pdl::Dependency::Serialized, down_cfg,
-            (tokens <= 4)
-                ? mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 4>
-                : ((tokens <= 8)
-                       ? mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 8>
-                       : mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 12>),
-            static_cast<const __half*>(act.data),
-            static_cast<const std::uint64_t*>(table.data),
-            static_cast<const std::int32_t*>(u_expert.data),
-            static_cast<const std::int32_t*>(u_count.data),
-            static_cast<const std::int32_t*>(u_slots.data),
-            static_cast<const std::int32_t*>(num_unique.data),
-            static_cast<__nv_bfloat16*>(part.data), latent, inter, slot_stride));
+        if (use_narrow_omma) {
+            Tensor x_codes    = workspace->alloc(DType::U8, {latent >> 1, tokens});
+            Tensor x_scales   = workspace->alloc(DType::U8, {latent >> 5, tokens});
+            Tensor act_codes  = workspace->alloc(DType::U8, {inter >> 1, total});
+            Tensor act_scales = workspace->alloc(DType::U8, {inter >> 5, total});
+
+            const pdl::LaunchConfig qx_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(256), 0,
+                                           stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, qx_cfg, mxfp4_quantize_bf16_kernel,
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<std::uint8_t*>(x_codes.data),
+                static_cast<std::uint8_t*>(x_scales.data), latent, tokens));
+
+            constexpr std::int32_t kUpOmmaWarps = 8;
+            constexpr std::int32_t kUpOmmaRows  = kUpOmmaWarps * 16; // 128 rows/CTA -> 32 CTAs/exp
+            const pdl::LaunchConfig up_cfg{
+                dim3(static_cast<std::uint32_t>((inter + kUpOmmaRows - 1) / kUpOmmaRows),
+                     static_cast<std::uint32_t>(total)),
+                dim3(kUpOmmaWarps * 32), 0, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Programmatic, up_cfg,
+                mxfp4_moe_dedup_omma_kernel<true, kUpOmmaWarps>,
+                static_cast<const std::uint8_t*>(x_codes.data),
+                static_cast<const std::uint8_t*>(x_scales.data),
+                static_cast<const std::uint64_t*>(table.data),
+                static_cast<const std::int32_t*>(u_expert.data),
+                static_cast<const std::int32_t*>(u_count.data),
+                static_cast<const std::int32_t*>(u_slots.data),
+                static_cast<const std::int32_t*>(u_toks.data),
+                static_cast<const std::int32_t*>(num_unique.data),
+                static_cast<std::uint8_t*>(act_codes.data),
+                static_cast<std::uint8_t*>(act_scales.data),
+                static_cast<__nv_bfloat16*>(nullptr), inter, latent, clamp_scale, slot_stride));
+
+            constexpr std::int32_t kDnOmmaWarps = 4;
+            constexpr std::int32_t kDnOmmaRows  = kDnOmmaWarps * 16; // 64 rows/CTA -> 12 CTAs/exp
+            const pdl::LaunchConfig down_cfg{
+                dim3(static_cast<std::uint32_t>((latent + kDnOmmaRows - 1) / kDnOmmaRows),
+                     static_cast<std::uint32_t>(total)),
+                dim3(kDnOmmaWarps * 32), 0, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Programmatic, down_cfg,
+                mxfp4_moe_dedup_omma_kernel<false, kDnOmmaWarps>,
+                static_cast<const std::uint8_t*>(act_codes.data),
+                static_cast<const std::uint8_t*>(act_scales.data),
+                static_cast<const std::uint64_t*>(table.data),
+                static_cast<const std::int32_t*>(u_expert.data),
+                static_cast<const std::int32_t*>(u_count.data),
+                static_cast<const std::int32_t*>(u_slots.data),
+                static_cast<const std::int32_t*>(u_toks.data),
+                static_cast<const std::int32_t*>(num_unique.data),
+                static_cast<std::uint8_t*>(nullptr),
+                static_cast<std::uint8_t*>(nullptr),
+                static_cast<__nv_bfloat16*>(part.data), latent, inter, clamp_scale, slot_stride));
+        } else {
+            constexpr std::int32_t kUpRowsPerSubWarp = 4;
+            constexpr std::int32_t kUpRowsPerCta     = kRowsPerCta * kUpRowsPerSubWarp; // 128 rows/CTA
+            const pdl::LaunchConfig up_cfg{
+                dim3(static_cast<std::uint32_t>((inter + kUpRowsPerCta - 1) / kUpRowsPerCta),
+                     static_cast<std::uint32_t>(total)),
+                dim3(kThreads), up_dedup_smem, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Programmatic, up_cfg,
+                (tokens <= 4) ? mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 4>
+                              : ((tokens <= 8) ? mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 8>
+                                               : mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 12>),
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint64_t*>(table.data),
+                static_cast<const std::int32_t*>(u_expert.data),
+                static_cast<const std::int32_t*>(u_count.data),
+                static_cast<const std::int32_t*>(u_slots.data),
+                static_cast<const std::int32_t*>(u_toks.data),
+                static_cast<const std::int32_t*>(num_unique.data),
+                static_cast<__half*>(act.data), latent, inter, clamp_scale, slot_stride));
+
+            constexpr std::int32_t kDownRowsPerSubWarp = 1;
+            constexpr std::int32_t kDownRowsPerCta     = kRowsPerCta * kDownRowsPerSubWarp; // 32 rows/CTA
+            const pdl::LaunchConfig down_cfg{
+                dim3(static_cast<std::uint32_t>((latent + kDownRowsPerCta - 1) / kDownRowsPerCta),
+                     static_cast<std::uint32_t>(total)),
+                dim3(kThreads), down_dedup_smem, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Programmatic, down_cfg,
+                (tokens <= 4)
+                    ? mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 4>
+                    : mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 8>,
+                static_cast<const __half*>(act.data),
+                static_cast<const std::uint64_t*>(table.data),
+                static_cast<const std::int32_t*>(u_expert.data),
+                static_cast<const std::int32_t*>(u_count.data),
+                static_cast<const std::int32_t*>(u_slots.data),
+                static_cast<const std::int32_t*>(num_unique.data),
+                static_cast<__nv_bfloat16*>(part.data), latent, inter, slot_stride));
+        }
 
         if (normed_out != nullptr && rmsnorm_weight != nullptr && latent <= 1024) {
             const pdl::LaunchConfig reduce_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(256),
                                                0, stream};
             CUDA_CHECK(pdl::launch_with(
-                pdl::Dependency::Serialized, reduce_cfg, mxfp4_moe_reduce_rmsnorm_kernel,
+                pdl::Dependency::Programmatic, reduce_cfg, mxfp4_moe_reduce_rmsnorm_kernel,
                 static_cast<const __nv_bfloat16*>(part.data),
                 static_cast<const float*>(wt_eff.data),
                 static_cast<const __nv_bfloat16*>(rmsnorm_weight->data),
@@ -197,7 +269,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
         dim3(static_cast<std::uint32_t>((inter + kRowsPerCta - 1) / kRowsPerCta),
              static_cast<std::uint32_t>(topk), static_cast<std::uint32_t>(tokens)),
         dim3(kThreads), up_smem, stream};
-    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, up_cfg, mxfp4_moe_up_kernel<kWarps>,
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic, up_cfg, mxfp4_moe_up_kernel<kWarps>,
                                 static_cast<const __nv_bfloat16*>(x.data),
                                 static_cast<const std::int32_t*>(idx.data),
                                 static_cast<const std::uint64_t*>(table.data),
@@ -207,7 +279,8 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
         dim3(static_cast<std::uint32_t>((latent + kRowsPerCta - 1) / kRowsPerCta),
              static_cast<std::uint32_t>(topk), static_cast<std::uint32_t>(tokens)),
         dim3(kThreads), down_smem, stream};
-    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, down_cfg, mxfp4_moe_down_kernel<kWarps>,
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic, down_cfg,
+                                mxfp4_moe_down_kernel<kWarps>,
                                 static_cast<const __half*>(act.data),
                                 static_cast<const std::int32_t*>(idx.data),
                                 static_cast<const std::uint64_t*>(table.data),
@@ -217,7 +290,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
         const pdl::LaunchConfig reduce_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(256), 0,
                                            stream};
         CUDA_CHECK(pdl::launch_with(
-            pdl::Dependency::Serialized, reduce_cfg, mxfp4_moe_reduce_rmsnorm_kernel,
+            pdl::Dependency::Programmatic, reduce_cfg, mxfp4_moe_reduce_rmsnorm_kernel,
             static_cast<const __nv_bfloat16*>(part.data), static_cast<const float*>(wt.data),
             static_cast<const __nv_bfloat16*>(rmsnorm_weight->data),
             static_cast<__nv_bfloat16*>(normed_out->data), latent, topk, rmsnorm_eps));
@@ -261,7 +334,7 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
     const bool use_a4 = want_a4 && (latent % 64 == 0) && (inter % 64 == 0);
     // A4 OMMA uses 4x smaller act storage (MXFP4) so up to 16384-token chunks fit cleanly and
     // amortize routed expert weight reads across long-context prefills; BF16 path stays at 2048.
-    const std::int32_t kMaxChunk = use_a4 ? 16384 : 2048;
+    const std::int32_t kMaxChunk = use_a4 ? 32768 : 2048;
     const std::int32_t tile_m =
         use_a4 ? mxfp4_a4_detail::kTileM : mxfp4_moe_prefill_detail::kTileM;
 

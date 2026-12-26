@@ -47,6 +47,17 @@ struct ExpertParameters {
     Weight w1, w2; // MXFP4 g32: [intermediate, latent], [latent, intermediate]
 };
 
+struct HostExpertView {
+    const void* w1_qdata        = nullptr;
+    const void* w1_scales       = nullptr;
+    const void* w2_qdata        = nullptr;
+    const void* w2_scales       = nullptr;
+    std::size_t w1_qdata_bytes  = 0;
+    std::size_t w1_scales_bytes = 0;
+    std::size_t w2_qdata_bytes  = 0;
+    std::size_t w2_scales_bytes = 0;
+};
+
 struct MoeParameters {
     Tensor gate;             // BF16 [hidden, experts] (storage [experts, hidden])
     Tensor router_biases;    // FP32 [experts]
@@ -56,6 +67,10 @@ struct MoeParameters {
     Tensor shortcut_norm;    // BF16 [hidden]
     Tensor shortcut_reader;  // BF16 [streams], invalid for the MTP layer
     std::vector<ExpertParameters> experts;
+    // True when routed experts are host-resident (HostPinned) and served via NemoChonkExpertCache.
+    bool offloaded               = false;
+    std::uint32_t moe_layer_idx  = 0;
+    std::vector<HostExpertView> host_experts;
     // I64 [experts * 4]: {w1 codes, w1 scales, w2 codes, w2 scales} device pointers per expert,
     // the one-token slot-dispatch expert GEMV's table.
     Tensor expert_table;
@@ -131,8 +146,8 @@ struct Parameters {
     Weight token_embedding; // BF16 [hidden, vocab] feature-major view of the [vocab, hidden] table
     LinearParameters output_head;
     std::optional<Weight> output_head_screen; // 2-bit q2_g64_fp16 certified exact screen for target/MTP argmax
-    // Had-32 tiered LM head (3-bit hot + 1-bit cold): used for DFlash2 draft proposals (0 trunk
-    // KL), and on the target only when explicitly opted in via INFERNIX_TIERED_LM_HEAD=1.
+    // Had-32 tiered LM head (32K 3-bit hot + 1-bit cold): used for target/MTP/DFlash2 by
+    // default, or DFlash2 draft proposals only when INFERNIX_TIERED_LM_HEAD=0.
     std::optional<ops::TieredLmHeadWeights> output_head_tiered;
     bool tiered_head_for_target = false;
     Tensor final_norm;
@@ -141,6 +156,8 @@ struct Parameters {
     std::optional<MtpParameters> mtp;
     std::optional<VisionParameters> vision;
     std::optional<DFlash2Parameters> dflash2;
+    std::uint32_t moe_layer_count = 0;
+    bool has_offloaded_experts    = false;
 
     explicit Parameters(const Model& model);
     ~Parameters();

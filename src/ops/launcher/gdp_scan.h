@@ -44,7 +44,11 @@ void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_
                                            const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
                                            Tensor& vc, Tensor& decay, Tensor& beta,
                                            cudaStream_t stream,
-                                           const Tensor* tree_rows = nullptr);
+                                           const Tensor* tree_rows = nullptr,
+                                           const std::uint64_t* vout_rec_ptrs = nullptr,
+                                           const std::uint64_t* knorm_rec_ptrs = nullptr,
+                                           const std::uint64_t* decay_rec_ptrs = nullptr,
+                                           const std::uint64_t* beta_rec_ptrs = nullptr);
 
 void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
                                    std::int32_t tokens_per_lane, const Tensor& q_norm,

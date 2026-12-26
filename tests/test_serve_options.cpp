@@ -1358,6 +1358,14 @@ int main() {
                               example.kv_cache == infernix::KvCacheStorage::Int8Group64,
                           "infernix.example.toml does not configure infernix-serve as written");
 
+        const ServeOptions nemochonk_5090 = parse(
+            {"infernix-serve", "nemochonk.infernix", "--config",
+             std::string(INFERNIX_SOURCE_DIR) + "/recipes/nemochonk-nano-5090.toml"});
+        failures += check(nemochonk_5090.restore_tool_reasoning &&
+                              nemochonk_5090.reasoning_effort == infernix::ReasoningEffort::High &&
+                              nemochonk_5090.model_id_override == std::optional<std::string>("nemochonk-nano"),
+                          "recipes/nemochonk-nano-5090.toml did not enable restore-tool-reasoning");
+
         // A repeatable option takes an array; the command line's values add to the file's.
         const ServeOptions repeated =
             parse({"infernix-serve", "model.ninfer", "--config",

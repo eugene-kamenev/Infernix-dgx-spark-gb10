@@ -47,10 +47,11 @@ public:
     explicit Bindings(artifact::Binder& binder, std::size_t base_index = 0)
         : binder_(binder), base_index_(base_index) {}
 
-    WeightId parameter(std::string name, Shape shape, std::optional<QType> exact_format = {}) {
+    WeightId parameter(std::string name, Shape shape, std::optional<QType> exact_format = {},
+                       Residency residency = Residency::Device) {
         if (ids_.contains(name)) { throw ArtifactError(name + ": duplicate parameter declaration"); }
         PendingWeight pending;
-        pending.reference = binder_.parameter(name, shape, Residency::Device, exact_format);
+        pending.reference = binder_.parameter(name, shape, residency, exact_format);
         const WeightId id{base_index_ + weights.size()};
         ids_.emplace(name, id);
         weights.push_back(std::move(pending));
@@ -94,7 +95,8 @@ ConnectionWeights bind_connection(Bindings& b, const std::string& p, std::uint32
     return out;
 }
 
-MoeWeights bind_moe(Bindings& b, const Config& c, const std::string& p, bool wide_residual_reader) {
+MoeWeights bind_moe(Bindings& b, const Config& c, const std::string& p, bool wide_residual_reader,
+                    Residency expert_residency = Residency::Device) {
     const auto& t             = c.text;
     const std::uint64_t h     = t.hidden_size;
     const std::uint64_t inter = t.moe.intermediate;
@@ -114,8 +116,8 @@ MoeWeights bind_moe(Bindings& b, const Config& c, const std::string& p, bool wid
     out.experts.resize(t.moe.experts);
     for (std::uint32_t e = 0; e < t.moe.experts; ++e) {
         const std::string ep = p + "experts/" + std::to_string(e) + "/";
-        out.experts[e].w1   = b.parameter(ep + "w1", {inter, latent}, QType::MXFP4_E2M1_G32_E8M0);
-        out.experts[e].w2   = b.parameter(ep + "w2", {latent, inter}, QType::MXFP4_E2M1_G32_E8M0);
+        out.experts[e].w1   = b.parameter(ep + "w1", {inter, latent}, QType::MXFP4_E2M1_G32_E8M0, expert_residency);
+        out.experts[e].w2   = b.parameter(ep + "w2", {latent, inter}, QType::MXFP4_E2M1_G32_E8M0, expert_residency);
     }
     return out;
 }
@@ -134,7 +136,8 @@ IndexerWeights bind_indexer(Bindings& b, const Config& c, const std::string& p) 
     return out;
 }
 
-BlockWeights bind_block(Bindings& b, const Config& c, std::uint32_t layer) {
+BlockWeights bind_block(Bindings& b, const Config& c, std::uint32_t layer,
+                        Residency expert_residency = Residency::Device) {
     const auto& t              = c.text;
     const std::uint64_t h      = t.hidden_size;
     const std::string p        = "text/layers/" + std::to_string(layer) + "/";
@@ -185,12 +188,13 @@ BlockWeights bind_block(Bindings& b, const Config& c, std::uint32_t layer) {
         out.dense.w1 = b.linear(w1_name, {intermediate, h});
         out.dense.w2 = b.linear(p + "mlp/w2", {h, intermediate});
     } else if (out.is_moe) {
-        out.moe = bind_moe(b, c, p + "moe/", true);
+        out.moe = bind_moe(b, c, p + "moe/", true, expert_residency);
     }
     return out;
 }
 
-MtpLayerWeights bind_mtp_layer(Bindings& b, const Config& c, std::uint32_t layer) {
+MtpLayerWeights bind_mtp_layer(Bindings& b, const Config& c, std::uint32_t layer,
+                               Residency expert_residency = Residency::Device) {
     const auto& t              = c.text;
     const std::uint64_t h      = t.hidden_size;
     const std::string p        = "mtp/layers/" + std::to_string(layer) + "/";
@@ -204,12 +208,13 @@ MtpLayerWeights bind_mtp_layer(Bindings& b, const Config& c, std::uint32_t layer
     out.attention.wo   = b.linear(p + "attention/wo", {h, a.query_width()});
     out.has_indexer    = b.contains(p + "attention/indexer/wq_b");
     if (out.has_indexer) { out.indexer = bind_indexer(b, c, p + "attention/indexer/"); }
-    if (c.mtp && c.mtp->is_moe) { out.moe = bind_moe(b, c, p + "moe/", false); }
+    if (c.mtp && c.mtp->is_moe) { out.moe = bind_moe(b, c, p + "moe/", false, expert_residency); }
     return out;
 }
 
-TextWeights bind_text(Bindings& b, const Config& c, bool load_vision) {
+TextWeights bind_text(Bindings& b, const Config& c, bool load_vision, bool offload_experts) {
     const auto& t = c.text;
+    const Residency expert_residency = offload_experts ? Residency::HostPinned : Residency::Device;
     TextWeights out;
     out.token_embedding        = b.direct("text/token_embedding", {t.vocab_size, t.hidden_size}, QType::BF16);
     out.output_head            = b.linear("text/output_head", {t.vocab_size, t.hidden_size});
@@ -218,14 +223,14 @@ TextWeights bind_text(Bindings& b, const Config& c, bool load_vision) {
 
     out.layers.resize(t.num_hidden_layers);
     for (std::uint32_t layer = 0; layer < t.num_hidden_layers; ++layer) {
-        out.layers[layer] = bind_block(b, c, layer);
+        out.layers[layer] = bind_block(b, c, layer, expert_residency);
     }
 
     if (c.mtp) {
         MtpWeights mtp;
         mtp.layers.resize(c.mtp->layers);
         for (std::uint32_t layer = 0; layer < c.mtp->layers; ++layer) {
-            mtp.layers[layer] = bind_mtp_layer(b, c, layer);
+            mtp.layers[layer] = bind_mtp_layer(b, c, layer, expert_residency);
         }
         mtp.input_projection = b.linear("mtp/input_projection", {t.hidden_size, 2 * t.hidden_size});
         mtp.final_norm       = b.direct("mtp/final_norm", {t.hidden_size}, QType::BF16);
@@ -331,6 +336,10 @@ std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes +
            (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0U);
 }
+std::uint64_t LoadPlan::pinned_bytes() const {
+    return impl_->materialization.pinned_capacity_bytes +
+           (impl_->draft_materialization ? impl_->draft_materialization->pinned_capacity_bytes : 0U);
+}
 
 const FrontendResources& LoadPlan::resources() const { return impl_->resources; }
 
@@ -366,7 +375,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     }
     artifact::Binder binder(reader);
     Bindings bindings(binder);
-    out->weights   = bind_text(bindings, out->config, out->options.vision);
+    out->weights   = bind_text(bindings, out->config, out->options.vision, out->options.offload_experts);
     out->pending   = std::move(bindings.weights);
     out->resources = bind_resources(binder, out->config);
     if (out->config.dflash2) {

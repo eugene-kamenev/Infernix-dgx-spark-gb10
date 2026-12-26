@@ -152,12 +152,12 @@ void wide_residual_write_read2_launch(const Tensor& streams, const Tensor& updat
         if (write_out) {
             if (has_second) {
                 CUDA_CHECK(pdl::launch_with(
-                    pdl::Dependency::Serialized, cfg,
+                    pdl::Dependency::Programmatic, cfg,
                     wide_residual_write_read2_3072_kernel<kThreads, true, true>, s_in, u_in, wl, rl,
                     rd1, w1, rd2, w2, s_out, o1, o2, streams_count, max_forget, eps));
             } else {
                 CUDA_CHECK(pdl::launch_with(
-                    pdl::Dependency::Serialized, cfg,
+                    pdl::Dependency::Programmatic, cfg,
                     wide_residual_write_read2_3072_kernel<kThreads, false, true>, s_in, u_in, wl,
                     rl, rd1, w1, nullptr, nullptr, s_out, o1, nullptr, streams_count, max_forget,
                     eps));
@@ -165,12 +165,12 @@ void wide_residual_write_read2_launch(const Tensor& streams, const Tensor& updat
         } else {
             if (has_second) {
                 CUDA_CHECK(pdl::launch_with(
-                    pdl::Dependency::Serialized, cfg,
+                    pdl::Dependency::Programmatic, cfg,
                     wide_residual_write_read2_3072_kernel<kThreads, true, false>, s_in, u_in, wl,
                     rl, rd1, w1, rd2, w2, nullptr, o1, o2, streams_count, max_forget, eps));
             } else {
                 CUDA_CHECK(pdl::launch_with(
-                    pdl::Dependency::Serialized, cfg,
+                    pdl::Dependency::Programmatic, cfg,
                     wide_residual_write_read2_3072_kernel<kThreads, false, false>, s_in, u_in, wl,
                     rl, rd1, w1, nullptr, nullptr, nullptr, o1, nullptr, streams_count, max_forget,
                     eps));

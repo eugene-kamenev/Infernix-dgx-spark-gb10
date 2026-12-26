@@ -15,7 +15,7 @@ void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const
                      std::uint64_t base_token_mask, float route_scale,
                      const Tensor* rmsnorm_weight, float rmsnorm_eps, Tensor* normed_out,
                      bool causal_decay, std::int32_t batch_lanes,
-                     std::uint64_t lead_token_mask) {
+                     std::uint64_t lead_token_mask, bool allow_a4) {
     const std::int32_t tokens = x.ne[1];
     if (x.data == nullptr || x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[0] != latent ||
         tokens <= 0) {
@@ -66,7 +66,7 @@ void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const
     detail::mxfp4_moe_batch_launch(x, idx, wt, table, experts, topk, latent, inter, clamp_scale, act,
                                    part, acc, stream, workspace, allow_draft_prune, base_token_mask,
                                    route_scale, rmsnorm_weight, rmsnorm_eps, normed_out,
-                                   causal_decay, batch_lanes, lead_token_mask);
+                                   causal_decay, batch_lanes, lead_token_mask, allow_a4);
 }
 
 void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,

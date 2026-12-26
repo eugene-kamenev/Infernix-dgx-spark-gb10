@@ -13,6 +13,9 @@ overrides.
 | `inkling2-mini.toml` | Inkling 2 Mini | `--inkling2` | `presets/inkling2-mini.sh` |
 | `nemochonk-nano.toml` | NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 | `--nemochonk-nano` | `presets/nemochonk-nano.sh` |
 | `muse-glimmer-1.5-30b.toml` | Muse Glimmer 1.5 30B NVFP4 | `--muse-glimmer` | `presets/muse-glimmer.sh` |
+| `nemochonk-nano-fastest.toml` | NemoChonk-Nano-95B-A7B-Preview (upstream 8-lane 262K DFlash2) | `--nemochonk-nano` | `presets/nemochonk-nano-fast.sh` |
+| `nemochonk-nano-mtp.toml` | NemoChonk-Nano-95B-A7B-Preview (upstream 8-lane 262K MTP) | `--nemochonk-nano` | `presets/nemochonk-nano-mtp.sh` |
+| `nemochonk-nano-5090.toml` | NemoChonk-Nano-95B-A7B-Preview (RTX 5090 host expert offload) | `--nemochonk-nano` | manual `--config` |
 
 ## Selected profiles
 

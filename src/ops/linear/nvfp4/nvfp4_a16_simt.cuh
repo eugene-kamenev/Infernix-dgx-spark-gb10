@@ -211,7 +211,7 @@ compute_nvfp4_simt_rows(const __nv_bfloat16* __restrict__ x, const std::uint8_t*
 template <class Schedule, class Output, class Epilogue, class Rows>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_simt_kernel(
-    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const __nv_bfloat16* x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, float alpha, Output output, Epilogue epilogue,
     Rows policy, int rows, int tokens) {
     using Geometry             = Nvfp4Geometry<128, Schedule::kStaticK>;
@@ -238,6 +238,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int token0 = tt * Schedule::kBlockTokens;
     __shared__ Nvfp4A16SimtSharedStorage<Geometry, ActiveTokens, Schedule> shared;
     nvfp4_stage_a16_scales<Geometry, Schedule>(scales, shared.gemv, rb, rows, policy);
+    pdl::enter_streaming();
+    const auto* __restrict__ x_r = pdl::after_wait_restrict(x);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int rg = warp / Schedule::kWarpsPerRow, wr = warp % Schedule::kWarpsPerRow;
     const int local0 = rg * Schedule::kRowsPerWarp;
@@ -247,7 +249,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         parent[r] = nvfp4_a16_parent_row<Schedule>(rb, local0 + r, rows, policy);
     float acc[Schedule::kRowsPerWarp][Schedule::kBlockTokens][Schedule::kAccumulatorChains] = {};
     compute_nvfp4_simt_rows<Geometry, ActiveTokens, Schedule>(
-        x, codes, scales, shared, alpha, parent, local0, token0, wr, lane, acc, live);
+        x_r, codes, scales, shared, alpha, parent, local0, token0, wr, lane, acc, live);
+    pdl::trigger_dependents();
     float totals[Schedule::kRowsPerWarp][Schedule::kBlockTokens];
 #pragma unroll
     for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {

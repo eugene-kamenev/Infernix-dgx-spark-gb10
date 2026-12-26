@@ -175,4 +175,190 @@ void indexer_expand_cached_idx_launch(const Tensor& cached_idx, Tensor& out_idx,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void indexer_pool_q_blk8_batch_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                      const Tensor& q, const Tensor& wts, Tensor& q_blk,
+                                      Tensor& wts_blk, Tensor& len_blk,
+                                      const DsaIndexerBatchDesc& desc, cudaStream_t stream,
+                                      Tensor* coarse_len_blk, std::int32_t coarse_group,
+                                      Tensor* fine_len_blk, std::int32_t fine_cand) {
+    const std::int32_t d = q.ne[0], h = q.ne[1];
+    indexer_pool_q_blk8_batch_kernel<<<static_cast<std::uint32_t>(lanes), 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(wts.data),
+        static_cast<__nv_bfloat16*>(q_blk.data), static_cast<__nv_bfloat16*>(wts_blk.data),
+        static_cast<std::int32_t*>(len_blk.data),
+        coarse_len_blk != nullptr ? static_cast<std::int32_t*>(coarse_len_blk->data) : nullptr,
+        coarse_group,
+        fine_len_blk != nullptr ? static_cast<std::int32_t*>(fine_len_blk->data) : nullptr,
+        fine_cand, desc, d, h, tokens_per_lane, lanes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_scores_batch_launch(std::int32_t lanes, const Tensor& q,
+                                 const DsaIndexerBatchDesc& desc, const Tensor& wts, Tensor& out,
+                                 std::int32_t heads, std::int32_t head_dim, float wts_scale,
+                                 bool fp8_k, std::int32_t max_n, cudaStream_t stream) {
+    (void)head_dim;
+    const std::int32_t out_stride = out.ne[0];
+    const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((max_n + 63) / 64), 1U,
+                                     static_cast<std::uint32_t>(lanes)),
+                                dim3(256), 0, stream};
+    auto kernel = fp8_k ? indexer_scores_tc_d128_batch_kernel<true>
+                        : indexer_scores_tc_d128_batch_kernel<false>;
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, kernel,
+                                static_cast<const __nv_bfloat16*>(q.data), desc,
+                                static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
+                                static_cast<float*>(out.data), heads, out_stride, lanes));
+}
+
+void indexer_scores_gathered_batch_launch(std::int32_t lanes, const Tensor& q,
+                                          const DsaIndexerBatchDesc& desc, const Tensor& wts,
+                                          const Tensor& coarse_idx, std::int32_t group_size,
+                                          Tensor& out, std::int32_t heads, std::int32_t head_dim,
+                                          float wts_scale, bool fp8_k, cudaStream_t stream) {
+    (void)head_dim;
+    const std::int32_t k_coarse = coarse_idx.ne[0];
+    const std::int32_t n_cand   = out.ne[0];
+    const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n_cand + 63) / 64), 1U,
+                                     static_cast<std::uint32_t>(lanes)),
+                                dim3(256), 0, stream};
+    auto kernel = fp8_k ? indexer_scores_gathered_tc_d128_batch_kernel<true>
+                        : indexer_scores_gathered_tc_d128_batch_kernel<false>;
+    CUDA_CHECK(pdl::launch_with(
+        pdl::Dependency::Serialized, cfg, kernel, static_cast<const __nv_bfloat16*>(q.data), desc,
+        static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
+        static_cast<const std::int32_t*>(coarse_idx.data), k_coarse, group_size,
+        static_cast<float*>(out.data), heads, lanes));
+}
+
+void indexer_broadcast_blk8_idx_batch_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                             const Tensor& idx_blk, Tensor& out_idx,
+                                             const DsaIndexerBatchDesc& desc, cudaStream_t stream,
+                                             const Tensor* coarse_idx, std::int32_t coarse_group) {
+    const std::int32_t k_pool = idx_blk.ne[0];
+    const std::int32_t top_k  = out_idx.ne[0];
+    const dim3 grid(static_cast<std::uint32_t>(tokens_per_lane),
+                    static_cast<std::uint32_t>(lanes));
+    if (coarse_idx != nullptr) {
+        indexer_broadcast_blk8_idx_batch_kernel<true><<<grid, 256, 0, stream>>>(
+            static_cast<const std::int32_t*>(idx_blk.data),
+            static_cast<const std::int32_t*>(coarse_idx->data), coarse_idx->ne[0], coarse_group,
+            static_cast<std::int32_t*>(out_idx.data), desc, top_k, k_pool, tokens_per_lane, lanes);
+    } else {
+        indexer_broadcast_blk8_idx_batch_kernel<false><<<grid, 256, 0, stream>>>(
+            static_cast<const std::int32_t*>(idx_blk.data), nullptr, 0, 0,
+            static_cast<std::int32_t*>(out_idx.data), desc, top_k, k_pool, tokens_per_lane, lanes);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_pool_q_blk8_batch_device_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                             const Tensor& q, const Tensor& wts, Tensor& q_blk,
+                                             Tensor& wts_blk, Tensor& len_blk,
+                                             const DsaGraphLayerDesc* d_desc, cudaStream_t stream,
+                                             Tensor* coarse_len_blk, std::int32_t coarse_group,
+                                             Tensor* fine_len_blk, std::int32_t fine_cand) {
+    const std::int32_t d = q.ne[0], h = q.ne[1];
+    indexer_pool_q_blk8_batch_device_kernel<<<static_cast<std::uint32_t>(lanes), 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(wts.data),
+        static_cast<__nv_bfloat16*>(q_blk.data), static_cast<__nv_bfloat16*>(wts_blk.data),
+        static_cast<std::int32_t*>(len_blk.data),
+        coarse_len_blk != nullptr ? static_cast<std::int32_t*>(coarse_len_blk->data) : nullptr,
+        coarse_group,
+        fine_len_blk != nullptr ? static_cast<std::int32_t*>(fine_len_blk->data) : nullptr,
+        fine_cand, d_desc, d, h, tokens_per_lane, lanes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_scores_batch_device_launch(std::int32_t lanes, const Tensor& q,
+                                        const DsaGraphLayerDesc* d_desc, bool use_coarse,
+                                        const Tensor& wts, Tensor& out, std::int32_t heads,
+                                        std::int32_t head_dim, float wts_scale, bool fp8_k,
+                                        std::int32_t bucket_n, cudaStream_t stream) {
+    (void)head_dim;
+    const std::int32_t out_stride = out.ne[0];
+    const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((bucket_n + 63) / 64), 1U,
+                                     static_cast<std::uint32_t>(lanes)),
+                                dim3(256), 0, stream};
+    auto kernel = use_coarse ? indexer_scores_tc_d128_batch_device_kernel<false, true>
+                             : (fp8_k ? indexer_scores_tc_d128_batch_device_kernel<true, false>
+                                      : indexer_scores_tc_d128_batch_device_kernel<false, false>);
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, kernel,
+                                static_cast<const __nv_bfloat16*>(q.data), d_desc,
+                                static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
+                                static_cast<float*>(out.data), heads, out_stride, lanes));
+}
+
+void indexer_scores_gathered_batch_device_launch(std::int32_t lanes, const Tensor& q,
+                                                 const DsaGraphLayerDesc* d_desc, const Tensor& wts,
+                                                 const Tensor& coarse_idx, std::int32_t group_size,
+                                                 Tensor& out, std::int32_t heads,
+                                                 std::int32_t head_dim, float wts_scale, bool fp8_k,
+                                                 cudaStream_t stream) {
+    (void)head_dim;
+    const std::int32_t k_coarse = coarse_idx.ne[0];
+    const std::int32_t n_cand   = out.ne[0];
+    const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n_cand + 63) / 64), 1U,
+                                     static_cast<std::uint32_t>(lanes)),
+                                dim3(256), 0, stream};
+    auto kernel = fp8_k ? indexer_scores_gathered_tc_d128_batch_device_kernel<true>
+                        : indexer_scores_gathered_tc_d128_batch_device_kernel<false>;
+    CUDA_CHECK(pdl::launch_with(
+        pdl::Dependency::Serialized, cfg, kernel, static_cast<const __nv_bfloat16*>(q.data), d_desc,
+        static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
+        static_cast<const std::int32_t*>(coarse_idx.data), k_coarse, group_size,
+        static_cast<float*>(out.data), heads, lanes));
+}
+
+void indexer_broadcast_blk8_idx_batch_device_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                                    const Tensor& idx_blk, Tensor& out_idx,
+                                                    const DsaGraphLayerDesc* d_desc,
+                                                    cudaStream_t stream, const Tensor* coarse_idx,
+                                                    std::int32_t coarse_group) {
+    const std::int32_t k_pool = idx_blk.ne[0];
+    const std::int32_t top_k  = out_idx.ne[0];
+    const dim3 grid(static_cast<std::uint32_t>(tokens_per_lane),
+                    static_cast<std::uint32_t>(lanes));
+    if (coarse_idx != nullptr) {
+        indexer_broadcast_blk8_idx_batch_device_kernel<true><<<grid, 256, 0, stream>>>(
+            static_cast<const std::int32_t*>(idx_blk.data),
+            static_cast<const std::int32_t*>(coarse_idx->data), coarse_idx->ne[0], coarse_group,
+            static_cast<std::int32_t*>(out_idx.data), d_desc, top_k, k_pool, tokens_per_lane,
+            lanes);
+    } else {
+        indexer_broadcast_blk8_idx_batch_device_kernel<false><<<grid, 256, 0, stream>>>(
+            static_cast<const std::int32_t*>(idx_blk.data), nullptr, 0, 0,
+            static_cast<std::int32_t*>(out_idx.data), d_desc, top_k, k_pool, tokens_per_lane,
+            lanes);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_scores_unpooled_batch_device_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                                 const Tensor& q, const DsaGraphLayerDesc* d_desc,
+                                                 const Tensor& wts, Tensor& out, Tensor& out_lens,
+                                                 std::int32_t heads, std::int32_t head_dim,
+                                                 float wts_scale, bool fp8_k, std::int32_t bucket_n,
+                                                 const std::int32_t* tree_masks,
+                                                 cudaStream_t stream) {
+    (void)head_dim;
+    const std::int32_t out_stride = out.ne[0];
+    const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((bucket_n + 63) / 64),
+                                     static_cast<std::uint32_t>((tokens_per_lane + 3) / 4),
+                                     static_cast<std::uint32_t>(lanes)),
+                                dim3(256), 0, stream};
+    auto kernel = fp8_k ? indexer_scores_tc_d128_unpooled_batch_device_kernel<true>
+                        : indexer_scores_tc_d128_unpooled_batch_device_kernel<false>;
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, kernel,
+                                static_cast<const __nv_bfloat16*>(q.data), d_desc,
+                                static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
+                                static_cast<float*>(out.data), heads, out_stride,
+                                tokens_per_lane, lanes));
+    const dim3 mgrid(static_cast<std::uint32_t>(tokens_per_lane),
+                     static_cast<std::uint32_t>(lanes));
+    dsa_unpooled_lens_and_tree_mask_device_kernel<<<mgrid, 32, 0, stream>>>(
+        static_cast<float*>(out.data), static_cast<std::int32_t*>(out_lens.data), d_desc,
+        tree_masks, out_stride, tokens_per_lane, lanes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace infernix::ops::detail

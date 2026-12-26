@@ -1,0 +1,47 @@
+# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 GB10 MTP-only serving recipe:
+# 8 lanes at 262,144 max context sharing one dynamic 2,097,152-token VMM KV pool (main FP8 DSA +
+# MTP KV; prefix cache bounded separately by INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB, default 16384 MiB
+# on >=64 GiB UMA / 8192 MiB otherwise, 128 snapshot slots),
+# 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4; 8,192-token concurrent chunks
+# when decode-share > 0),
+# Pixtral + Mistral3 patch_merge multimodal vision (--vision) with 1 GiB LRU media cache, FP16 GDP
+# state, FP8 KV + indexer (PromptPv8 + QsaBlk8Pool + QsaHier64_16 >=32k decode / >=48k prefill),
+# INT8 wide residual (HcI8Residual), adaptive MTP + SuffixAutomaton n-gram.
+# Measured 2026-12-26 on GB10 (presets/nemochonk-nano-mtp.sh, INFERNIX_DRAFT_EXPERT_PRUNE=0.12,
+# INFERNIX_DRAFT_LEAD_EXPERTS=6 with lead_mask on all linear MTP verify columns,
+# DECODE/PREFILL_MOE_MASS_CAP=0.20, Modes 1–4 monolithic BatchDecodeGraph, MTP top-6/mc=0.28,
+# 64K draft shortlist, 1-sync d=1 sampled pair gate K<=3 / GB10 c_draft=0.08/0.14, MtpRows K=1
+# for B=5..8, incremental QsaHier64_16 >=32k decode / >=48k prefill, guarded compact masked LM
+# head, 1 GiB Pixtral media cache, opt-in INFERNIX_MTP_ROOT_FORK=0):
+#   llama-benchy pp2048 tg128 @ d0 / d8192 / d16384 / d64000 (--no-cache --runs 3):
+#     c=1: 114.4 / 120.1 / 110.6 / 111.8 tg t/s (4,099 / 6,336 / 6,737 / 6,727 pp t/s)
+#     c=2: 185.5 / 178.6 / 177.2 / 176.5 tg t/s
+#     c=4: 259.8 / 260.0 / 251.2 / 247.0 tg t/s
+#   llama-benchy pp512 tg128 @ d0 / d8192 (MtpRows K=1, --no-cache --runs 3):
+#     c=5: 287.6 / 272.1 tg t/s | c=6: 304.9 / 308.0 tg t/s | c=8: 359.3 / 359.1 tg t/s
+#   NIAH 64k: 32/32 PASS (55.8k) & 256/256 PASS (0 dup, 0 wrong; --default-thinking-budget 7000);
+#   tool-eval-bench (full 69, T=0.0): 96/100 (133/138, 0 safety warnings; matches PRUNE=0;
+#   98/100 with MASS_CAP=0).
+reasoning-effort = "high"
+reasoning-loop = "off"
+no-thinking-answer-room = true
+restore-tool-reasoning = true
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 1.0
+top-k = 0
+min-p = 0.005
+max-context = 262144
+max-concurrency = 8
+max-pending-requests = 7
+pending-timeout-ms = 60000
+kv-capacity = 2097152
+kv-dtype = "fp8"
+prefill-chunk = 20480
+default-max-tokens = 65536
+decode-share = 0.0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = "auto"
+vision = true
+model-id = "nemochonk-nano"

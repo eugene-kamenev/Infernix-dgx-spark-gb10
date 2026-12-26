@@ -142,7 +142,7 @@ private:
     // /v1/decide answer labels, computed from the loaded tokenizer when the service attaches.
     std::vector<DecideLabel> decide_labels_;
     OpenAIResponsesStore openai_responses_store_;
-    // --restore-tool-reasoning: the last 4,096 tool-calling Chat Completions responses' reasoning, at most
+    // --restore-tool-reasoning: the last 4,096 tool-calling OpenAI responses' reasoning, at most
     // 64 MiB of it.
     ReasoningStore reasoning_store_{4096, 64U << 20};
     OperationalLog operational_log_;

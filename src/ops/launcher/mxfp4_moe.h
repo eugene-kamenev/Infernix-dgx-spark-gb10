@@ -16,7 +16,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
                             const Tensor* rmsnorm_weight = nullptr, float rmsnorm_eps = 0.0F,
                             Tensor* normed_out = nullptr, bool causal_decay = true,
                             std::int32_t batch_lanes = 1,
-                            std::uint64_t lead_token_mask = 0ULL);
+                            std::uint64_t lead_token_mask = 0ULL, bool allow_a4 = false);
 
 void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& wt,
                               const Tensor& table, std::int32_t experts, std::int32_t topk,
