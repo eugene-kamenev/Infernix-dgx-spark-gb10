@@ -1,6 +1,6 @@
 # Infernix
 
-A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA DGX Spark** (`NVIDIA GB10`, `sm_121a`, 128 GB unified LPDDR5X, 64-bit Linux `aarch64`), based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer).
+A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA DGX Spark** (`NVIDIA GB10`, `sm_121a`, 128 GB unified LPDDR5X, 64-bit `aarch64`), based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer). The `sm_121a` build also admits Windows ARM64 hosts of the same GB10/N1X family (Linux `aarch64` is the validated reference).
 
 ## Features
 
@@ -8,8 +8,9 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 - **OpenAI & Anthropic HTTP Server**: `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/decide` with streaming, reasoning controls, tolerant tool-call recovery, and constrained decoding (JSON Schema, regex, GBNF, choice grammars).
 - **Multimodal Vision**: Built-in vision encoder support via `--vision`.
 - **Speculative Decoding**: Multi-Token Prediction (`--spec mtp`), DFlash2 companion drafting (`--spec dflash2 --draft-model`), and n-gram copy drafting.
+- **Muse Glimmer 1.5 30B**: Meta's NVFP4 vision-language model with its bundled DFlash2 drafter in one 19.3 GB artifact, served on DGX Spark at the native 1M-token window with INT8 KV, vision and 8 lanes (`./presets/muse-glimmer.sh`).
 - **LoRA Adapters**: Runtime Hugging Face PEFT LoRA loading via `--lora <dir|adapter_model.safetensors>` with adjustable strength via `--lora-scale <float>` (supports `Qwen4ExpForCausalLM` `lm_head` adapters and Inkling 2).
-- **Hybrid Prefix Cache & Quantized KV**: Content-addressed 64-token KV + GDN/conv state snapshots across GPU, host RAM, and disk, with 7 KV cache formats (`bf16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `k4v2`, `vq2`).
+- **Hybrid Prefix Cache & Quantized KV**: Content-addressed 64-token KV + GDN/conv state snapshots across GPU, host RAM, and disk, with 6 KV cache formats (`bf16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `k4v2`).
 
 ## Supported Models
 
@@ -20,8 +21,9 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
 | **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
-| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP, DFlash2, SuffixAutomaton n-gram, `262K` context (`./tools/download_models.sh --nemochonk-nano`). |
-| **NemoChonk-Nano-95B-A7B DFlash2** | `NemoChonkForCausalLM` (draft) | [eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix](https://huggingface.co/eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix) | Companion 5-layer NVFP4+Q8 DFlash2 draft artifact (`717.4 MiB`) for `NemoChonk-Nano-95B-A7B-Preview` via `--draft-model` (auto-attached by `./presets/nemochonk-nano-fast.sh`). |
+| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP, DFlash2, SuffixAutomaton n-gram, native `1M` context (`./tools/download_models.sh --nemochonk-nano`). |
+| **NemoChonk-Nano-95B-A7B DFlash2** | `NemoChonkForCausalLM` (draft) | [eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix](https://huggingface.co/eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix) | Companion 5-layer NVFP4+Q8 DFlash2 draft artifact (`752 MB`) for `NemoChonk-Nano-95B-A7B-Preview` via `--draft-model`; downloaded by `./tools/download_models.sh --nemochonk-nano`. |
+| **Muse Glimmer 1.5 30B** | `MuseGlimmerForConditionalGeneration` | [wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix) | NVFP4 (`19.3 GiB`, one file with text, vision and DFlash2 drafter), `--vision`, `--kv-dtype int8`, `--spec dflash2 --draft-tokens auto`, native `1M` context (`./tools/download_models.sh --muse-glimmer`; preset `./presets/muse-glimmer.sh`). |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
 
 Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be found at [https://huggingface.co/wallawalla47](https://huggingface.co/wallawalla47).
@@ -45,6 +47,28 @@ sudo apt-get update && sudo apt-get install -y \
 cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a
 ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench
 ```
+
+Infernix is a DGX Spark / N1X (`sm_121a`) port: configure rejects other CUDA
+architectures and non-aarch64 hosts. Linux `aarch64` is the validated platform;
+Windows ARM64 is admitted as a build host for the same `sm_121a` GB10/N1X hardware.
+
+#### Windows ARM64 (N1X-class)
+
+Windows ARM64 uses the same `sm_121a` target and is not yet validated in the Linux reference
+environment. It needs an ARM64 Visual Studio toolchain, CUDA 13, CMake/Ninja and a vcpkg
+`arm64-windows` tree with FFmpeg, libjpeg-turbo, curl and zlib. `FindFFMPEG.cmake` reads
+`VCPKG_ROOT` and `VCPKG_TARGET_TRIPLET`:
+
+```powershell
+$env:VCPKG_ROOT = 'C:\vcpkg'
+$env:VCPKG_TARGET_TRIPLET = 'arm64-windows'
+vcpkg install ffmpeg:arm64-windows libjpeg-turbo:arm64-windows curl:arm64-windows zlib:arm64-windows
+cmake -B build-windows -G "Ninja Multi-Config" -DCMAKE_CUDA_ARCHITECTURES=121a -DBUILD_TESTING=OFF
+cmake --build build-windows --config Release --parallel
+```
+
+The native PNG path, Win32 overlapped file I/O, DXGI memory budget and UTF-8 manifest are used
+on that host. The ARM64 packaging helper is `packaging/windows/package_release.ps1`.
 
 > [`Dockerfile`](Dockerfile) is untested; native host builds are recommended.
 
@@ -70,27 +94,37 @@ See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](do
 
 ### Serving Recipes & Launch Presets
 
-Ready-to-use server configurations live in [`recipes/`](recipes/README.md): TOML files read by
-`infernix-serve --config`, one per window and concurrency plan for `Qwen3.8-Flash-Next`,
-`Qwen4-35B-A3B`, and Inkling 2 Mini. Each recipe fixes the KV dtype, expert activation policy,
-context window, lane count, prefill chunk, n-gram cache, and speculation profile. The scripts in
-[`presets/`](presets/README.md) start the server with one recipe and its matching artifact:
+Ready-to-use server configurations live in [`recipes/`](recipes/README.md): one TOML file read by
+`infernix-serve --config` for each supported model, paired with one launcher in
+[`presets/`](presets/README.md). Each recipe fixes the KV dtype, expert activation policy, context
+window, lane count, prefill chunk, n-gram cache, and speculation profile; the launchers select the
+matching artifact and companion files:
 
 ```bash
 ninja -C build-native infernix-serve
 
-# Qwen4-35B-A3B (FastQ-RHT16): one session at the full native 1M-token window
-./presets/qwen4-35b-a3b-1m-1lane.sh
+# Qwen4-35B-A3B (FastQ-RHT16): 4 lanes at the native 1M window, INT8 KV auto pool, DFlash2-IncoAI, --ban-cjk
+./tools/download_models.sh --qwen4
+./presets/qwen4-35b-a3b.sh
 
-# Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token KV pool, on port 8000
-PORT=8000 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh
+# Qwen3.8-Flash-Next (FastQ-RHT16): 8 lanes at native 262K, 2M NVFP4 KV pool, DFlash2
+./tools/download_models.sh --qwen
+./presets/qwen3.8-fastq.sh
 
-# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4): 8 lanes at 262K context (2M shared VMM KV pool)
+# Inkling 2 Mini: 4 lanes at the native 1M window, 4M INT8 KV pool, DFlash2, vision
+./tools/download_models.sh --inkling2
+./presets/inkling2-mini.sh
+
+# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4) + DFlash2 drafter: 4 lanes at the native 1M context
 ./tools/download_models.sh --nemochonk-nano
-hf download eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix --local-dir models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano.sh
+# Upstream 8-lane 262K fast/MTP launchers are also preserved:
 HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
-# Or native adaptive MTP (no companion drafter required):
 HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-mtp.sh
+
+# Muse Glimmer 1.5 30B (NVFP4): 8 lanes at the native 1M-token window, INT8 KV, DFlash2 and vision
+./tools/download_models.sh --muse-glimmer
+./presets/muse-glimmer.sh
 ```
 
 The presets resolve artifacts from `<repo>/models` by default. To serve from a shared model
@@ -98,7 +132,7 @@ directory, set `MODELS_DIR`, or point `MODEL` and `NGRAM` at the artifact and n-
 directly:
 
 ```bash
-MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-262k-1lane.sh
+MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b.sh
 ```
 
 Recipes can also be invoked without a preset. The artifact and n-gram volume always go on the
@@ -108,7 +142,7 @@ command line; the TOML keys are the long option names without the leading `--`:
 INFERNIX_EXPERTS_ON_GPU=1 \
 ./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
   --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
-  --config recipes/qwen4-35b-a3b-1m-1lane.toml
+  --config recipes/qwen4-35b-a3b.toml
 ```
 
 Command-line options override the recipe file, but a flag set in the file cannot be turned off
@@ -132,33 +166,6 @@ For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://h
 
 > **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
 
-### RTX 5090 (`sm_120a`, x86-64)
-
-The same sources build and run on a single GeForce RTX 5090 (32 GB). Kernels and route tables are
-the GB10 ones: a cold-cache sweep found faster bit-exact 5090 routes for a few Qwen4 projections, but
-they lost 3.5% in end-to-end decode, so they are not used. CPU experts take the AVX2 / AVX-VNNI /
-AVX-512 VNNI routes on x86-64 hosts. Ubuntu 26.04 `x86_64`, CUDA 13.4:
-
-```bash
-sudo apt-get install -y libjpeg-turbo8-dev   # the repository pins the aarch64 libjpeg-turbo only
-cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a
-ninja -C build-native -j "$(nproc)" infernix-serve
-```
-
-On a discrete GPU the Qwen4 routed experts are uploaded to VRAM when they all fit with 4 GiB to
-spare (`INFERNIX_EXPERTS_ON_GPU=0` keeps them in pinned host memory instead). The defaults of
-`run_qwen4_35b.sh` size the KV cache for GB10's 128 GB; on 32 GB use one 262K request:
-
-```bash
-KV_CAPACITY=262144 MAX_CONCURRENCY=1 ./tools/run_qwen4_35b.sh
-```
-
-Measured with `Qwen4-35B-A3B` `FastQ-RHT16` (converted with `--components text,vision,mtp
---screen-heads --proposal` from `RadixArk/Qwen4-35B-A3B-NVFP4`), int8 KV, MTP + LM-head draft, `c1`:
-11.5 s startup, 20.3 GiB weights + 3.0 GiB KV in VRAM, n-gram table in RAM (19.1 GiB);
-greedy decode 425-602 tok/s on 600-700 token answers (prose / code / summary / French);
-138K-token prompt prefill 6.0 s cold, 0.1 s from the prefix cache.
-
 ## Performance Snapshot (`NVIDIA GB10`)
 
 Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU weights, `~14–16s` startup):
@@ -180,6 +187,7 @@ Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU
 - [Serving Recipes](recipes/README.md)
 - [Launch Presets](presets/README.md)
 - [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md)
+- [Muse Glimmer 1.5 30B Guide](docs/muse-glimmer.md)
 - [Weight Conversion Guide](docs/weight-conversion.md)
 - [Perplexity & Quality Evaluation](docs/perplexity.md)
 

@@ -2035,7 +2035,8 @@ public:
     }
 
     bool has_tiered_target_head() const noexcept {
-        return params.output_head_tiered.has_value() && params.output_head_tiered->valid() &&
+        return params.tiered_head_for_target && params.output_head_tiered.has_value() &&
+               params.output_head_tiered->valid() &&
                params.output_head_tiered->hot_rows > 0;
     }
 
@@ -4945,8 +4946,7 @@ public:
 
         const bool use_tiered_mtp =
             params.output_head_tiered.has_value() && params.output_head_tiered->valid();
-        const bool use_tiered_target =
-            use_tiered_mtp && params.output_head_tiered->hot_rows > 0;
+        const bool use_tiered_target = has_tiered_target_head();
         const bool use_screened_draft =
             options.fast_paths.screened_lm_head &&
             (params.output_head_screen.has_value() || use_tiered_mtp);

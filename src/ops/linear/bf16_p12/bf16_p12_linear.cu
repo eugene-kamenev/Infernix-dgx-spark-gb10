@@ -79,11 +79,3 @@ void bf16_p12_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPoli
 }
 
 } // namespace infernix::ops::detail
-
-namespace infernix::ops {
-
-bool bf16_p12_linear_tuned(std::int32_t n, std::int32_t k) noexcept {
-    return detail::select_bf16_p12_launch(n, k, 1) != nullptr;
-}
-
-} // namespace infernix::ops

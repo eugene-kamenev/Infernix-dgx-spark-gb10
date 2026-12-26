@@ -1,0 +1,35 @@
+# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 GB10 serving recipe (DFlash2 companion drafter):
+# 4 lanes at the model's native 1,048,576-token max context sharing one dynamic CUDA VMM KV pool
+# (`kv-capacity = "auto"`: main FP8 DSA + DFlash2 full-attention layer 4; prefix cache bounded
+# separately by INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB, default 8192 MiB), 20,480-token prefill
+# chunks, Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV +
+# indexer (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), 5-layer NVFP4+Q8 DFlash2
+# drafter + SuffixAutomaton n-gram.
+# Defaults in presets/nemochonk-nano.sh keep target routing/LM-head exact (A4_TERMS=2, mass caps 0,
+# draft expert prune 0, INFERNIX_TIERED_LM_HEAD=0) while DFlash2 uses the 32K 3-bit hot drafter
+# index. Official Mistral 5 sampling: temperature = 1.0, top-p = 1.0, top-k = 0, min-p = 0.005,
+# with reasoning-loop = "conclude" and thinking answer room enabled.
+reasoning-effort = "high"
+reasoning-loop = "conclude"
+restore-tool-reasoning = true
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 1.0
+top-k = 0
+min-p = 0.005
+max-context = 1048576
+max-concurrency = 4
+max-pending-requests = 7
+pending-timeout-ms = 60000
+kv-capacity = "auto"
+kv-dtype = "fp8"
+prefill-chunk = 20480
+default-max-tokens = 65536
+decode-share = 0.0
+spec = "dflash2"
+draft-model = "models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix"
+draft-tokens = "auto"
+draft-tree-nodes = "auto"
+ngram-draft-tokens = "auto"
+vision = true
+model-id = "nemochonk-nano"

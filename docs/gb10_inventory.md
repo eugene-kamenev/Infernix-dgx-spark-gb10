@@ -42,11 +42,11 @@ Per family: quant variants, what it computes, and whether selection is token-ban
 | `gdn_input_proj` | fp8, nvfp4, q4_q5, q8 | Gated-delta-net input projection (+ conv snapshot variants) | q4_q5 crossover 11–12 tokens |
 | `hyper_connection` | — | Hyper-connection mixing (fused) | no |
 | `kernel` | — | ~30 elementwise/epilogue device kernels (rmsnorm, rope, causal_conv1d, silu_and_mul, speculative_round, mtp_pack/round, paged_kv_address, sampling…) | launched via `launcher/` |
-| `kv_cache` | fp8_e4m3, int8_g64, nvfp4_group16, q4_lloyd, vq2 (+ Hadamard d256) | KV-codec defs + append kernels | codec-select |
+| `kv_cache` | fp8_e4m3, int8_g64, nvfp4_group16, q4_lloyd/k4v2 (+ Hadamard d256) | KV-codec defs + append kernels | codec-select |
 | `launcher` | — | Host-side launchers for every `kernel/` primitive | no |
 | `linear` | bf16, fp8(A16+A8), nvfp4(A16+A4), q4, q5, q6, q8 | Core GEMM `[K,T]×[N,K]→[N,T]`; gemv/simt/mma/sliced-k/TMA-MMA families | **yes — 61 per-shape `select_*` tables** (see §4) |
 | `linear_add` | bf16, fp8, nvfp4, q4, q5, q8 | GEMM + residual add fused | yes (q8 20-band K4096 / 17-band K6144; fp8 A16/A8 crossover T=40; nvfp4 retuned this session) |
-| `linear_attention` | gated_delta_net, kimi_delta_attention (chunked+recurrent) | Linear-attention state recurrence | chunk/recurrent choice |
+| `linear_attention` | gated_delta_net (chunked+recurrent) | Linear-attention state recurrence | chunk/recurrent choice |
 | `linear_pair` | q8 | Paired dual-GEMM (two weights, one pass) | interval band table |
 | `linear_swiglu` | bf16, fp8, nvfp4, q4, q8 | FFN gate/up + SiLU-mul fused epilogues | yes (fp8 A8≥34; nvfp4 retuned this session) |
 | `linear_topk` | fp8, q4, q8 (+m64, merge) | Router-logit batched GEMM + top-k | grouped k-split |
@@ -57,7 +57,7 @@ Per family: quant variants, what it computes, and whether selection is token-ban
 | `resident_moe` | — | Device-resident MoE layer | no |
 | `rmsnorm_rope` | d128/d256 | Fused RMSNorm+RoPE | launch comment |
 | `sparse_moe` | decode/prefill/small_t × Q4/Q5/Q6 | 256-expert top-8 routing | codec-specific crossovers (Q5 T≤17, Q6 T≤11) |
-| `softmax_attention` | dense/causal_cache × {bf16,fp8,int8,k8v4,nvfp4,vq2}, sliding_window, mxfp8 tiled | Causal attention w/ quantized KV | tile count vs **live** `multiprocessor_count` |
+| `softmax_attention` | dense/causal_cache × {bf16,fp8,int8,k8v4,nvfp4}, sliding_window, mxfp8 tiled | Causal attention w/ quantized KV | tile count vs **live** `multiprocessor_count` |
 | `speculative_tree` | — | Verification tree shape validation/compaction | no |
 | `rows`, `wrapper`, `common` | — | Row-split MMA helpers, public-op wrappers → plan dispatchers, shared MMA/TMA primitives | wrappers only |
 
@@ -111,7 +111,7 @@ Allocators (`src/core/`):
 
 KV cache: `paged_kv_cache.{h,cpp}` (page size 64, block tables, quantized planes k_codes/k_scales/tags),
 `cyclic_kv_cache.{h,cpp}`, storage formats in `paged_kv_storage.h` / `tests/kv_cache_storage.h`; codecs
-under `src/ops/kv_cache/*`. Selected via `--kv-dtype bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2`.
+under `src/ops/kv_cache/*`. Selected via `--kv-dtype bf16|int8|fp8|nvfp4|k8v4|k4v2`.
 
 Offload model — **explicit copies, NOT unified-memory demand paging.** Measured fact: there is **no**
 `cudaMallocManaged`, `cudaMemAdvise`, or `cudaPrefetchHostToDevice` anywhere in `src/` or `include/`.
@@ -173,13 +173,9 @@ q8 linear_add band tables (5090 bands explicitly flagged as 14–47% regressions
 fp8 swiglu A8≥34; nvfp4 swiglu 128→136 and nvfp4 add TMA gate 1024→288 (both this session); attention and qsa
 plans use live `multiprocessor_count`.
 
-**Behavioral, needs a GB10 preset (currently falls back to generic 5090-era estimates):**
-`context_cost_defaults.cpp` — the **only** compiled machine preset is `hardware_class =
-"nvidia-geforce-rtx-5090-sm120"` with measured transfer costs (`batch_ns 48'655`, `ns_per_byte_q32 91'692'315`, …)
-and four model-signature prefill costs. On GB10 **no preset matches**, so the engine uses
-`generic_context_transfer_cost()` / `generic_context_prefill_cost()` (conservative 5090-era numbers). A GB10-class
-preset is absent. Measuring machinery exists (`bench/context_cost/`, `test_context_cost_measure.cpp`) — generating
-a real GB10 preset is a concrete Phase-2 experiment.
+**Context-cost defaults:** `context_cost_defaults.cpp` now carries the compiled GB10 (`nvidia-gb10-sm121`)
+transfer and measured Qwen3.8-Flash-Next W4Dense prefill preset; the RTX 5090 preset was removed.
+Unknown models and unmeasured signatures still use the conservative generic fallback.
 
 **Behavioral policy still labeled 170-SM (flag for re-fit):**
 `gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.cpp:33,42` — SplitK halving progression annotated as an

@@ -13,7 +13,11 @@
 #include <string>
 #include <vector>
 
-#include <unistd.h>
+#ifdef _WIN32
+#    include <process.h>
+#else
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -21,7 +25,11 @@ using namespace infernix::serve;
 using Json = nlohmann::json;
 
 long long test_process_id() {
+#ifdef _WIN32
+    return ::_getpid();
+#else
     return ::getpid();
+#endif
 }
 
 int check(bool condition, const char* message) {
@@ -110,7 +118,7 @@ int main() {
     load.context_cost         = {
                 .transfer_source   = infernix::ContextCostPresetSource::External,
                 .prefill_source    = infernix::ContextCostPresetSource::CompiledDefault,
-                .hardware_class    = "nvidia-geforce-rtx-5090-sm120",
+                .hardware_class    = "nvidia-gb10-sm121",
                 .prefill_signature = "example-prefill-signature",
                 .preset_path       = "local-costs.json",
     };
@@ -147,11 +155,11 @@ int main() {
 
     ServerLogEnvironment environment;
     environment.device                    = 0;
-    environment.gpu_name                  = "NVIDIA GeForce RTX 5090";
+    environment.gpu_name                  = "NVIDIA GB10";
     environment.gpu_uuid                  = "GPU-00000000-0000-0000-0000-000000000000";
     environment.total_device_memory_bytes = 32000000000ULL;
     environment.compute_capability_major  = 12;
-    environment.compute_capability_minor  = 0;
+    environment.compute_capability_minor  = 1;
     environment.cuda_compile_version      = "13.1";
     environment.cuda_runtime_version      = "13.1";
     environment.cuda_driver_version       = "13.1";
@@ -210,8 +218,7 @@ int main() {
     failures +=
         check(k8v4_server.at("engine").at("kv_cache") == "k8v4", "K8V4 KV report name missing");
     for (const auto& [storage, name] :
-         {std::pair{infernix::KvCacheStorage::Vq2, "vq2"},
-          std::pair{infernix::KvCacheStorage::Q4KeyVq2Value, "k4v2"}}) {
+         {std::pair{infernix::KvCacheStorage::Q4KeyVq2Value, "k4v2"}}) {
         options.kv_cache        = storage;
         engine_options.kv_cache = storage;
         memory.kv_cache         = storage;
@@ -230,7 +237,7 @@ int main() {
         server.at("engine").at("context_cost").at("transfer_source") == "external" &&
             server.at("engine").at("context_cost").at("prefill_source") == "compiled-default" &&
             server.at("engine").at("context_cost").at("hardware_class") ==
-                "nvidia-geforce-rtx-5090-sm120" &&
+                "nvidia-gb10-sm121" &&
             server.at("engine").at("context_cost").at("preset_path") == "local-costs.json",
         "resolved context-cost layers missing");
     failures += check(server.at("engine").at("prefix_reuse") == true, "prefix-reuse state missing");
@@ -261,7 +268,7 @@ int main() {
                           overrides.value("dry_penalty_last_n", 0) == -1 &&
                           overrides.contains("dry_allowed_length") && overrides.at("dry_allowed_length").is_null(),
                       "DRY defaults or override omission state missing");
-    failures += check(server.at("environment").at("gpu_name") == "NVIDIA GeForce RTX 5090",
+    failures += check(server.at("environment").at("gpu_name") == "NVIDIA GB10",
                       "GPU name missing");
     failures +=
         check(server.at("memory").at("workspace").at("capacity_bytes") == 500 &&

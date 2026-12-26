@@ -179,7 +179,7 @@ void expert_probe(const Options& o, const std::vector<int>& thread_counts) {
 
     std::printf("\nCPU W4A4 expert kernel, %d records (%.0f MB) (median of %d)\n", o.experts, bytes / 1e6, o.repetitions);
     std::printf("%-12s %5s %3s %8s %6s %12s %12s %12s\n", "isa", "mode", "n", "threads", "pf", "GB/s", "us/expert", "experts/s");
-    for (moe::CpuIsa isa : {moe::CpuIsa::kAvx512Vnni, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx2, moe::CpuIsa::kScalar}) {
+    for (moe::CpuIsa isa : {moe::CpuIsa::kNeon, moe::CpuIsa::kScalar}) {
         if (!moe::cpu_isa_supported(isa)) { continue; }
         for (const bool cold : {true, false}) {
             for (int n : {1, 2, 4, 8}) {

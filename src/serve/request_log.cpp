@@ -20,7 +20,11 @@
 #include <system_error>
 #include <utility>
 
-#include <unistd.h>
+#ifdef _WIN32
+#    include <process.h>
+#else
+#    include <unistd.h>
+#endif
 
 namespace infernix::serve {
 namespace {
@@ -28,7 +32,12 @@ namespace {
 using Json = nlohmann::json;
 
 // The log is a text-mode stream: each '\n' is written as "\r\n" on Windows.
-constexpr std::uint64_t kLineTerminatorBytes = 1;
+constexpr std::uint64_t kLineTerminatorBytes =
+#ifdef _WIN32
+    2;
+#else
+    1;
+#endif
 
 template <class T>
 T monotonic_delta(T previous, T current) noexcept {
@@ -44,7 +53,12 @@ std::uint64_t unix_time_ms() {
 std::string new_server_instance_id() {
     const auto now    = std::chrono::system_clock::now().time_since_epoch();
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-    const auto process_id = ::getpid();
+    const auto process_id =
+#ifdef _WIN32
+        ::_getpid();
+#else
+        ::getpid();
+#endif
     return "serve-" + std::to_string(static_cast<long long>(process_id)) + '-' +
            std::to_string(micros);
 }
@@ -112,8 +126,6 @@ const char* kv_cache_json_name(infernix::KvCacheStorage storage) {
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
-    case infernix::KvCacheStorage::Vq2:
-        return "vq2";
     case infernix::KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
     }
@@ -257,7 +269,11 @@ Json request_json(const RequestLogContext& context) {
                 {"preserve_thinking",
                  context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
-                {"sampling", sampler_json(context.sampling)}};
+                {"sampling", sampler_json(context.sampling)},
+                {"tool_loop_guard", context.tool_loop.repeats == 0
+                                        ? Json(nullptr)
+                                        : Json{{"period", context.tool_loop.period},
+                                               {"repeats", context.tool_loop.repeats}}}};
 }
 
 Json preparation_json(const RequestLogContext& context) {
@@ -536,6 +552,7 @@ std::string format_server_start_json(
              {"default_thinking_budget", std::move(default_thinking_budget)},
              {"thinking_answer_room", options.thinking_answer_room},
              {"reasoning_loop", reasoning_loop_name(options.reasoning_loop)},
+             {"tool_loop_guard", options.tool_loop_guard},
              {"default_preserve_thinking",
               options.preserve_thinking ? Json(*options.preserve_thinking) : Json(nullptr)},
              {"claude_code_prompt",

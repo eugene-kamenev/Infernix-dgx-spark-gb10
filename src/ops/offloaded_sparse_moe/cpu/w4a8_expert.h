@@ -7,8 +7,8 @@
 // exact int32 P_b, its term fma(fl32(P_b d_s), S^, acc) added into partial s % P (P = 16 for gate and up rows,
 // 4 for down rows) in ascending s, the butterfly, then nvfp4_a8::row_output with the record's multiplier. Every
 // ISA variant forms the same IEEE binary32 operations in that order (the vector variants keep a row per lane), so
-// a CPU-served miss returns the GPU 8-bit expert kernels' bits. The x86 variants need the default MXCSR (no
-// flush-to-zero or denormals-are-zero), as the scalar canonical arithmetic does.
+// a CPU-served miss returns the GPU 8-bit expert kernels' bits. All variants use the default floating-point mode
+// (no flush-to-zero or denormals-are-zero), as the scalar canonical arithmetic does.
 //
 // The ISA selection, record layout and ExpertScales are w4a4_expert.h's; an A16 expert's alpha_* words are the
 // record's multipliers m = fl32(1 / weight global scale).

@@ -2,6 +2,10 @@
 
 This document tracks the completed migration and optimization work for **NVIDIA GB10 (`sm_121a`)** on DGX Spark, the hardware invariants established through benchmarking, and the remaining optimization backlog grouped by priority (**P0–P2**).
 
+> Historical record: this roadmap predates the current cleanup. References to removed Ops (for
+> example Kimi Delta Attention), `vq2` KV storage, the GUI launcher, or RTX-5090 measurements are
+> provenance, not current capabilities; current active documentation and code are authoritative.
+
 ---
 
 ## 1. Hardware Target Profile (Measured)

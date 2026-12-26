@@ -45,8 +45,8 @@ inline constexpr int kGgmlHSlices = kIntermediate / 32; // 20
 [[nodiscard]] bool ggml_cpu_supported(const GgmlExpertFormat& format) noexcept;
 
 // Encodes BF16 v[0..n) (n a multiple of 32) under its column exponent, which it returns
-// (canon::kA16NonFinite for a non-finite column: its X are zero and its outputs NaN). AVX2 when the CPU
-// has it; the integers are the same on every CPU.
+// (canon::kA16NonFinite for a non-finite column: its X are zero and its outputs NaN). NEON on aarch64,
+// scalar elsewhere; the integers are the same on every CPU.
 int ggml_encode_column(const std::uint16_t* v, int n, CpuLimbSlice* out);
 
 // Exact R of rows [row_begin, row_end) of a matrix of `format` rows (row_bytes apart, `slices`
@@ -75,8 +75,8 @@ void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExper
 // (cuda/ggml_expert_a8.cuh): slice s to partial s % P from 0.0f in ascending s, then the butterfly
 // p_i = p_i + p_(i + o), o = P / 2 .. 1, with P = a8::kGateUpPartials (gate/up rows) or a8::kDownPartials
 // (down rows). Every ISA forms the same IEEE binary32 operations in that order (the vector routes keep one
-// partial per lane), so a CPU-served miss returns the GPU's bits. The x86 routes need the default MXCSR
-// (no flush-to-zero or denormals-are-zero), as the scalar canonical arithmetic does. GGUF pairs only (not
+// partial per lane), so a CPU-served miss returns the GPU's bits. All variants use the default floating-point
+// mode (no flush-to-zero or denormals-are-zero), as the scalar canonical arithmetic does. GGUF pairs only (not
 // block-FP8 banks).
 
 // One quantized 32-element slice: its codes (int16, which the 16-bit multiply-adds read directly), scale

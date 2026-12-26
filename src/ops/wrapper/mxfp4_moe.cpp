@@ -105,12 +105,4 @@ void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, con
                                      base_token_mask, route_scale, causal_decay, lead_token_mask);
 }
 
-void mxfp4_moe_token(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,
-                     std::int32_t experts, std::int32_t topk, std::int32_t latent,
-                     std::int32_t inter, float clamp_scale, Tensor& act, Tensor& part, Tensor& acc,
-                     cudaStream_t stream) {
-    mxfp4_moe_batch(x, idx, wt, table, experts, topk, latent, inter, clamp_scale, act, part, acc,
-                    stream);
-}
-
 } // namespace infernix::ops

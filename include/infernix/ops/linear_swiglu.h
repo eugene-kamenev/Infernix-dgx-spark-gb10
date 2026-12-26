@@ -6,6 +6,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -39,7 +40,8 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
                                        LinearRoutes routes = LinearRoutes::Exact);
 
 /**
- * Whether the registered profile has a dedicated column-invariant route (Q4, NVFP4 and FP8).
+ * Whether the registered profile has a dedicated column-invariant route (Q4, NVFP4, FP8, and the Qwen4 shared experts'
+ * Q8 [1280,2560] and [1024,2048]: their register-streamed route at every width, a column's bits as at 1-16 columns).
  * Without one, LinearPolicy::A16ColumnInvariant runs the exact A16 route once per column.
  */
 [[nodiscard]] bool linear_swiglu_column_invariant_route(QType qtype, std::int32_t gate_up_rows,
@@ -60,6 +62,7 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  *     at T <= 16 a column's result does not depend on T);
  *   - Q8_G32_FP16 weight [34816,5120], x [5120,T], out [17408,T];
  *   - Q8_G32_FP16 weight [15360,2560], x [2560,T], out [7680,T] (Qwen3.8-Flash-Next's DFlash2 MLP);
+ *   - Q8_G32_FP16 weight [13824,2304], x [2304,T], out [6912,T] (Inkling 2 Mini's DFlash2 MLP);
  *   - NVFP4 BlockScaleK16M128x4 weight [34816,5120], x [5120,T], out [17408,T];
  *   - FP8_E4M3FN_ROW_BF16 RowScale weight [34816,5120], x [5120,T], out [17408,T];
  *   - FP8_E4M3FN_ROW_F32 RowScale weight [2048,3072], x [3072,T], out [1024,T] (Qwen3.5-122B-A10B's
@@ -97,7 +100,17 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  */
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                    WorkspaceArena& ws, cudaStream_t stream,
-                   LinearRoutes routes = LinearRoutes::Exact);
+                   LinearRoutes routes = LinearRoutes::Exact, const LoraAddend* lora = nullptr);
+
+/**
+ * Whether linear_swiglu takes a LoRA term (include/infernix/ops/lora.h) for this parent and policy at every T: each
+ * gate and up value p becomes fl32(p + fl32(c * s)) before the SwiGLU (the canonical addend), every route of the
+ * format and policy. NVFP4 [34816,5120], row-scaled FP8 [34816,5120] and groupwise Q4 [34816,5120] parents, and the
+ * Qwen4 shared experts' Q8 [1280,2560] and [1024,2048] under LinearPolicy::A16ColumnInvariant (their column-invariant
+ * route).
+ */
+[[nodiscard]] bool linear_swiglu_lora_supported(QType qtype, std::int32_t gate_up_rows, std::int32_t input_rows,
+                                                LinearPolicy policy);
 
 /**
  * A16-only convenience form. Q4/Q8, NVFP4 and row-scaled FP8 retain their complete positive-T
@@ -105,5 +118,22 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
  */
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, WorkspaceArena& ws,
                    cudaStream_t stream);
+
+/**
+ * Op: rounded_mlp_fused_nvfp4
+ *
+ *   p = bf16(GU x);  a[i,t] = bf16(bf16(silu(p[i,t])) p[M+i,t]);  out = bf16(D a)
+ *
+ * with GU the calibrated NVFP4 BlockScaleK16M128x4 gate/up [39936,6656] (M = 19968), D the down projection [6656,19968], x
+ * and a encoded as the A4 activations each matrix's input_scale defines (Muse Glimmer 1.5's MLP). Every rounding above is
+ * semantic: out has the bits of linear(AllowA4), the model's SwiGLU and linear(AllowA4) as separate launches, at every T,
+ * so a call may switch between the two. For T >= kRoundedMlpFusedMinTokens (MMA at T < 256, TMA from T >= 256).
+ */
+inline constexpr std::int32_t kRoundedMlpFusedMinTokens = 1;
+[[nodiscard]] bool rounded_mlp_fused_nvfp4_eligible(const Weight& gate_up, const Weight& down, std::int32_t tokens);
+// For every T up to max_tokens; 0 below kRoundedMlpFusedMinTokens.
+[[nodiscard]] std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t max_tokens);
+void rounded_mlp_fused_nvfp4(const Tensor& x, const Weight& gate_up, const Weight& down, Tensor& out, WorkspaceArena& ws,
+                             cudaStream_t stream);
 
 } // namespace infernix::ops

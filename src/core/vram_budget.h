@@ -47,8 +47,7 @@ struct VramSnapshot {
     int outputs                = -1; // DXGI outputs of the adapter; -1 unknown
     std::uint64_t budget_allowance = 0;
     // Windows WDDM: the adapter's shared system memory (DXGI_ADAPTER_DESC SharedSystemMemory) and
-    // this process's use of it (NON_LOCAL CurrentUsage), 0 unknown; under WSL2 the same two facts
-    // through DXCore (core/dxcore_adapter.h), native Linux 0. Every byte page-locked for the
+    // this process's use of it (NON_LOCAL CurrentUsage), 0 unknown; native Linux 0. Every byte page-locked for the
     // device (cudaHostAlloc, cudaHostRegister) counts in the usage, and page-locking fails just
     // below the shared size (RTX 5090, 95.8 GiB of RAM: shared 76.61 GiB, locking failed at 76.07
     // GiB in 64 MiB steps, the same for mapped, unmapped and registered memory). Windows sets the
@@ -70,6 +69,7 @@ public:
 
 // The source for `device`: NVML where present (loaded lazily; its absence never fails, it only
 // leaves fields unknown), else CUDA alone.
+inline constexpr std::uint64_t kPastBudgetMargin = 128ULL << 20;
 [[nodiscard]] std::unique_ptr<VramBudgetSource> open_vram_budget_source(int device, bool past_budget = false);
 
 // A device allocation step that the driver placed partly in system memory (the Windows WDDM sysmem

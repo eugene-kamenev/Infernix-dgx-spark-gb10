@@ -9,43 +9,47 @@
 namespace infernix::ops::detail {
 namespace {
 
-template <bool Pair, int QHeads = 32, int KHeads = 8, class Coefficients = NativeRopeCoefficients>
+template <bool Pair, class Coefficients = NativeRopeCoefficients, int QHeads = 32, int KHeads = 8>
 void launch_fixed(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight,
                   Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream,
-                  const Coefficients& coefficients = {}) {
-    constexpr int kQBlocks = QHeads / 8;
-    const dim3 grid(tokens, Pair ? (kQBlocks + 1) : 1);
+                  const Coefficients& coefficients = {}, float epsilon = kRmsnormRopeEpsilon) {
+    const dim3 grid(tokens, Pair ? QHeads / 8 + 1 : 1);
     CUDA_CHECK(pdl::launch_consumer(
-        {dim3(grid), dim3(256), 0, stream}, rmsnorm_rope_d128_kernel<Pair, QHeads, KHeads, Coefficients>,
+        {dim3(grid), dim3(256), 0, stream}, rmsnorm_rope_d128_kernel<Pair, Coefficients, QHeads, KHeads>,
         static_cast<const std::int32_t*>(positions.data),
         q_norm_weight == nullptr ? nullptr : static_cast<const __nv_bfloat16*>(q_norm_weight->data),
         static_cast<const __nv_bfloat16*>(k_norm_weight.data),
         q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
-        static_cast<__nv_bfloat16*>(k.data), coefficients));
+        static_cast<__nv_bfloat16*>(k.data), coefficients, epsilon));
 }
 
-// One warp per head. At short widths (T <= 4) on 48-SM GB10, 1 head per block exposes 3x more CTAs
-// (18..72 CTAs for <16,2>) so all 48 SMs participate; wider calls group 3 heads per block.
+// The pair form's head profiles: the DFlash drafters' 32/8 and Qwen4-35B-A3B's DFlash2 drafter's 16/2 (the wrapper
+// admits only these).
+template <class Coefficients = NativeRopeCoefficients>
+void launch_pair(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
+                 Tensor& k, std::int32_t tokens, cudaStream_t stream, const Coefficients& coefficients = {},
+                 float epsilon = kRmsnormRopeEpsilon) {
+    if (q.ne[1] == 16) {
+        launch_fixed<true, Coefficients, 16, 2>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+                                                coefficients, epsilon);
+    } else if (q.ne[1] == 24) {
+        launch_fixed<true, Coefficients, 24, 8>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+                                                coefficients, epsilon);
+    } else {
+        launch_fixed<true, Coefficients>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream, coefficients,
+                                         epsilon);
+    }
+}
+
+// One warp per head, three heads per block. Measured optimum on sm_120a; the plateau is flat from
+// two to nine heads per block, and both ends are worse - one warp per block does not hide the load
+// latency, all eighteen heads in one block leaves four blocks for the whole card.
 constexpr int kTextHeadsPerBlock = 3;
 
 template <int QHeads, int KHeads>
 void launch_text(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
                  const Tensor& q_in, const Tensor& k_in, Tensor& q_out, Tensor& k_out,
                  std::int32_t tokens, cudaStream_t stream) {
-    if (tokens <= 4) {
-        constexpr int kSingleGroups = QHeads + KHeads;
-        CUDA_CHECK(pdl::launch_consumer(
-            {dim3(static_cast<unsigned>(tokens * kSingleGroups)), dim3(32), 0, stream},
-            rmsnorm_rope_d256_text_kernel<QHeads, KHeads, 1>,
-            static_cast<const std::int32_t*>(positions.data),
-            static_cast<const __nv_bfloat162*>(q_norm_weight.data),
-            static_cast<const __nv_bfloat162*>(k_norm_weight.data),
-            static_cast<const __nv_bfloat162*>(q_in.data),
-            static_cast<const __nv_bfloat162*>(k_in.data),
-            static_cast<__nv_bfloat162*>(q_out.data),
-            static_cast<__nv_bfloat162*>(k_out.data), tokens));
-        return;
-    }
     constexpr int kGroups = (QHeads + KHeads + kTextHeadsPerBlock - 1) / kTextHeadsPerBlock;
     CUDA_CHECK(pdl::launch_consumer(
         {dim3(static_cast<unsigned>(tokens * kGroups)), dim3(kTextHeadsPerBlock * 32), 0, stream},
@@ -63,14 +67,9 @@ void launch_text(const Tensor& positions, const Tensor& q_norm_weight, const Ten
 void rmsnorm_rope_pair_launch(const Tensor& positions, const Tensor& q_norm_weight,
                               const Tensor& k_norm_weight, Tensor& q, Tensor& k,
                               std::int32_t tokens, cudaStream_t stream) {
-    // Independent head groups per token expose parallelism even at short block widths.
-    if (q.ne[1] == 16) {
-        launch_fixed<true, 16, 2>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream);
-    } else if (q.ne[1] == 24) {
-        launch_fixed<true, 24, 8>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream);
-    } else {
-        launch_fixed<true, 32, 8>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream);
-    }
+    // QHeads / 8 Q CTAs plus one K CTA per token (32/8: five, 24/8: four, 16/2: three) expose parallelism even
+    // at short block widths.
+    launch_pair(positions, &q_norm_weight, k_norm_weight, q, k, tokens, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -83,18 +82,12 @@ void rmsnorm_rope_single_launch(const Tensor& positions, const Tensor& norm_weig
 
 void rmsnorm_rope_prepared_launch(const Tensor& positions, const Tensor* q_norm_weight,
                               const Tensor& k_norm_weight, const PreparedRope& prepared,
-                              Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream) {
+                              Tensor* q, Tensor& k, std::int32_t tokens, float epsilon, cudaStream_t stream) {
     const PreparedRopeCoefficients coefficients{prepared};
     if (q != nullptr) {
-        if (q->ne[1] == 16) {
-            launch_fixed<true, 16, 2>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, coefficients);
-        } else if (q->ne[1] == 24) {
-            launch_fixed<true, 24, 8>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, coefficients);
-        } else {
-            launch_fixed<true, 32, 8>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, coefficients);
-        }
+        launch_pair(positions, q_norm_weight, k_norm_weight, *q, k, tokens, stream, coefficients, epsilon);
     } else {
-        launch_fixed<false>(positions, nullptr, k_norm_weight, nullptr, k, tokens, stream, coefficients);
+        launch_fixed<false>(positions, nullptr, k_norm_weight, nullptr, k, tokens, stream, coefficients, epsilon);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -120,11 +113,11 @@ void rmsnorm_qk_nope_launch(const Tensor& q_norm_weight, const Tensor& k_norm_we
                             Tensor& k, std::int32_t tokens, cudaStream_t stream) {
     Tensor dummy_pos;
     if (q.ne[1] == 24) {
-        launch_fixed<true, 24, 8, IdentityRopeCoefficients>(
+        launch_fixed<true, IdentityRopeCoefficients, 24, 8>(
             dummy_pos, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
             IdentityRopeCoefficients{});
     } else {
-        launch_fixed<true, 32, 8, IdentityRopeCoefficients>(
+        launch_fixed<true, IdentityRopeCoefficients, 32, 8>(
             dummy_pos, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
             IdentityRopeCoefficients{});
     }

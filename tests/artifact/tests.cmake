@@ -2,6 +2,10 @@ infernix_add_test(infernix_artifact_reader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reader.cpp"
   LIBRARIES infernix_artifact)
 
+infernix_add_test(infernix_artifact_ablate_sidecar_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ablate_sidecar.cpp"
+  LIBRARIES infernix_artifact)
+
 infernix_add_test(infernix_artifact_materialization_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_materialization.cpp" "${CMAKE_CURRENT_LIST_DIR}/materialization_cuda_errors.cpp"
   LIBRARIES infernix_artifact)

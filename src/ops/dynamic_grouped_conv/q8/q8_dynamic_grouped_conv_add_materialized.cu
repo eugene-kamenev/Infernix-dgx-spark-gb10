@@ -163,6 +163,8 @@ void finish_rows(const Tensor& projected, const Tensor& base, const Tensor& delt
         finish<2304, 2>(projected, base, delta, residual, width, tokens, stream);
     } else if (rows == 2048) {
         finish<2048, 2>(projected, base, delta, residual, width, tokens, stream);
+    } else if (rows == 6656) {
+        finish<6656, 2>(projected, base, delta, residual, width, tokens, stream);
     } else {
         finish<2560, 2>(projected, base, delta, residual, width, tokens, stream);
     }

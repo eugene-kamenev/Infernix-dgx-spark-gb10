@@ -5,21 +5,27 @@
 // signed-activation multiply-add of each ISA level. Both levels are exact in int32 lanes, so
 // every variant returns the same integer as the scalar path and as the other level.
 //
-// AArch64 has no CPUID: FEAT_I8MM is reported by the kernel in AT_HWCAP2 (HWCAP2_I8MM), which
-// neon_features() in w4a4_expert.cpp reads; that replaces the x86 CPUID/xgetbv probing.
+// AArch64 has no CPUID: on Linux FEAT_I8MM is reported through AT_HWCAP2 (HWCAP2_I8MM), read by
+// the expert files' runtime feature probe. MSVC ARM64 has no GNU target attributes; it uses the
+// exact baseline ASIMD route.
 //
 // The unbias-and-multiply-add scheme of the A4 routes needs unsigned weights times signed
-// activations, exactly as x86's vpdpbusd provides it. Baseline AArch64 gets that from
+// activations. Baseline AArch64 gets that from
 // vmull/smlal pairs; with FEAT_I8MM, usdot does four products per lane in one instruction.
 
 #include <cstdint>
 
-// x86-64 hosts (an RTX 5090 build) get no INFERNIX_CPU_NEON; they take the AVX routes of x86_mad.h.
 #if defined(__aarch64__) || defined(_M_ARM64)
 #    include <arm_neon.h>
 #    define INFERNIX_CPU_NEON 1
 #endif
-#define INFERNIX_TARGET(x) __attribute__((target(x)))
+#if defined(_MSC_VER)
+#    define INFERNIX_TARGET(x)
+#    define INFERNIX_CPU_I8MM 0
+#else
+#    define INFERNIX_TARGET(x) __attribute__((target(x)))
+#    define INFERNIX_CPU_I8MM 1
+#endif
 
 // FEAT_I8MM lives in arch=armv8.6-a: no earlier -a level and no bare "+i8mm" or "+dotprod" enables
 // the usdot intrinsic. The target has to be on the helper AND on every kernel that calls it, because
@@ -45,12 +51,14 @@ struct AsimdMad {
     }
 };
 
+#if INFERNIX_CPU_I8MM
 // FEAT_I8MM (HWCAP2_I8MM): unsigned x signed dot product, four products per lane.
 struct I8mmMad {
     INFERNIX_I8MM_TARGET static inline int32x4_t mad(int32x4_t acc, uint8x16_t w, int8x16_t x) {
         return vusdotq_s32(acc, w, x);
     }
 };
+#endif
 
 // All four lanes of `v` summed as one integer (the caller keeps sums below 2^31).
 inline std::int32_t hsum(int32x4_t v) { return vaddvq_s32(v); }

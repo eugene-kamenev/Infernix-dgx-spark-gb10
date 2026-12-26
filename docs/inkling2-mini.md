@@ -28,6 +28,10 @@ How `auto` behaves differs by model family:
 - On **offloaded-expert models** (`Qwen3.8-Flash-Next`, `Qwen3.5-122B`), omitting `--kv-capacity` or passing `auto` defaults the pool to `--max-context × --max-concurrency`.
 - On **resident models** such as Inkling 2 Mini (with prefix caching enabled by default), `--kv-capacity auto` expands the pool to fill **all remaining free device/unified memory** after weights, lane state, workspace, I/O, CUDA graphs, Host tier (`--host-context-mib`), and `--ram-free-mib` / `--vram-headroom-mib` reserve (with `--no-prefix-reuse`, omitting `--kv-capacity` defaults to `--max-context`). On a 128 GiB GB10, leaving `--kv-capacity` at `auto` claims almost the entire unified memory pool (for example, `84.0 GiB` / `5,340,416` tokens on a `262,144`-token DFlash2 launch), so pass an explicit `--kv-capacity` (such as `--max-context × --max-concurrency`) when you want a bounded footprint.
 
+The repository preset (`recipes/inkling2-mini.toml`) uses four lanes at the model's native
+1,048,576-token window with the 4,194,304-token INT8 pool; six or eight full 1M lanes do not fit
+in UMA.
+
 ## Worked example (1M context × 2 concurrency, `int8` KV)
 
 Inkling 2 Mini has 8 full-attention visits (physical layers `5`, `11`, `17`, `23`, with the middle two visited three times) and 8 KV heads of dimension 128. With `--kv-dtype int8` (`Int8Group64`: 128 code bytes + 4 scale bytes per head per K and V):

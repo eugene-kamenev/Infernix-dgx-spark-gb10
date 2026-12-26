@@ -70,7 +70,7 @@ __device__ __forceinline__ unsigned mxfp6_unpack4_to_u32(unsigned bits24) {
     return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
 }
 
-// Hardware Blackwell (sm_120a / sm_121a) FP6x2 -> BF16x2 widening + exact UE8M0 BF16x2 scale multiply.
+// Hardware DGX Spark (sm_121a) FP6x2 -> BF16x2 widening + exact UE8M0 BF16x2 scale multiply.
 // `clean_byte_pair` must hold code 0 in bits [5:0] and code 1 in bits [13:8] with bits [7:6] and [15:14] zero.
 // Every 6-bit e3m2 and e2m3 code is an exact normal FP16 and BF16 value, so `cvt.rn.f16x2.{e3m2x2,e2m3x2}`
 // (`F2FP.F16.{E3M2,E2M3}.UNPACK_B`) followed by `F2F.BF16.F16` produces bit-identical BF16 results to
@@ -78,7 +78,7 @@ __device__ __forceinline__ unsigned mxfp6_unpack4_to_u32(unsigned bits24) {
 template <bool IsE3M2>
 __device__ __forceinline__ unsigned mxfp6_clean_byte_pair_to_scaled_bf16x2(unsigned clean_byte_pair,
                                                                            unsigned scale_bf16x2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__)
     unsigned f16x2;
     if constexpr (IsE3M2) {
         asm("cvt.rn.f16x2.e3m2x2 %0, %1;\n"
@@ -118,7 +118,7 @@ __device__ __forceinline__ unsigned mxfp6_pair_to_scaled_bf16x2(unsigned pair, u
     return mxfp6_clean_byte_pair_to_scaled_bf16x2<IsE3M2>(pair & 0x3F3FU, scale_bf16x2);
 }
 
-// Native Blackwell (sm_120a / sm_121a) block-scaled MXFP6 MMA: A is E4M3 (BF16 activations quantized
+// Native GB10 (sm_121a) block-scaled MXFP6 MMA: A is E4M3 (BF16 activations quantized
 // on-the-fly), B is E3M2 or E2M3 (low 6 bits per byte), hardware-scaled by UE8M0 per 32 K elements.
 template <bool IsE3M2, unsigned short ByteA, unsigned short ByteB>
 __device__ __forceinline__ void mma_mxfp6_e4m3_block_scaled(float& c0, float& c1, float& c2, float& c3,

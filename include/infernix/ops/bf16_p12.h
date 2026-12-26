@@ -32,11 +32,4 @@ void bf16_p12_count(const void* bf16, std::int32_t n, std::int32_t k, void* scra
 void bf16_p12_pack(const void* bf16, std::int32_t n, std::int32_t k, std::uint64_t escapes, void* scratch, void* dst,
                    cudaStream_t stream);
 
-// Whether ops::linear registers tuned routes for a packed [n, k] matrix (every other shape runs the packed skinny
-// GEMV, 16 columns a pass): a loader packs only such matrices.
-[[nodiscard]] bool bf16_p12_linear_tuned(std::int32_t n, std::int32_t k) noexcept;
-
-// Whether ops::projection_fp32 takes a packed [n, k] head (n a multiple of 16, k of 128 and at least 512).
-[[nodiscard]] bool bf16_p12_projection_fp32_supported(std::int32_t n, std::int32_t k) noexcept;
-
 } // namespace infernix::ops

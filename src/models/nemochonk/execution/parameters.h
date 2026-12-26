@@ -146,7 +146,10 @@ struct Parameters {
     Weight token_embedding; // BF16 [hidden, vocab] feature-major view of the [vocab, hidden] table
     LinearParameters output_head;
     std::optional<Weight> output_head_screen; // 2-bit q2_g64_fp16 certified exact screen for target/MTP argmax
-    std::optional<ops::TieredLmHeadWeights> output_head_tiered; // 1-bit Had-32 FP8 head index for DFlash2 draft proposals only
+    // Had-32 tiered LM head (32K 3-bit hot + 1-bit cold): used for target/MTP/DFlash2 by
+    // default, or DFlash2 draft proposals only when INFERNIX_TIERED_LM_HEAD=0.
+    std::optional<ops::TieredLmHeadWeights> output_head_tiered;
+    bool tiered_head_for_target = false;
     Tensor final_norm;
     Tensor wide_residual_readout; // BF16 [streams]
     std::vector<LayerParameters> layers;

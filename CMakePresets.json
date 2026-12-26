@@ -9,6 +9,7 @@
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "121a",
         "INFERNIX_BUILD_APPS": "ON",
         "BUILD_TESTING": "OFF",
         "INFERNIX_BUILD_BENCHMARKS": "OFF"

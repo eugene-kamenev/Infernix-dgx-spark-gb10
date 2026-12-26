@@ -228,8 +228,9 @@ S_h     = S_h · diag(α);  S_h += β (v − S_h k) kᵀ;  o = S_h q            
 o       = RMSNorm_head(o; w_o, eps 1e-5) · sigmoid(W_gb (W_ga x));  y = W_o o
 ```
 
-This is exactly the existing `kimi_delta_attention` Op contract (lower bound in [−5, 0]), which
-was built and qualified but has no consumer yet (§14).
+This is exactly the `kimi_delta_attention` Op contract (lower bound in [−5, 0]), which was built
+and qualified but had no consumer yet; it was removed from the current tree as unused in the
+2026-12-23 cleanup and must be restored with this model (§14).
 
 **Sparse MLA layer** (`Glm5NextTextAttention`, NoPE):
 
@@ -1003,7 +1004,7 @@ format for the dense classes, GLM routing and the other Ops of §8.3.
 |---|---|
 | New `linear` format **`exl3`** | E3A16 (§9.5) for K ∈ {3, 4, 5, 6}: decode route (T ≤ 8, CUDA-core integer) and prompt route (int8 tensor cores), bit-identical to each other; transposed application for the absorbed MLA query (§13.1); variants in `linear_swiglu` (with the SwiGLU clamp) and `projection_fp32` (FP32 logits for the head) |
 | `offloaded_sparse_moe` | An **expert format** axis: `nvfp4_mul` (Qwen4Exp, its existing routes unchanged) and `exl3_mul1` (GLM, E3A16 on the GPU narrow and wide routes and in the CPU engine). Geometry from the bank (H, I, K) instead of compile-time constants. Routing function becomes a semantic input: `softmax_topk` (Qwen4Exp) or `sigmoid_bias_topk_scaled` (GLM: FP32 sigmoid, bias for selection only, normalized, × routed scale). Shared expert gated (Qwen4Exp) or ungated (GLM). SwiGLU clamp limit as a semantic input (none, or 10). Multi-depth prediction outputs (§9.4). Landing-aware jobs (§11.4). Frame side entries |
-| `kimi_delta_attention` | Unchanged mathematics; the existing Op gets its first consumer. New companions: `kda_input_prep` (conv + SiLU on q, k, v with state update, L2 norm, gate and β from the projection outputs), `kda_replay_record` / fold for speculative commit, mirroring the GDN replay Ops |
+| `kimi_delta_attention` | Restore the Op removed as unused in the current tree; unchanged mathematics, with this model as its first consumer. New companions: `kda_input_prep` (conv + SiLU on q, k, v with state update, L2 norm, gate and β from the projection outputs), `kda_replay_record` / fold for speculative commit, mirroring the GDN replay Ops |
 | New `mhc` | §15: the mixer (norm, 24 projections, gates, Sinkhorn, collapse) and the residual update, both fused with neighbours |
 | New `dsa_indexer` | §13.3: key preparation (LayerNorm), gated pooling with APE, scoring, top-512 selection with tail; shares the radix select with `qsa` (moved to `ops/common`) |
 | New `mla_sparse_attention` | §13.2: latent append (paged), absorbed decode over selected tokens, prompt kernels |
@@ -1696,7 +1697,8 @@ keys for the scan, with FP32 rescoring of the top candidates, is option O4 (§25
 
 ## 14. Kimi Delta Attention layers
 
-- **Mathematics:** the existing `kimi_delta_attention` Op is exactly this model's recurrence (§2.2),
+- **Mathematics:** the `kimi_delta_attention` Op contract (removed from the current tree as unused;
+  restore and re-qualify it with this model) is exactly this model's recurrence (§2.2),
   including the −5 lower bound and FP32 state. It has three routes (recurrent direct, batch update,
   chunked BF16/TF32 MMA), was qualified against an FP64 oracle, and has had no consumer.
 - **Decode** (§9.3 K2-K5): one projection launch for the fused `qkv_proj` (EXL3) and the small f_a,

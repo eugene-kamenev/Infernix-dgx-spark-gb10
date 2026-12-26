@@ -1,8 +1,10 @@
 # Single-GPU serving performance
 
-Published measurements use one NVIDIA GeForce RTX 5090 through Infernix's public HTTP serving route.
-Choose a model below for its detailed results, run conditions, output limitations, and reproduction
-commands. These are recorded measurements; a model/backend being supported does not
+The published measurements on this page are a historical campaign recorded on one NVIDIA GeForce
+RTX 5090 through Infernix's public HTTP serving route. This DGX Spark/N1X tree targets `sm_121a`
+(Linux `aarch64` and Windows ARM64); `sm_120a` is intentionally not a build target. Choose a model
+below for its detailed results, run conditions, output limitations, and reproduction commands.
+These are recorded measurements; a model/backend being supported does not
 mean every workload or concurrency has a published measurement.
 
 Read the [measurement and publication rules](performance/methodology.md) for workload definitions,

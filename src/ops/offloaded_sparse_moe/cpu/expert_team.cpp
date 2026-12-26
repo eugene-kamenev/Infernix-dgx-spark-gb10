@@ -13,9 +13,6 @@
 
 #include <stdexcept>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#    include <immintrin.h>
-#endif
 #if defined(__linux__)
 #    include <pthread.h>
 #    include <sched.h>
@@ -25,11 +22,6 @@ namespace infernix::ops::offloaded_moe {
 namespace {
 
 inline void cpu_relax() {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
 }
 
 void pin_current_thread(std::uint64_t cpus) {

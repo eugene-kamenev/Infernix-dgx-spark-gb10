@@ -11,8 +11,6 @@ infernix_add_op_bench(infernix_dynamic_grouped_conv_prepare_bench
 infernix_add_op_bench(infernix_linear_dynamic_grouped_conv_add_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_dynamic_grouped_conv_add_bench.cu")
 infernix_add_op_bench(infernix_gated_delta_net_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_bench.cu")
-infernix_add_op_bench(infernix_kimi_delta_attention_bench
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/kimi_delta_attention_bench.cu")
 infernix_add_op_bench(infernix_gdn_replay_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gdn_replay_bench.cu")
 infernix_add_op_bench(infernix_rope_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/rope_bench.cu")
 infernix_add_op_bench(infernix_rmsnorm_rope_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/rmsnorm_rope_bench.cu")

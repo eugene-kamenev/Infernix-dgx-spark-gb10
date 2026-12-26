@@ -35,9 +35,6 @@ void load_kernel_images() {
     g_loaded.store(true, std::memory_order_relaxed);
 }
 
-std::uint64_t kernel_images_pending_bytes() noexcept {
-    return g_loaded.load(std::memory_order_relaxed) ? 0 : kImageBytes;
-}
 
 struct KernelImagesLoad::State {
     std::thread thread;

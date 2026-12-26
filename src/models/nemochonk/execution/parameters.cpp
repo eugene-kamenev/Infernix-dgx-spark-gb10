@@ -226,6 +226,7 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
         for (char& ch : v) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
         return v != "0" && v != "false" && v != "off" && v != "no";
     }();
+    this->tiered_head_for_target = env_tiered_target;
     const bool will_build_tiered_target =
         env_tiered_target && output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         output_head.weight.k == 3072 && output_head.weight.n >= ops::kTieredLmHeadTopK;
@@ -377,9 +378,10 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
     if ((this->dflash2.has_value() || env_tiered_target) &&
         output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         output_head.weight.k == 3072 && output_head.weight.n >= ops::kTieredLmHeadTopK) {
-        // Build the Had-32 tiered head index: default 1-bit for DFlash2 draft proposals, or
-        // 32K 3-bit hot + 1-bit cold when INFERNIX_TIERED_LM_HEAD=1 (matching Qwen4Exp).
-        std::int32_t hot_rows = env_tiered_target ? ops::kTieredLmHeadHotRows : 0;
+        // Build the Had-32 tiered head index with 32K 3-bit hot + 1-bit cold rows so DFlash2
+        // draft proposals get 3-bit precision on the hot shortlist even when target verification
+        // stays on the exact 2-bit certified screen (`INFERNIX_TIERED_LM_HEAD=0`).
+        std::int32_t hot_rows = ops::kTieredLmHeadHotRows;
         if (const char* env = std::getenv("INFERNIX_TIERED_HOT_ROWS");
             env != nullptr && env[0] != '\0') {
             char* end         = nullptr;

@@ -32,12 +32,10 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n6144_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n9216_k2048.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n9856_k2048.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/shapes/n16384_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n12800_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n13952_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n1280_k2560.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k6144.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k12800.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2304_k9216.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n260_k8192.cu"
@@ -46,4 +44,11 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n10240_k320.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k640.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/q8_invariant_families.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/dspine2_q8.cu"
+)
+
+# The q8-dual-int8 GEMM hands the producer warpgroup's registers to its consumers with setmaxnreg, which ptxas keeps
+# only without RDC (under RDC it dropped the instruction and the consumers spilled).
+target_sources(infernix_nvfp4_non_rdc PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/q8_dual_int8_ops.cu"
 )

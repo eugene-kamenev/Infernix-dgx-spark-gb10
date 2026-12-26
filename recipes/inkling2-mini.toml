@@ -1,0 +1,22 @@
+# Inkling 2 Mini (Inkling2LoopForCausalLM) on DGX Spark GB10 — native 1M window, maximum even concurrency.
+# Four lanes at the model's native 1,048,576-token window (4 x 1,048,576 = 4,194,304 tokens, ~66 GiB
+# of INT8 KV); six or eight full 1M lanes do not fit the 128 GiB unified pool. W4 weights,
+# vision, the DFlash2 drafter (--draft-model on the launcher), draft-tokens auto, n-gram copy drafts
+# 7/4, the reasoning loop off and thinking preserved. kv-capacity is explicit: `auto` would take
+# every free byte of unified memory.
+chat-template = "tools/chat_templates/inkling2.jinja"
+model-id = "inkling2-mini"
+max-context = 1048576
+max-concurrency = 4
+kv-capacity = 4194304
+kv-dtype = "int8"
+prefill-chunk = 4096
+default-max-tokens = 32000
+w4-weights = true
+vision = true
+spec = "dflash2"
+draft-tokens = "auto"
+ngram-draft-tokens = 7
+ngram-min-match = 4
+reasoning-loop = "off"
+preserve-thinking = true

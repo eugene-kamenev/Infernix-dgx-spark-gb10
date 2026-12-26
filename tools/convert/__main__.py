@@ -13,8 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
-from . import nemochonk
-from . import qwen4_exp
+from . import dspine2, nemochonk, qwen4_exp
 from .screen import add_screen_heads, describe_screen_heads, reconcile_screen_heads
 from .qwen3_5 import build_model
 from .recipe import Recipe
@@ -108,7 +107,7 @@ def main(argv=None):
     parser.add_argument(
         "--model",
         type=Path,
-        required=True,
+        required=False,
         help="primary checkpoint/config and default resources",
     )
     parser.add_argument(
@@ -208,11 +207,27 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
+        if not args.model:
+            raise ValueError("--model (a checkpoint/config) is required")
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
+        if dspine2.is_dspine2(base.config):
+            if (
+                components != ("dspine2",)
+                or args.gguf
+                or args.mmproj
+                or args.proposal
+                or args.screen_heads
+                or args.ngram_out
+                or args.ngram_reuse
+                or overrides
+            ):
+                raise ValueError(
+                    "a Qwen4DSpine2DraftModel checkpoint converts with --components dspine2 and no other options"
+                )
         qwen4 = qwen4_exp.is_qwen4_exp(base.config)
         nemochonk_src = nemochonk.is_nemochonk(base.config, base.root)
-        companion = "text" not in components
+        companion = "text" not in components and components != ("dspine2",)
         if companion and (
             components != ("dflash2",)
             or not (qwen4 or nemochonk_src)
@@ -226,7 +241,7 @@ def main(argv=None):
         ):
             raise ValueError(
                 "without text, --components dflash2 writes a Qwen4Exp or NemoChonk DFlash2 "
-                "drafter companion: --model is the target checkpoint and --source dflash2=PATH "
+                "drafter companion: --model is the target checkpoint and --source dflash2=PATH is "
                 "the drafter directory; no GGUF, proposal, n-gram or resource options apply"
             )
         gguf_store = None
@@ -242,7 +257,11 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
-        if companion:
+        if components == ("dspine2",):
+            if not dspine2.is_dspine2(base.config):
+                raise ValueError("--components dspine2 converts a Qwen4DSpine2DraftModel checkpoint (--model)")
+            model = dspine2.build_model(base)
+        elif companion:
             model = (
                 nemochonk.build_dflash2_companion(base, sources["dflash2"])
                 if nemochonk_src
@@ -273,7 +292,7 @@ def main(argv=None):
                 if ngram_format != "fp8_e4m3fn":
                     raise ValueError("a GGUF import binds its own IQ4_NL volume; give it a BF16 volume at run "
                                      "time with --ngram-volume")
-                from . import qwen4_exp_gguf
+                from . import dspine2, qwen4_exp_gguf
 
                 model = qwen4_exp_gguf.build_model(
                     base, gguf_store, components=components, resource_overrides=overrides, mmproj=mmproj

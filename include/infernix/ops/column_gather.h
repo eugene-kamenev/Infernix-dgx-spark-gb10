@@ -17,16 +17,4 @@ namespace infernix::ops {
  */
 void column_gather(const Tensor& src, const Tensor& ids, Tensor& dst, cudaStream_t stream = nullptr);
 
-/**
- * Accumulates `weights[i] * src[:, i]` into the FP32 column `dst[:, ids[i]]`:
- *
- *   dst[c, ids[i]] += fp32(src[c, i]) * weights[i]
- *
- * src contiguous BF16 [C, N]; ids contiguous I32 [N] (distinct within one call, in [0, T));
- * weights contiguous FP32 [N]; dst contiguous FP32 [C, T]. Sequential calls on one stream
- * accumulate an expert's outputs over the tokens it serves.
- */
-void column_accumulate(const Tensor& src, const Tensor& ids, const Tensor& weights, Tensor& dst,
-                       cudaStream_t stream = nullptr);
-
 } // namespace infernix::ops

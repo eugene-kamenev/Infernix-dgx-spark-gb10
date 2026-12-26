@@ -2,10 +2,7 @@
 
 FROM nvidia/cuda:13.4.2-devel-ubuntu26.04 AS build
 
-# Compile target kernel architecture. Matches the host GB10 (sm_121a) by
-# default; docker-compose can override it. Must be one of 120a|121a.
-ARG INFERNIX_CUDA_ARCH=121a
-ENV INFERNIX_CUDA_ARCH=${INFERNIX_CUDA_ARCH}
+# Compile target kernel architecture: DGX Spark (GB10) sm_121a only.
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
@@ -26,7 +23,7 @@ COPY . .
 
 RUN cmake -S . -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_CUDA_ARCHITECTURES=${INFERNIX_CUDA_ARCH} \
+        -DCMAKE_CUDA_ARCHITECTURES=121a \
         -DINFERNIX_BUILD_APPS=ON \
         -DBUILD_TESTING=OFF \
         -DINFERNIX_BUILD_BENCHMARKS=ON \

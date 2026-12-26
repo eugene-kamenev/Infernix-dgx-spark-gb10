@@ -3,6 +3,12 @@
 Start with the [project README](../README.md) to build Infernix, download a published artifact, and
 run the CLI or HTTP server.
 
+Current product contract: DGX Spark/N1X (`sm_121a`, Linux `aarch64` or Windows ARM64). Historical
+changelogs, roadmaps and maintainer design proposals may still name removed formats or Ops (for
+example `vq2`, Kimi Delta Attention, the GUI launcher, or RTX 5090/`sm_120a` measurements); those
+are provenance, not current capabilities. The README, CLI/serving guides, build documentation and
+source are authoritative for the active tree.
+
 ## User guides
 
 | Document | Purpose |
@@ -12,8 +18,9 @@ run the CLI or HTTP server.
 | [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) | requirements, conversion (recipes A and B, the GSQ-RCO IQ3_S GGUF import), recommended flags, the n-gram table in RAM, measured speed and quality of the offloaded-expert model |
 | [Qwen3.5-122B-A10B](qwen3_5-122b.md) | Ornith-1.5-122B-NVFP4 and its UNCENSORED export with offloaded experts (in progress): requirements, conversion and verification, running, measured speed |
 | [Inkling 2 Mini](inkling2-mini.md) | serving Inkling 2 Mini on GB10, pre-flight sizing with `--plan`, and KV-pool sizing (`--max-context` and `--kv-capacity`) |
+| [Muse Glimmer 1.5 30B](muse-glimmer.md) | preparing, serving and sampling the Muse Glimmer 1.5 30B NVFP4 artifact on DGX Spark: native 1M context, INT8 KV, vision and the bundled DFlash2 drafter |
 | [Ngram copy proposals](ngram.md) | optional copy acceleration alongside MTP, DFlash or DFlash2 at any concurrency |
-| [Performance](performance.md) | RTX 5090 measurement coverage, per-model serving results, methodology, and publication rules |
+| [Performance](performance.md) | Published serving measurements (historical RTX 5090 campaign), methodology, and publication rules |
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
@@ -65,6 +72,8 @@ other references own narrower contracts:
 | [Paged KV context store](maintainer/paged-kv-cache.md) | typed pools, pages, replicas, address spaces, reservations and consumer views |
 | [ReplaySSM GDN](maintainer/replayssm-gdn.md) | raw transition records and faithful commitment of the verified state prefix |
 | [Op development](maintainer/op-development.md) | semantic boundaries, source ownership, numerical qualification and performance evidence |
+| [Muse Glimmer 1.5 bring-up](maintainer/muse-glimmer-1.5-bring-up.md) | Muse Glimmer 1.5 30B model layout, artifact preparation and GB10 measurements |
+| [Muse quality campaign](maintainer/muse-quality-campaign.md) | Muse Glimmer reference comparisons and quality campaign tooling |
 | [Model-level numerical quality](maintainer/model-quality.md) | rounding noise at model scale, the lossless-route reference, Infernix-versus-NInfer prefill and decode results, Flash-Next NVFP4 against Unsloth UD-Q4_K_XL |
 | [Basalt port assessment](maintainer/basalt-port-assessment.md) | which mechanisms of Basalt (a Strata fork for Flash-Next) are adopted, candidates, parked or rejected, and why |
 | [NVFP4 quantization-method adoption](maintainer/nvfp4-quantization-methods.md) | evaluated converter-side 4-bit methods, what each demands of the stored representation, and the measured reason none is adopted |

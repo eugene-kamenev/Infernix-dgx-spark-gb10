@@ -1,7 +1,25 @@
-add_library(infernix_media_decode STATIC
-  decode/decode.cpp
-  decode/jpeg_decode.cpp
-  decode/resize.cpp
-)
+set(_infernix_media_sources decode/decode.cpp decode/jpeg_decode.cpp decode/resize.cpp)
+if(WIN32)
+  # The Windows vcpkg FFmpeg tree ships without the png decoder; the native PNG path uses zlib
+  # from the same vcpkg tree.
+  list(APPEND _infernix_media_sources decode/png_decode.cpp)
+endif()
+add_library(infernix_media_decode STATIC ${_infernix_media_sources})
 infernix_internal_includes(infernix_media_decode)
 target_link_libraries(infernix_media_decode PRIVATE ${INFERNIX_FFMPEG_TARGET} JPEG::JPEG)
+if(WIN32)
+  file(GLOB _infernix_zlib_new CONFIGURE_DEPENDS "${FFMPEG_VCPKG_TREE}/lib/libz.lib")
+  file(GLOB _infernix_zlib_old CONFIGURE_DEPENDS "${FFMPEG_VCPKG_TREE}/lib/z.lib")
+  if(_infernix_zlib_new)
+    set(_infernix_zlib "${_infernix_zlib_new}")
+  elseif(_infernix_zlib_old)
+    set(_infernix_zlib "${_infernix_zlib_old}")
+  else()
+    message(FATAL_ERROR
+      "infernix: neither libz.lib nor z.lib is in ${FFMPEG_VCPKG_TREE}/lib; install zlib in vcpkg")
+  endif()
+  add_library(infernix_zlib INTERFACE)
+  set_target_properties(infernix_zlib PROPERTIES INTERFACE_LINK_LIBRARIES "${_infernix_zlib}")
+  target_link_libraries(infernix_media_decode PRIVATE infernix_zlib)
+  target_compile_definitions(infernix_media_decode PUBLIC INFERNIX_MEDIA_NATIVE_PNG)
+endif()

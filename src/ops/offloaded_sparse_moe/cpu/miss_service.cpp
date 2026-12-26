@@ -23,9 +23,6 @@
 #        define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #    endif
 #endif
-#if defined(__x86_64__) || defined(_M_X64)
-#    include <immintrin.h>
-#endif
 #if defined(__linux__)
 #    include <pthread.h>
 #    include <sched.h>
@@ -43,11 +40,6 @@ void cuda_require(cudaError_t error, const char* what) {
 }
 
 void relax() {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
 }
 
 // The service thread's CPUs (CpuExpertTeam's pin_current_thread does the same for its workers).

@@ -12,14 +12,22 @@
 #include <stdexcept>
 #include <string>
 
-#include <unistd.h>
+#ifdef _WIN32
+#    include <process.h>
+#else
+#    include <unistd.h>
+#endif
 
 namespace {
 
 using Json = nlohmann::json;
 
 long long test_process_id() {
+#ifdef _WIN32
+    return ::_getpid();
+#else
     return ::getpid();
+#endif
 }
 
 int failures = 0;
@@ -100,9 +108,6 @@ std::string read_file(const std::filesystem::path& path) {
 }
 
 void test_hardware_class() {
-    expect(infernix::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 5090", 12, 0) ==
-               "nvidia-geforce-rtx-5090-sm120",
-           "hardware class duplicated or lost the NVIDIA vendor");
     expect(infernix::runtime::context_cost_hardware_class("NVIDIA GB10", 12, 1) ==
                "nvidia-gb10-sm121",
            "hardware class did not canonicalize NVIDIA GB10");
@@ -166,7 +171,7 @@ void test_resolution_and_atomic_upserts() {
     const std::filesystem::path path = directory / "presets.json";
     try {
         const infernix::runtime::ContextCostIdentity compiled_identity{
-            .hardware_class    = "nvidia-geforce-rtx-5090-sm120",
+            .hardware_class    = "nvidia-gb10-sm121",
             .prefill_signature = "unmeasured-config-and-formats",
         };
         const auto compiled = infernix::runtime::resolve_context_machine_cost(compiled_identity);
@@ -177,37 +182,19 @@ void test_resolution_and_atomic_upserts() {
 
         const auto measured = infernix::runtime::resolve_context_machine_cost({
             .hardware_class    = compiled_identity.hardware_class,
-            .prefill_signature = "e6eae48276e11c15c932cb90d258b51b81e144dc13fb461e7ffa202d2caa440a",
+            .prefill_signature = "b99760c8af25d68b35304052663404a0940044322514cc2399921702511dd385",
         });
         expect(measured.summary.prefill_source ==
                        infernix::ContextCostPresetSource::CompiledDefault &&
-                   measured.model.prefill.token_ns_q32 == 375'800'765'711'778,
+                   measured.model.prefill.token_ns_q32 == 1'328'376'209'951'866,
                "measured bindings did not select their compiled prefill cost");
 
-        const auto gb10_compiled = infernix::runtime::resolve_context_machine_cost({
-            .hardware_class    = "nvidia-gb10-sm121",
-            .prefill_signature = "unmeasured-config-and-formats",
-        });
-        expect(gb10_compiled.summary.transfer_source ==
-                       infernix::ContextCostPresetSource::CompiledDefault &&
-                   gb10_compiled.model.transfer[0].ns_per_byte_q32 == 183'965'911 &&
-                   gb10_compiled.model.transfer[1].ns_per_byte_q32 == 220'829'326 &&
-                   gb10_compiled.model.transfer[2] ==
+        expect(compiled.model.transfer[0].ns_per_byte_q32 == 183'965'911 &&
+                   compiled.model.transfer[1].ns_per_byte_q32 == 220'829'326 &&
+                   compiled.model.transfer[2] ==
                        infernix::runtime::ContextTransferCost{
                            .batch_ns = 10'441, .operation_ns = 2'539, .ns_per_byte_q32 = 30'671'379},
                "GB10 compiled transfer default did not resolve");
-        // The GB10 preset must not carry copied 5090 prefill bindings: those signatures resolve to
-        // the generic prefill estimate on GB10 (they still select their compiled cost on the 5090
-        // machine, checked above) until a GB10 calibration records a measured entry.
-        const auto gb10_foreign_prefill = infernix::runtime::resolve_context_machine_cost({
-            .hardware_class    = "nvidia-gb10-sm121",
-            .prefill_signature = "e6eae48276e11c15c932cb90d258b51b81e144dc13fb461e7ffa202d2caa440a",
-        });
-        expect(gb10_foreign_prefill.summary.prefill_source ==
-                       infernix::ContextCostPresetSource::GenericDefault &&
-                   gb10_foreign_prefill.summary.transfer_source ==
-                       infernix::ContextCostPresetSource::CompiledDefault,
-               "GB10 preset resolved a copied 5090 prefill binding");
 
         const infernix::runtime::ContextCostIdentity unknown{
             .hardware_class    = "unmeasured-machine",

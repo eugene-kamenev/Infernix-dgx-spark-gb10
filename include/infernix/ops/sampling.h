@@ -24,6 +24,8 @@ enum SamplePurpose : std::int32_t {
     // committed length L: block verification reads every prefix's uniform, so a later round must not
     // meet one again (the token rule reads only up to its first rejection).
     kSamplePurposeSpeculativeBlockAccept = 7,
+    // A DSpine2 drafter's sampled proposal (ops::dspine2_pick), keyed by the anchor position plus the step.
+    kSamplePurposeDSpine2Proposal = 9,
 };
 
 // Borrowed round operand. Positions are contiguous packed vocabulary masks; null disables it.
@@ -145,9 +147,6 @@ struct SamplingConfig {
 void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
             const SamplingConfig* configs, const Tensor& logical_positions, std::int32_t purpose,
             WorkspaceArena& workspace, cudaStream_t stream, bool full_vocabulary_rows = false);
-
-void increment_licensed_token_counts(const Tensor& licensed_tokens, const Tensor& licensed_counts,
-                                     const SamplingConfig* configs, cudaStream_t stream);
 
 /**
  * Filter active combined-branch grammar masks in place when the unconstrained penalty-adjusted

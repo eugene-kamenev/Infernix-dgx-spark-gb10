@@ -1,9 +1,12 @@
 # Build system
 
 Infernix builds from its source tree with CMake 3.28+ and C++/CUDA 20.
-The supported architecture is `sm_120a`; CUDA 13.1 is the validated development toolkit.
+The supported target is the DGX Spark / N1X (NVIDIA GB10-family): `sm_121a` on `aarch64` Linux or
+Windows ARM64; CUDA 13.1 is the validated development toolkit. Linux `aarch64` is the reference
+host; Windows ARM64 uses the host/vcpkg libjpeg-turbo instead of the Linux-pinned archive and is
+not validated in this tree's checks yet.
 Product commands and prerequisites are in the
-[README](../../README.md#quick-start-windows); test and measurement workflows live in
+[README](../../README.md#quick-start); test and measurement workflows live in
 [tests](../../tests/README.md) and [benchmarks](../../bench/README.md).
 
 ## Configuration
@@ -70,6 +73,11 @@ package export or configure-time dependency download.
 exposes the repository-pinned JSON/HTTP headers and conditional spdlog library. External include
 requirements follow their consuming targets. `cmake/InfernixTargets.cmake` provides private
 project includes and the two CUDA archive policies.
+
+On Windows, `FindFFMPEG.cmake` consumes the `VCPKG_ROOT`/`VCPKG_TARGET_TRIPLET` tree (the
+`arm64-windows` triplet for Windows ARM64), links the static CUDA runtime, and the core/media
+manifests select `read_only_file_win32.cpp` and the native zlib PNG decoder. The target helpers
+stage the vcpkg runtime DLLs beside apps and tests and add the UTF-8 code-page manifest.
 
 `src/CMakeLists.txt` explicitly enters the component directories. Each component's
 `CMakeLists.txt` owns its targets, dependency visibility and compile properties:

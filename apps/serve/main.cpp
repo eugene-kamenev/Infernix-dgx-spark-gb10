@@ -30,7 +30,11 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#    include <windows.h>
+#else
 #    include <pthread.h>
+#endif
 
 namespace {
 
@@ -132,6 +136,24 @@ private:
     StopControl& control_;
 };
 
+#ifdef _WIN32
+BOOL WINAPI handle_console_event(DWORD event) {
+    switch (event) {
+    case CTRL_C_EVENT:
+        return StopEvents::dispatch(StopEvent::Interrupt) ? TRUE : FALSE;
+    case CTRL_BREAK_EVENT:
+        return StopEvents::dispatch(StopEvent::Terminate) ? TRUE : FALSE;
+    case CTRL_CLOSE_EVENT:
+        if (!StopEvents::dispatch(StopEvent::Terminate)) { return FALSE; }
+        Sleep(INFINITE);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+void install_stop_handlers() { SetConsoleCtrlHandler(handle_console_event, TRUE); }
+#else
 // SIGINT and SIGTERM are blocked before any other thread starts, so every thread inherits the
 // mask and only this thread receives them, outside signal-handler context.
 void install_stop_handlers() {
@@ -156,6 +178,7 @@ void install_stop_handlers() {
         }
     }).detach();
 }
+#endif
 
 // Identity of this exact binary for the persisted prefix cache: the build id alone repeats for
 // every uncommitted build, so the executable's size and modification time are included and any
@@ -163,8 +186,20 @@ void install_stop_handlers() {
 std::string binary_identity(const char* argv0) {
     std::string out;
     std::error_code error;
+#ifdef _WIN32
+    (void)argv0;
+    std::wstring module(MAX_PATH, L'\0');
+    DWORD length = 0;
+    while ((length = GetModuleFileNameW(nullptr, module.data(),
+                                        static_cast<DWORD>(module.size()))) == module.size()) {
+        module.resize(module.size() * 2);
+    }
+    module.resize(length);
+    const std::filesystem::path self(module);
+#else
     std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", error);
     if (error) { self = std::filesystem::absolute(argv0, error); }
+#endif
     const auto size = std::filesystem::file_size(self, error);
     if (!error) { out += ";size=" + std::to_string(size); }
     const auto time = std::filesystem::last_write_time(self, error);

@@ -40,6 +40,7 @@ struct LoadOptions {
     std::filesystem::path lora;
     float lora_scale = 1.0F;
     std::filesystem::path ablate;
+    bool dynamic_lora = false;
     // Qwen4Exp: the artifact's 2-bit screens (--screen-heads). proposal_head_screen binds
     // screen/proposal_head when present for MTP --lm-head-draft (artifacts without it load as before).
     // lm_head_screen optionally binds screen/output_head when present and screenable (set by the
@@ -90,7 +91,13 @@ struct LoadOptions {
 
     [[nodiscard]] bool dspine() const noexcept { return speculative == SpeculativeBackend::DSpine; }
 
-    [[nodiscard]] bool masked_draft() const noexcept { return dflash() || dflash2() || dspine(); }
+    [[nodiscard]] bool dspark() const noexcept {
+        return speculative == SpeculativeBackend::DSpark;
+    }
+
+    [[nodiscard]] bool masked_draft() const noexcept {
+        return dflash() || dflash2() || dspine() || dspark();
+    }
 
     [[nodiscard]] bool proposal_enabled() const noexcept {
         return purpose == EnginePurpose::Generation && speculative != SpeculativeBackend::None &&
@@ -118,7 +125,7 @@ struct LoadOptions {
 
 [[nodiscard]] constexpr bool is_masked_draft_backend(SpeculativeBackend backend) noexcept {
     return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2 ||
-           backend == SpeculativeBackend::DSpine;
+           backend == SpeculativeBackend::DSpine || backend == SpeculativeBackend::DSpark;
 }
 
 [[nodiscard]] constexpr bool is_sparse_draft_backend(SpeculativeBackend backend) noexcept {
@@ -151,10 +158,12 @@ struct LoadOptions {
             .lora                     = options.lora_path,
             .lora_scale               = options.lora_scale,
             .ablate                   = options.ablate_sidecar_path,
+            .dynamic_lora             = options.dynamic_lora,
             // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).
             .proposal_head_screen     = architecture == Architecture::Qwen4Exp &&
                                     options.purpose == EnginePurpose::Generation &&
-                                    options.speculative.backend == SpeculativeBackend::Mtp &&
+                                    (options.speculative.backend == SpeculativeBackend::Mtp ||
+                                     !options.speculative.draft_model.empty()) &&
                                     options.speculative.proposal_head == ProposalHead::Optimized,
             .lm_head_screen           = false,
             .screened_lm_head         = architecture == Architecture::Qwen4Exp && !options.lossless &&

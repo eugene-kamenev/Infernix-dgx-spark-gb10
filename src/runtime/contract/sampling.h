@@ -7,6 +7,9 @@
 
 namespace infernix::runtime {
 
+// The largest --top-k: Muse Glimmer 1.5's published sampling uses 64.
+inline constexpr std::int32_t kTopKLimit = 20, kMuseGlimmerTopKLimit = 64;
+
 // A match needs room for both the suffix and an earlier continuation.
 [[nodiscard]] inline bool dry_active(const auto& sampling) noexcept {
     return sampling.dry_multiplier > 0.0F &&
@@ -52,6 +55,7 @@ void dry_penalties(std::span<const TokenId> history, std::int32_t last_n, std::i
 [[nodiscard]] ResolvedSamplingParameters resolve_sampling(const ModelSamplingDefaults& defaults,
                                                           SamplingMode mode,
                                                           const SamplingOverrides& overrides,
-                                                          bool constrained_output);
+                                                          bool constrained_output,
+                                                          std::int32_t top_k_limit = kTopKLimit);
 
 } // namespace infernix::runtime

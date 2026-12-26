@@ -13,7 +13,9 @@
 #include <thread>
 #include <vector>
 
-#include <pthread.h>
+#ifndef _WIN32
+#    include <pthread.h>
+#endif
 
 namespace moe      = infernix::ops::offloaded_moe;
 namespace fixtures = infernix::test::offloaded_moe;
@@ -144,6 +146,7 @@ void test_placement_policy() {
                              .cpus = moe::CpuExpertTeam::placement_cpus(4)});
     // The one-to-one assignment pins worker 0 (the caller) only for a round and gives its prior
     // affinity back: a caller left on one core would strand the engine's main thread.
+#ifndef _WIN32
     cpu_set_t before;
     CPU_ZERO(&before);
     pthread_getaffinity_np(pthread_self(), sizeof(before), &before);
@@ -157,6 +160,13 @@ void test_placement_policy() {
     CPU_ZERO(&after);
     pthread_getaffinity_np(pthread_self(), sizeof(after), &after);
     check(CPU_COUNT(&after) == before_count, "the caller's affinity is restored after a round");
+#else
+    for (int n_jobs : {1, 3, 5}) {
+        Round r = make_round(rng, pool, n_jobs);
+        team.run(r.jobs);
+        if (!equal(r)) { check(false, "pinned team output equals expert_forward"); }
+    }
+#endif
 }
 
 void test_many_rounds_with_parking() {

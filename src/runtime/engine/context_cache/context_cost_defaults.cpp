@@ -13,13 +13,6 @@ constexpr ContextPrefillCost kGroupwise27bPrefill{
     .vision_item_ns        = 5'986'585,
     .vision_patch_ns_q32   = 23'710'212'854'694,
 };
-constexpr ContextPrefillCost kNvfp4Fp8Prefill{
-    .chunk_ns              = 14'672'989,
-    .token_ns_q32          = 375'800'765'711'778,
-    .attention_pair_ns_q32 = 8'200'474'657,
-    .vision_item_ns        = 5'860'255,
-    .vision_patch_ns_q32   = 23'832'529'381'413,
-};
 // Measured on NVIDIA GB10 (DGX Spark, sm_121a) with Qwen3.8-Flash-Next Local NVFP4-W4Dense
 // (`infernix_context_cost_bench --suite prefill`, 2026-11-22: training p95 rel error 12.76%,
 // held-out validation p95 16.93% on text-b2048-s256, 0/29 ordering failures; kept instead of the
@@ -59,34 +52,6 @@ const ContextPrefillCost& generic_context_prefill_cost() {
 const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults() {
     static const std::vector<ContextCostMachinePreset> defaults{
         ContextCostMachinePreset{
-            .hardware_class = "nvidia-geforce-rtx-5090-sm120",
-            // Unified from the measured 2026-08-24 transfer corpus. A fresh machine-only transfer
-            // calibration can replace this whole array without loading a model.
-            .transfer =
-                std::array{
-                    ContextTransferCost{
-                        .batch_ns = 48'655, .operation_ns = 7'433, .ns_per_byte_q32 = 91'692'315},
-                    ContextTransferCost{
-                        .batch_ns = 0, .operation_ns = 8'457, .ns_per_byte_q32 = 83'354'284},
-                    ContextTransferCost{
-                        .batch_ns = 3'343, .operation_ns = 9'520, .ns_per_byte_q32 = 2'658'314},
-                },
-            // Existing measurements apply to these Text bindings with Vision disabled/enabled.
-            // The signature excludes trained values and the selected speculative backend; it
-            // describes the primary reconstruction work priced by ContextPrefillCost.
-            .prefill =
-                {
-                    {"200f57efee7b0fe1172dfd4a06b1e6e0b2dbc36dfcd6a242fea35338bb5ff0d2",
-                     kGroupwise27bPrefill},
-                    {"badf2271162e72c8c51a91da02cbb4343d4b7574d037a014ca6862ff2862638b",
-                     kGroupwise27bPrefill},
-                    {"e6eae48276e11c15c932cb90d258b51b81e144dc13fb461e7ffa202d2caa440a",
-                     kNvfp4Fp8Prefill},
-                    {"953e22d9b9a6639c09f7389d49084b059dea07720bc0121dfd9c154002459915",
-                     kNvfp4Fp8Prefill},
-                },
-        },
-        ContextCostMachinePreset{
             .hardware_class = "nvidia-gb10-sm121",
             // Measured on NVIDIA GB10 (DGX Spark, sm_121a, 24 MiB L2, 128 GiB LPDDR5X unified
             // memory) via infernix_context_cost_bench --suite transfer.
@@ -100,8 +65,7 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults() {
                         .batch_ns = 10'441, .operation_ns = 2'539, .ns_per_byte_q32 = 30'671'379},
                 },
             // Measured Qwen3.8-Flash-Next W4Dense signatures on NVIDIA GB10 (local-f4 with vision
-            // and hc4 without vision). Copied RTX 5090 signatures remain absent so foreign-signature
-            // checks still fall back cleanly to the generic estimator.
+            // and hc4 without vision). Foreign signatures fall back to the generic estimator.
             .prefill =
                 {
                     {"b99760c8af25d68b35304052663404a0940044322514cc2399921702511dd385",

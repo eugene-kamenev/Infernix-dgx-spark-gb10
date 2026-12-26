@@ -1,7 +1,17 @@
 #include "core/cpu_topology.h"
 
-#include <pthread.h>
-#include <sched.h>
+#if defined(_WIN32)
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#elif defined(__linux__)
+#    include <pthread.h>
+#    include <sched.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -44,6 +54,24 @@ bool parse_cpu_mask(const std::string& text, std::uint64_t& out) {
 
 std::vector<PhysicalCore> physical_cores() {
     std::vector<PhysicalCore> cores;
+#if defined(_WIN32)
+    if (GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) > 64) { return cores; }
+    DWORD bytes = 0;
+    (void)GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    if (bytes == 0) { return cores; }
+    std::vector<std::uint8_t> buffer(bytes);
+    auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes)) { return cores; }
+    for (DWORD at = 0; at < bytes;) {
+        const auto* entry = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
+        if (entry->Relationship == RelationProcessorCore && entry->Processor.GroupCount == 1 &&
+            entry->Processor.GroupMask[0].Group == 0) {
+            cores.push_back({static_cast<std::uint64_t>(entry->Processor.GroupMask[0].Mask),
+                             entry->Processor.EfficiencyClass});
+        }
+        at += entry->Size;
+    }
+#elif defined(__linux__)
     std::uint64_t online = 0, performance = 0;
     std::string text;
     if (!read_text("/sys/devices/system/cpu/online", text) || !parse_cpu_mask(text, online)) { return cores; }
@@ -72,6 +100,7 @@ std::vector<PhysicalCore> physical_cores() {
         }
         cores[it->second].cpus |= std::uint64_t{1} << cpu;
     }
+#endif
     return cores;
 }
 
@@ -96,6 +125,9 @@ int first_cpu(std::uint64_t cpus) noexcept { return cpus == 0 ? -1 : std::countr
 
 std::uint64_t set_current_thread_cpus(std::uint64_t cpus) noexcept {
     if (cpus == 0) { return 0; }
+#if defined(_WIN32)
+    return static_cast<std::uint64_t>(SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(cpus)));
+#elif defined(__linux__)
     cpu_set_t before;
     CPU_ZERO(&before);
     std::uint64_t previous = 0;
@@ -110,9 +142,13 @@ std::uint64_t set_current_thread_cpus(std::uint64_t cpus) noexcept {
         if (((cpus >> c) & 1U) != 0) { CPU_SET(c, &set); }
     }
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0 ? previous : 0;
+#else
+    return 0;
+#endif
 }
 
 namespace core {
+#if defined(__linux__)
 namespace {
 
 // Reads one integer from a sysfs file; returns false when the file is absent or unreadable.
@@ -248,6 +284,10 @@ std::vector<int> performance_cpus() {
     std::sort(big.begin(), big.end());
     return big;
 }
+#else
+bool hybrid_cpu() { return false; }
+std::vector<int> performance_cpus() { return {}; }
+#endif
 
 } // namespace core
 

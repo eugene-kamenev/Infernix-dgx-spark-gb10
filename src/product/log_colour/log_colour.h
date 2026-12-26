@@ -22,7 +22,11 @@
 #include <string_view>
 #include <unordered_map>
 
-#include <unistd.h>
+#ifdef _WIN32
+#    include <windows.h>
+#else
+#    include <unistd.h>
+#endif
 
 namespace infernix::product::log_colour {
 
@@ -112,18 +116,46 @@ inline constexpr std::size_t kFamilySize        = kPalette.size() / kColorableFa
 
 // True when stderr is an interactive console (not redirected to a file/pipe).
 [[nodiscard]] inline bool stderr_is_console() noexcept {
+#ifdef _WIN32
+    const HANDLE handle = ::GetStdHandle(STD_ERROR_HANDLE);
+    if (handle == INVALID_HANDLE_VALUE || handle == 0) { return false; }
+    DWORD mode           = 0;
+    return ::GetConsoleMode(handle, &mode) != 0;
+#else
     return ::isatty(STDERR_FILENO) == 1;
+#endif
 }
 
-// POSIX terminals interpret VT escape sequences already: there is nothing to
-// enable, so the answer is always true.
-[[nodiscard]] inline bool enable_stderr_vt_processing() noexcept { return true; }
+// Windows: allow the console to interpret VT escape sequences on stderr.
+[[nodiscard]] inline bool enable_stderr_vt_processing() noexcept {
+#ifdef _WIN32
+    static const bool done = [] {
+        const HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);
+        DWORD mode          = 0;
+        if (handle == INVALID_HANDLE_VALUE || handle == 0) { return false; }
+        if (::GetConsoleMode(handle, &mode) == 0) { return false; }
+        if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0) { return true; }
+        return ::SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+    }();
+    return done;
+#else
+    return true;
+#endif
+}
 
 // True when the console can render the rich 256-colour palette. POSIX terminals
 // support 256 colours; the flag is assumed on rather than probed, because there
 // is no portable query for it and every terminal in use answers plausible.
 [[nodiscard]] inline bool rich_colour_supported() noexcept {
+#ifdef _WIN32
+#    pragma warning(push)
+#    pragma warning(disable : 4996)
+    const bool rich = ::std::getenv("WT_SESSION") != nullptr || enable_stderr_vt_processing();
+#    pragma warning(pop)
+    return rich;
+#else
     return true;
+#endif
 }
 
 // Stable first-appearance colour slot for a statistic name (process-wide). The

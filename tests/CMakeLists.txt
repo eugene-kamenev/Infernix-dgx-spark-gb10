@@ -10,6 +10,7 @@ include(models/inkling2/tests.cmake)
 include(models/qwen3_5/tests.cmake)
 include(models/qwen4_exp/tests.cmake)
 include(models/nemochonk/tests.cmake)
+include(models/muse_glimmer/tests.cmake)
 include(ops/tests.cmake)
 # Machine probes of the Qwen3.8-Flash-Next memory track, built beside the tests.
 include(${PROJECT_SOURCE_DIR}/tools/flash_next_probe/probes.cmake)
@@ -50,3 +51,4 @@ set_tests_properties(infernix_server_scenarios PROPERTIES
 # All test executables share one per-config runtime directory; stage the shared
 # FFMPEG/curl DLL closure there once so fully-linked tests resolve their imports
 # (the Windows loader only searches the exe's own dir, system dirs and PATH).
+infernix_stage_test_runtime_dlls(infernix_public_api_test)

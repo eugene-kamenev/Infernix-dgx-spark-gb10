@@ -67,7 +67,7 @@ struct VqKvGroupedShape {
     static constexpr int kQScaleOffset = (kKeptOffset + 2 * kKeyRows + 15) / 16 * 16;
 };
 
-// The per-block shared-memory limit of this target (sm_120).
+// The per-block shared-memory limit of this target (sm_121).
 inline constexpr std::uint32_t kVqGroupedSmemLimit = 101376;
 
 // Shared memory one grouped CTA of TokenTile columns needs: the arena plus the static query,

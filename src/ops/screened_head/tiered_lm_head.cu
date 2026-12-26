@@ -2,7 +2,7 @@
 //
 // Tiered 3-bit Hot + 1.008-bit Cold Hadamard-32 Pass-1 + Exact BF16/Q8 Top-128 Refinement LM-Head.
 // Adapted from ALDRISE Engine's Apache-2.0 tiered Hadamard-32 LM-head kernels for Blackwell
-// (sm_120a / sm_121a), extended to quantize and rescore both BF16 and RowSplit Q8_G32_FP16 heads.
+// (sm_121a), extended to quantize and rescore both BF16 and RowSplit Q8_G32_FP16 heads.
 
 #include "infernix/ops/tiered_lm_head.h"
 #include "ops/screened_head/screened_head_launch.h"

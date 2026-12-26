@@ -43,7 +43,8 @@ namespace infernix::runtime {
 // unresolved auto; a CausalScoring Engine leaves it to normalize_engine_options, which drops
 // speculation.
 void resolve_auto_speculative_backend(EngineOptions& options, models::Architecture architecture,
-                                      bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters);
+                                      bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters,
+                                      bool dspine2_draft_model = false);
 
 struct ModelInstance {
     using ModelContract = models::qwen3_5::RuntimeTypes;

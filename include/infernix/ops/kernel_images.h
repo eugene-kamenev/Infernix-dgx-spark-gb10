@@ -11,13 +11,8 @@ namespace infernix::ops {
 // the current device so this happens now (a start's KernelImagesLoad runs it beside the weight read).
 void load_kernel_images();
 
-// What a RAM plan made before load_kernel_images counts for the images (every start's plan: they load after it, beside
-// the weight read; Engine::plan launches no kernel): the footprint above until they are loaded, then 0.
-[[nodiscard]] std::uint64_t kernel_images_pending_bytes() noexcept;
-
 // A start's load of the kernel images on a thread of its own, from construction to finish() (destruction joins and
-// drops any error). A start opens it after its RAM plan, which counted the images as the process's growth
-// (kernel_images_pending_bytes), and finishes it once its weights are on the device: the time the driver spends
+// drops any error). A start opens it after its RAM plan and finishes it once its weights are on the device: the time the driver spends
 // reading the Ops module overlaps the weight read instead of standing before it (GitHub #88, RTX 5090, three starts each:
 // Qwen3.8-Flash-Next engine ready 30.4 -> 29.5 s, Qwen3.8-27B 15.1 -> 14.2 s). Does nothing when the images are loaded.
 class KernelImagesLoad {

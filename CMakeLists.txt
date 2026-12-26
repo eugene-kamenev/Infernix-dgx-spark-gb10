@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
 
 # Architecture configuration:
-# DGX Spark (NVIDIA GB10, compute capability 12.1): target sm_121a (the default).
-# GeForce RTX 5090 (GB202, compute capability 12.0): configure with -DCMAKE_CUDA_ARCHITECTURES=120a.
-# The kernels are tuned on GB10; sm_120a builds the same sources and is verified on an RTX 5090.
+# Infernix is a DGX Spark / N1X (NVIDIA GB10-family, compute capability 12.1) port;
+# target sm_121a only.
 # Warp-specialized kernels use setmaxnreg, so the family-specific 'a' suffix is required.
 # Plain 121 / 121-real (recommended by the DGX Spark porting guide) is normalized to 121a so
 # PTXAS enables setmaxnreg.
@@ -17,19 +16,22 @@ if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(121|121-real)$")
   set(CMAKE_CUDA_ARCHITECTURES 121a CACHE STRING "CUDA architectures to build" FORCE)
 endif()
 
-if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(120|120-real)$")
-  message(STATUS "Normalizing CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} to 120a (RTX 5090)")
-  set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build" FORCE)
-endif()
-
-# Validate that the requested architecture is DGX Spark (121a) or RTX 5090 (120a)
-if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^12[01]a$")
+# Validate that the requested architecture is DGX Spark (121a).
+if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "121a")
   message(FATAL_ERROR
-    "Infernix supports CMAKE_CUDA_ARCHITECTURES=121a (GB10 / DGX Spark) or 120a (RTX 5090); got "
-    "'${CMAKE_CUDA_ARCHITECTURES}'")
+    "Infernix is a DGX Spark / N1X (NVIDIA GB10-family) port and supports only "
+    "CMAKE_CUDA_ARCHITECTURES=121a; got '${CMAKE_CUDA_ARCHITECTURES}'")
 endif()
 
 project(infernix LANGUAGES C CXX CUDA)
+
+if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Windows") OR
+   NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  message(FATAL_ERROR
+    "Infernix is a DGX Spark / N1X (NVIDIA GB10-family) port: aarch64 Linux or Windows ARM64 "
+    "is required; got "
+    "'${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}'")
+endif()
 
 # --- Global settings ---------------------------------------------------------
 option(INFERNIX_BUILD_APPS "Build the Infernix CLI, server and perplexity evaluator" ON)
@@ -44,12 +46,26 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)        # clangd / IDE tooling
+if(MSVC)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+  # Sources are UTF-8; without /utf-8 MSVC reads them in the system code page and the bundled
+  # fmt rejects any code page but UTF-8.
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:preprocessor>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+  # CUDA's static runtime requests LIBCMT even when the application and vcpkg dependencies use
+  # the project-wide /MD runtime. Keep one CRT in the final process.
+  add_link_options($<HOST_LINK:/NODEFAULTLIB:LIBCMT>)
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Host CPU architecture optimizations for ARM64 (DGX Spark Cortex-X925 / Cortex-A725)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
+# Host CPU architecture optimizations for ARM64. GCC/Clang use the ARMv9.2 feature set;
+# MSVC (Windows ARM64) keeps its ARM64 target defaults.
+if(NOT MSVC)
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:-march=armv9-a+simd+sve+sve2+i8mm+bf16>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=armv9-a+simd+sve+sve2+i8mm+bf16>
