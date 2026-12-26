@@ -239,6 +239,8 @@ __global__ void __launch_bounds__(256)
     dsa_batch_append_kvi_kernel(const __nv_bfloat16* __restrict__ k_src,
                                 const __nv_bfloat16* __restrict__ v_src,
                                 const __nv_bfloat16* __restrict__ ik_src,
+                                const __nv_bfloat16* __restrict__ ik_w,
+                                const __nv_bfloat16* __restrict__ ik_b, float eps,
                                 DsaBatchCacheTargets targets, std::int32_t lanes,
                                 std::int32_t tokens_per_lane, std::int32_t kd, std::int32_t id) {
     const std::int32_t warp  = static_cast<std::int32_t>(threadIdx.x >> 5);
@@ -264,10 +266,66 @@ __global__ void __launch_bounds__(256)
             kFp8Kv ? (targets.vs_dst[b] + lt) : nullptr, kd, lane);
     } else {
         const std::size_t row_bytes = static_cast<std::size_t>(id) * (kFp8Ik ? 1U : 2U);
-        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Ik>(
-            ik_src + static_cast<std::int64_t>(r) * id,
-            static_cast<std::uint8_t*>(targets.ik_dst[b]) + static_cast<std::size_t>(lt) * row_bytes,
-            kFp8Ik ? (targets.iks_dst[b] + lt) : nullptr, id, lane);
+        void* dst_row =
+            static_cast<std::uint8_t*>(targets.ik_dst[b]) + static_cast<std::size_t>(lt) * row_bytes;
+        if (ik_w != nullptr) {
+            dsa_fp8_detail::layernorm_and_write_row_warp<kFp8Ik>(
+                ik_src + static_cast<std::int64_t>(r) * id, ik_w, ik_b, eps, dst_row,
+                kFp8Ik ? (targets.iks_dst[b] + lt) : nullptr, id, lane);
+        } else {
+            dsa_fp8_detail::copy_or_quant_row_warp<kFp8Ik>(
+                ik_src + static_cast<std::int64_t>(r) * id, dst_row,
+                kFp8Ik ? (targets.iks_dst[b] + lt) : nullptr, id, lane);
+        }
+    }
+}
+
+// Device-descriptor variant of `dsa_batch_append_kvi_kernel` for monolithic CUDA Graph capture.
+template <bool kFp8Kv, bool kFp8Ik>
+__global__ void __launch_bounds__(256)
+    dsa_batch_append_kvi_device_kernel(const __nv_bfloat16* __restrict__ k_src,
+                                       const __nv_bfloat16* __restrict__ v_src,
+                                       const __nv_bfloat16* __restrict__ ik_src,
+                                       const __nv_bfloat16* __restrict__ ik_w,
+                                       const __nv_bfloat16* __restrict__ ik_b, float eps,
+                                       const DsaGraphLayerDesc* __restrict__ desc,
+                                       std::int32_t lanes, std::int32_t tokens_per_lane,
+                                       std::int32_t kd, std::int32_t id) {
+    const std::int32_t warp  = static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane  = static_cast<std::int32_t>(threadIdx.x & 31);
+    const std::int32_t r     = static_cast<std::int32_t>(blockIdx.x) * 8 + warp;
+    const std::int32_t which = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t total = lanes * tokens_per_lane;
+    if (r >= total) return;
+    const std::int32_t b   = r / tokens_per_lane;
+    const std::int32_t lt  = r - b * tokens_per_lane;
+    const std::int32_t pos = desc->start_pos[b] + lt;
+
+    if (which == 0) {
+        const std::size_t row_bytes = static_cast<std::size_t>(kd) * (kFp8Kv ? 1U : 2U);
+        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Kv>(
+            k_src + static_cast<std::int64_t>(r) * kd,
+            static_cast<std::uint8_t*>(desc->k_ptr[b]) + static_cast<std::size_t>(pos) * row_bytes,
+            kFp8Kv ? (desc->ks_ptr[b] + pos) : nullptr, kd, lane);
+    } else if (which == 1) {
+        const std::size_t row_bytes = static_cast<std::size_t>(kd) * (kFp8Kv ? 1U : 2U);
+        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Kv>(
+            v_src + static_cast<std::int64_t>(r) * kd,
+            static_cast<std::uint8_t*>(desc->v_ptr[b]) + static_cast<std::size_t>(pos) * row_bytes,
+            kFp8Kv ? (desc->vs_ptr[b] + pos) : nullptr, kd, lane);
+    } else {
+        const std::size_t row_bytes = static_cast<std::size_t>(id) * (kFp8Ik ? 1U : 2U);
+        void* dst_row =
+            static_cast<std::uint8_t*>(desc->ik_ptr[b]) + static_cast<std::size_t>(pos) * row_bytes;
+        if (ik_w != nullptr) {
+            dsa_fp8_detail::layernorm_and_write_row_warp<kFp8Ik>(
+                ik_src + static_cast<std::int64_t>(r) * id, ik_w, ik_b, eps, dst_row,
+                kFp8Ik ? (desc->iks_ptr[b] + pos) : nullptr, id, lane);
+        } else {
+            dsa_fp8_detail::copy_or_quant_row_warp<kFp8Ik>(
+                ik_src + static_cast<std::int64_t>(r) * id, dst_row,
+                kFp8Ik ? (desc->iks_ptr[b] + pos) : nullptr, id, lane);
+        }
     }
 }
 
@@ -551,7 +609,7 @@ __device__ __forceinline__ void mma_m16n8k16(float (&c)[4], const std::uint32_t 
 // Flash-MQA BF16 Tensor Core kernel specialized for NemoChonk (D=256, H=16).
 // One CTA processes all 16 query heads of a single token (or one split-K slice of its keys),
 // loading K and V tiles ONCE into shared memory and sharing them across all 16 heads.
-template <bool kSplitK, bool kFp8Kv = false>
+template <bool kSplitK, bool kFp8Kv = false, bool kFastExp2 = false>
 __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
     dsa_flash_mqa_256x16_kernel(const __nv_bfloat16* __restrict__ q,
                                 const void* __restrict__ k_raw,
@@ -695,8 +753,9 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
             if (w_hi == 0) {
                 const bool v0   = s_idx[c0] >= 0;
                 const bool v1   = s_idx[c1] >= 0;
-                const float sc0 = kFp8Kv ? (scale * s_ks[c0]) : scale;
-                const float sc1 = kFp8Kv ? (scale * s_ks[c1]) : scale;
+                const float se  = kFastExp2 ? (scale * 1.4426950408889634074F) : scale;
+                const float sc0 = kFp8Kv ? (se * s_ks[c0]) : se;
+                const float sc1 = kFp8Kv ? (se * s_ks[c1]) : se;
                 smem_s[gid][c0]     = v0 ? ((s_acc[0] + smem_s_hi[gid][c0]) * sc0) : -3.402823e38F;
                 smem_s[gid][c1]     = v1 ? ((s_acc[1] + smem_s_hi[gid][c1]) * sc1) : -3.402823e38F;
                 smem_s[gid + 8][c0] = v0 ? ((s_acc[2] + smem_s_hi[gid + 8][c0]) * sc0) : -3.402823e38F;
@@ -720,8 +779,13 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
             float p     = 0.0F;
             if (rmax > -3.0e38F) {
                 m_new = fmaxf(m_old, rmax);
-                alpha = m_old > -3.0e38F ? expf(m_old - m_new) : 0.0F;
-                p     = s > -3.0e38F ? expf(s - m_new) : 0.0F;
+                if constexpr (kFastExp2) {
+                    alpha = m_old > -3.0e38F ? exp2f(m_old - m_new) : 0.0F;
+                    p     = s > -3.0e38F ? exp2f(s - m_new) : 0.0F;
+                } else {
+                    alpha = m_old > -3.0e38F ? expf(m_old - m_new) : 0.0F;
+                    p     = s > -3.0e38F ? expf(s - m_new) : 0.0F;
+                }
             }
             smem_p[r][lane] = __float2bfloat16_rn(kFp8Kv ? (p * s_vs[lane]) : p);
             float rsum = p;
@@ -812,6 +876,7 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
     }
 }
 
+template <bool kFastExp2 = false>
 __global__ void __launch_bounds__(256)
     dsa_flash_mqa_splitk_merge_kernel(const float* __restrict__ part_o,
                                       const float* __restrict__ part_m,
@@ -823,6 +888,50 @@ __global__ void __launch_bounds__(256)
     const std::int32_t dc = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t h  = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t t  = static_cast<std::int32_t>(blockIdx.x);
+
+    __shared__ float s_w[64];
+    __shared__ float s_inv;
+    if (splits <= 64) {
+        if (dc == 0) {
+            float m_max = -3.402823e38F;
+            for (std::int32_t s = 0; s < splits; ++s) {
+                const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * kH + h;
+                if (part_l[idx] > 0.0F) { m_max = fmaxf(m_max, part_m[idx]); }
+            }
+            float l_sum = 0.0F;
+            if (m_max > -3.0e38F) {
+                for (std::int32_t s = 0; s < splits; ++s) {
+                    const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * kH + h;
+                    const float ls         = part_l[idx];
+                    if (ls > 0.0F) {
+                        const float w = kFastExp2 ? exp2f(part_m[idx] - m_max)
+                                                  : expf(part_m[idx] - m_max);
+                        s_w[s]        = w;
+                        l_sum         = fmaf(ls, w, l_sum);
+                    } else {
+                        s_w[s] = 0.0F;
+                    }
+                }
+            } else {
+                for (std::int32_t s = 0; s < splits; ++s) s_w[s] = 0.0F;
+            }
+            s_inv = l_sum > 0.0F ? (1.0F / l_sum) : 0.0F;
+        }
+        __syncthreads();
+        float acc = 0.0F;
+        if (s_inv > 0.0F) {
+            for (std::int32_t s = 0; s < splits; ++s) {
+                const float w = s_w[s];
+                if (w > 0.0F) {
+                    const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * kH + h;
+                    acc                    = fmaf(part_o[idx * kD + dc], w, acc);
+                }
+            }
+        }
+        out[(static_cast<std::int64_t>(t) * kH + h) * kD + dc] =
+            __float2bfloat16_rn(acc * s_inv);
+        return;
+    }
 
     float m_max = -3.402823e38F;
     for (std::int32_t s = 0; s < splits; ++s) {
@@ -838,7 +947,8 @@ __global__ void __launch_bounds__(256)
             const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * kH + h;
             const float ls = part_l[idx];
             if (ls > 0.0F) {
-                const float w = expf(part_m[idx] - m_max);
+                const float w = kFastExp2 ? exp2f(part_m[idx] - m_max)
+                                          : expf(part_m[idx] - m_max);
                 acc   = fmaf(part_o[idx * kD + dc], w, acc);
                 l_sum = fmaf(ls, w, l_sum);
             }
@@ -846,6 +956,276 @@ __global__ void __launch_bounds__(256)
     }
     const float inv = l_sum > 0.0F ? 1.0F / l_sum : 0.0F;
     out[(static_cast<std::int64_t>(t) * kH + h) * kD + dc] = __float2bfloat16_rn(acc * inv);
+}
+
+// Multi-lane batched split-K Flash-MQA kernel (grid: (tokens_per_lane, splits, lanes)).
+// Writes partials laid out for `dsa_flash_mqa_splitk_merge_kernel` with `total_tokens = lanes * tokens_per_lane`.
+template <bool kFp8Kv, bool kFastExp2 = false, bool kFromDeviceDesc = false>
+__device__ __forceinline__ void
+dsa_flash_mqa_256x16_batched_impl(const __nv_bfloat16* __restrict__ q,
+                                  const void* k_raw, const void* v_raw,
+                                  const float* k_scales, const float* v_scales,
+                                  std::int32_t n, std::int32_t pos0,
+                                  const std::int32_t* __restrict__ idx,
+                                  float* __restrict__ part_o, float* __restrict__ part_m,
+                                  float* __restrict__ part_l, std::int32_t lanes,
+                                  std::int32_t tokens_per_lane, std::int32_t topk,
+                                  std::int32_t splits, float scale,
+                                  const std::int32_t* __restrict__ tree_masks = nullptr) {
+    using namespace dsa_flash_detail;
+    const std::int32_t lt   = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t s_id = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t b    = static_cast<std::int32_t>(blockIdx.z);
+    if (b >= lanes || lt >= tokens_per_lane) return;
+    const std::int32_t t            = b * tokens_per_lane + lt;
+    const std::int32_t total_tokens = lanes * tokens_per_lane;
+    const std::int32_t tid          = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp         = tid >> 5;
+    const std::int32_t lane         = tid & 31;
+    const std::int32_t gid          = lane >> 2;
+    const std::int32_t l4           = lane & 3;
+
+    const std::int32_t* ids    = idx != nullptr ? idx + static_cast<std::int64_t>(t) * topk : nullptr;
+    const std::int32_t tmask   = (tree_masks != nullptr) ? tree_masks[t] : 0;
+    const std::int32_t causal_len = (tree_masks != nullptr) ? n : min(n, pos0 + lt + 1);
+    const std::int32_t active_k   = ids != nullptr ? topk : causal_len;
+
+    const std::int32_t chunk_k =
+        (((active_k + splits - 1) / splits + kTileN - 1) / kTileN) * kTileN;
+    const std::int32_t j_begin = s_id * chunk_k;
+    const std::int32_t j_end   = min(active_k, j_begin + chunk_k);
+
+    __shared__ __align__(16) __nv_bfloat16 smem_q[kH][kKvLd];
+    __shared__ __align__(16) __nv_bfloat16 smem_k[kTileN][kKvLd];
+    __shared__ __align__(16) __nv_bfloat16 smem_v[kTileN][kKvLd];
+    __shared__ float smem_s[kH][kTileN];
+    __shared__ float smem_s_hi[kH][kTileN];
+    __shared__ __align__(16) __nv_bfloat16 smem_p[kH][kTileN];
+    __shared__ std::int32_t s_idx[kTileN];
+    __shared__ float s_ks[kTileN];
+    __shared__ float s_vs[kTileN];
+    __shared__ float s_m[kH];
+    __shared__ float s_l[kH];
+    __shared__ float s_alpha[kH];
+
+    const __nv_bfloat16* q_base = q + static_cast<std::int64_t>(t) * kH * kD;
+    for (std::int32_t u = tid; u < (kH * kD) / 8; u += kThreads) {
+        const std::int32_t r  = u >> 5;
+        const std::int32_t c8 = (u & 31) * 8;
+        *reinterpret_cast<uint4*>(&smem_q[r][c8]) =
+            *reinterpret_cast<const uint4*>(q_base + r * kD + c8);
+    }
+    if (tid < kH) {
+        s_m[tid]     = -3.402823e38F;
+        s_l[tid]     = 0.0F;
+        s_alpha[tid] = 1.0F;
+    }
+
+    float o_acc[4][4] = {};
+    __syncthreads();
+
+    for (std::int32_t j0 = j_begin; j0 < j_end; j0 += kTileN) {
+        if (tid < kTileN) {
+            const std::int32_t j  = j0 + tid;
+            const std::int32_t id = j < j_end ? (ids != nullptr ? ids[j] : (j < causal_len ? j : -1)) : -1;
+            const bool tree_ok    = (tree_masks == nullptr || id < pos0)
+                                        ? true
+                                        : (((id - pos0) < 32) && (((tmask >> (id - pos0)) & 1) != 0));
+            const std::int32_t valid_id = (id >= 0 && id < n && tree_ok) ? id : -1;
+            s_idx[tid] = valid_id;
+            if constexpr (kFp8Kv) {
+                s_ks[tid] = valid_id >= 0 ? k_scales[valid_id] : 0.0F;
+                s_vs[tid] = valid_id >= 0 ? v_scales[valid_id] : 0.0F;
+            }
+        }
+        __syncthreads();
+
+        for (std::int32_t u = tid; u < (kTileN * kD) / 8; u += kThreads) {
+            const std::int32_t row = u >> 5;
+            const std::int32_t c8  = (u & 31) * 8;
+            const std::int32_t id  = s_idx[row];
+            if (id >= 0) {
+                if constexpr (kFp8Kv) {
+                    const uint2 kp = *reinterpret_cast<const uint2*>(
+                        static_cast<const std::uint8_t*>(k_raw) + static_cast<std::int64_t>(id) * kD + c8);
+                    const uint2 vp = *reinterpret_cast<const uint2*>(
+                        static_cast<const std::uint8_t*>(v_raw) + static_cast<std::int64_t>(id) * kD + c8);
+                    *reinterpret_cast<uint4*>(&smem_k[row][c8]) = dsa_fp8_detail::unpack_fp8x8_to_bf16x8(kp);
+                    *reinterpret_cast<uint4*>(&smem_v[row][c8]) = dsa_fp8_detail::unpack_fp8x8_to_bf16x8(vp);
+                } else {
+                    *reinterpret_cast<uint4*>(&smem_k[row][c8]) = *reinterpret_cast<const uint4*>(
+                        static_cast<const __nv_bfloat16*>(k_raw) + static_cast<std::int64_t>(id) * kD + c8);
+                    *reinterpret_cast<uint4*>(&smem_v[row][c8]) = *reinterpret_cast<const uint4*>(
+                        static_cast<const __nv_bfloat16*>(v_raw) + static_cast<std::int64_t>(id) * kD + c8);
+                }
+            } else {
+                const uint4 z = make_uint4(0U, 0U, 0U, 0U);
+                *reinterpret_cast<uint4*>(&smem_k[row][c8]) = z;
+                *reinterpret_cast<uint4*>(&smem_v[row][c8]) = z;
+            }
+        }
+        __syncthreads();
+
+        const std::int32_t n_tile = warp & 3;
+        const std::int32_t k_half = warp >> 2;
+        const std::int32_t n_base = n_tile * 8;
+        const std::int32_t k_beg  = k_half * 128;
+        float s_acc[4]            = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+        for (int ks = 0; ks < 128; ks += 16) {
+            const std::int32_t k0 = k_beg + ks;
+            const std::uint32_t qa_addr = static_cast<std::uint32_t>(
+                __cvta_generic_to_shared(&smem_q[lane & 15][k0 + ((lane >> 4) * 8)]));
+            std::uint32_t a_frag[4];
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(a_frag[0]), "=r"(a_frag[1]), "=r"(a_frag[2]), "=r"(a_frag[3])
+                         : "r"(qa_addr));
+            const std::uint32_t kb_addr = static_cast<std::uint32_t>(
+                __cvta_generic_to_shared(&smem_k[n_base + (lane & 7)][k0 + (((lane >> 3) & 1) * 8)]));
+            std::uint32_t b0, b1;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                         : "=r"(b0), "=r"(b1)
+                         : "r"(kb_addr));
+            mma_m16n8k16(s_acc, a_frag, b0, b1);
+        }
+        float (*dst_s)[kTileN] = k_half == 0 ? smem_s : smem_s_hi;
+        dst_s[gid][n_base + l4 * 2]         = s_acc[0];
+        dst_s[gid][n_base + l4 * 2 + 1]     = s_acc[1];
+        dst_s[gid + 8][n_base + l4 * 2]     = s_acc[2];
+        dst_s[gid + 8][n_base + l4 * 2 + 1] = s_acc[3];
+        __syncthreads();
+
+        if (warp < 8) {
+            const float eff_scale = kFastExp2 ? (scale * 1.4426950408889634074F) : scale;
+            const float sc        = kFp8Kv ? (eff_scale * s_ks[lane]) : eff_scale;
+            const std::int32_t id = s_idx[lane];
+            for (int r_pass = 0; r_pass < 2; ++r_pass) {
+                const std::int32_t h = warp * 2 + r_pass;
+                const float score =
+                    (id >= 0) ? ((smem_s[h][lane] + smem_s_hi[h][lane]) * sc) : -3.402823e38F;
+                float row_max = score;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    row_max = fmaxf(row_max, __shfl_xor_sync(0xFFFFFFFFU, row_max, off));
+                }
+                const float m_old = s_m[h];
+                float m_new       = m_old;
+                float alpha       = 1.0F;
+                float p_val       = 0.0F;
+                if (row_max > -3.0e38F) {
+                    m_new = fmaxf(m_old, row_max);
+                    if constexpr (kFastExp2) {
+                        alpha = m_old > -3.0e38F ? exp2f(m_old - m_new) : 0.0F;
+                        p_val = score > -3.0e38F ? exp2f(score - m_new) : 0.0F;
+                    } else {
+                        alpha = m_old > -3.0e38F ? expf(m_old - m_new) : 0.0F;
+                        p_val = score > -3.0e38F ? expf(score - m_new) : 0.0F;
+                    }
+                }
+                smem_p[h][lane] = __float2bfloat16_rn(kFp8Kv ? (p_val * s_vs[lane]) : p_val);
+                float p_sum     = p_val;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    p_sum += __shfl_xor_sync(0xFFFFFFFFU, p_sum, off);
+                }
+                if (lane == 0) {
+                    s_alpha[h] = alpha;
+                    s_m[h]     = m_new;
+                    s_l[h]     = s_l[h] * alpha + p_sum;
+                }
+            }
+        }
+        __syncthreads();
+
+        const float a0 = s_alpha[gid];
+        const float a1 = s_alpha[gid + 8];
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            o_acc[ni][0] *= a0;
+            o_acc[ni][1] *= a0;
+            o_acc[ni][2] *= a1;
+            o_acc[ni][3] *= a1;
+        }
+        const std::int32_t d_base = warp * 32;
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const std::int32_t k0 = ks * 16 + l4 * 2;
+            std::uint32_t a_frag[4];
+            a_frag[0] = load_bf16x2(&smem_p[gid][k0]);
+            a_frag[1] = load_bf16x2(&smem_p[gid + 8][k0]);
+            a_frag[2] = load_bf16x2(&smem_p[gid][k0 + 8]);
+            a_frag[3] = load_bf16x2(&smem_p[gid + 8][k0 + 8]);
+            const std::int32_t lm_k     = ks * 16 + ((lane & 8) ? 8 : 0) + (lane & 7);
+            const std::int32_t lm_d_off = (lane >> 4) * 8;
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                const std::int32_t d_col = d_base + pair * 16 + lm_d_off;
+                const std::uint32_t smem_addr =
+                    static_cast<std::uint32_t>(__cvta_generic_to_shared(&smem_v[lm_k][d_col]));
+                std::uint32_t b0, b1, b2, b3;
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                    : "r"(smem_addr));
+                mma_m16n8k16(o_acc[pair * 2 + 0], a_frag, b0, b1);
+                mma_m16n8k16(o_acc[pair * 2 + 1], a_frag, b2, b3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const std::int32_t d_base     = warp * 32;
+    const std::int64_t split_base = (static_cast<std::int64_t>(s_id) * total_tokens + t) * kH;
+    if (tid < kH) {
+        part_m[split_base + tid] = s_m[tid];
+        part_l[split_base + tid] = s_l[tid];
+    }
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const std::int32_t dc = d_base + ni * 8 + l4 * 2;
+        float* dst0 = part_o + (split_base + gid) * kD + dc;
+        float* dst1 = part_o + (split_base + gid + 8) * kD + dc;
+        dst0[0] = o_acc[ni][0];
+        dst0[1] = o_acc[ni][1];
+        dst1[0] = o_acc[ni][2];
+        dst1[1] = o_acc[ni][3];
+    }
+}
+
+template <bool kFp8Kv, bool kFastExp2 = false>
+__global__ void __launch_bounds__(256)
+    dsa_flash_mqa_256x16_batched_kernel(const __nv_bfloat16* __restrict__ q,
+                                        DsaBatchAttendDesc desc,
+                                        const std::int32_t* __restrict__ idx,
+                                        float* __restrict__ part_o, float* __restrict__ part_m,
+                                        float* __restrict__ part_l, std::int32_t lanes,
+                                        std::int32_t tokens_per_lane, std::int32_t topk,
+                                        std::int32_t splits, float scale) {
+    const std::int32_t b = static_cast<std::int32_t>(blockIdx.z);
+    if (b >= lanes) return;
+    dsa_flash_mqa_256x16_batched_impl<kFp8Kv, kFastExp2>(
+        q, desc.k_ptr[b], desc.v_ptr[b], desc.ks_ptr[b], desc.vs_ptr[b], desc.n[b],
+        desc.start_pos[b], idx, part_o, part_m, part_l, lanes, tokens_per_lane, topk, splits,
+        scale);
+}
+
+template <bool kFp8Kv, bool kFastExp2 = false>
+__global__ void __launch_bounds__(256)
+    dsa_flash_mqa_256x16_batched_device_kernel(const __nv_bfloat16* __restrict__ q,
+                                               const DsaGraphLayerDesc* __restrict__ desc,
+                                               const std::int32_t* __restrict__ idx,
+                                               float* __restrict__ part_o,
+                                               float* __restrict__ part_m,
+                                               float* __restrict__ part_l, std::int32_t lanes,
+                                               std::int32_t tokens_per_lane, std::int32_t topk,
+                                               std::int32_t splits, float scale,
+                                               const std::int32_t* __restrict__ tree_masks) {
+    const std::int32_t b = static_cast<std::int32_t>(blockIdx.z);
+    if (b >= lanes) return;
+    dsa_flash_mqa_256x16_batched_impl<kFp8Kv, kFastExp2>(
+        q, desc->k_ptr[b], desc->v_ptr[b], desc->ks_ptr[b], desc->vs_ptr[b], desc->n[b],
+        desc->start_pos[b], idx, part_o, part_m, part_l, lanes, tokens_per_lane, topk, splits,
+        scale, tree_masks);
 }
 
 } // namespace infernix::ops

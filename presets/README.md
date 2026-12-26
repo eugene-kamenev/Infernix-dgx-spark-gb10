@@ -106,20 +106,24 @@ drafter under `models/Inkling-2-Mini-Infernix/` and exports `INFERNIX_DRAFT_EXPE
 
 | Script | Recipe | Use |
 |---|---|---|
-| `nemochonk-nano-fast.sh` | `nemochonk-nano-fastest.toml` (auto-falls back to `nemochonk-nano-mtp.toml`) | eight lanes at 262,144 max context (512K shared block-paged prefix KV pool), `--vision` (Pixtral + Mistral3 `patch_merge`), 16,384 prefill chunks, DFlash2 companion drafter when available (automatic MTP fallback when absent) |
-| `nemochonk-nano-mtp.sh` | `nemochonk-nano-mtp.toml` | same 8-lane 262,144-token serving profile pinned to native adaptive MTP + SuffixAutomaton n-gram (no DFlash2 drafter) |
+| `nemochonk-nano-fast.sh` | `nemochonk-nano-fastest.toml` (auto-falls back to `nemochonk-nano-mtp.toml`) | eight lanes at 262,144 max context sharing one dynamic 2,097,152-token VMM KV pool, `--vision` (Pixtral + Mistral3 `patch_merge`), 20,480-token prefill chunks, DFlash2 companion drafter when available (automatic MTP fallback when absent) |
+| `nemochonk-nano-mtp.sh` | `nemochonk-nano-mtp.toml` | same 8-lane 262,144-token serving profile pinned to native adaptive MTP + SuffixAutomaton n-gram (no DFlash2 drafter; up to `265 t/s @ c=4`) |
 
 ```bash
 ./tools/download_models.sh --nemochonk-nano
 hf download eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix --local-dir models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix
 HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
+# Or native MTP only (no companion drafter required):
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-mtp.sh
 ```
 
 Resolves `models/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix`
 (and `models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix`
 when present) and exports the GB10 fast-path defaults (`INFERNIX_PREFILL_NVFP4_A4_TERMS=1`,
 `INFERNIX_PREFILL_MOE_MASS_CAP=0.20`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
-`INFERNIX_DRAFT_EXPERT_PRUNE=0.15`). Set `MODELS_DIR`/`MODEL_DIR`/`MODEL`/`DRAFT_MODEL`/`RECIPE`/`BINARY`/`HOST`/`PORT` to override.
+`INFERNIX_DRAFT_EXPERT_PRUNE=0.15`, `INFERNIX_DRAFT_LEAD_EXPERTS=4`, `INFERNIX_TIERED_LM_HEAD=1`,
+`INFERNIX_DFLASH_DRAFT_SHORTLIST=65536`, `INFERNIX_MTP_MOE_TOPK=6`, `INFERNIX_MTP_MOE_MASS_CAP=0.28`,
+`INFERNIX_MTP_DRAFT_SHORTLIST=65536`). Set `MODELS_DIR`/`MODEL_DIR`/`MODEL`/`DRAFT_MODEL`/`RECIPE`/`BINARY`/`HOST`/`PORT` to override.
 
 ## Environment
 

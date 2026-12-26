@@ -676,8 +676,8 @@ __global__ void __launch_bounds__(256)
 // kIsUp == true:  reads x_codes/x_scales [latent, tokens], applies clamped_relu2, and quantizes
 //                 output directly into out_codes [inter/2, total] + out_scales [inter/32, total].
 // kIsUp == false: reads act_codes/act_scales [inter, total], writes BF16 out_bf16 [latent, total].
-template <bool kIsUp>
-__global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
+template <bool kIsUp, int kWarpsM = 4, int kWarpsN = 2, int kMSubtiles = 2>
+__global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, (kWarpsM * kWarpsN * 32 <= 128) ? 3 : 2)
     mxfp4_grouped_mma_a4_kernel(const std::uint8_t* __restrict__ a_codes,
                                 const std::uint8_t* __restrict__ a_scales,
                                 const std::uint64_t* __restrict__ table,
@@ -691,13 +691,18 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
                                 __nv_bfloat16* __restrict__ out_bf16,
                                 std::int32_t n_dim, std::int32_t k_dim, float clamp_scale) {
     using namespace mxfp4_a4_detail;
+    constexpr int kTileM_   = kWarpsM * kMSubtiles * 16;
+    constexpr int kTileN_   = kWarpsN * 32;
+    constexpr int kThreads_ = kWarpsM * kWarpsN * 32;
+    constexpr int kWarpM_   = kMSubtiles * 16;
+
     const std::int32_t t_idx = static_cast<std::int32_t>(blockIdx.y);
     if (t_idx >= *total_tiles) return;
 
     const std::int32_t e       = tile_expert[t_idx];
     const std::int32_t row0    = tile_start[t_idx];
     const std::int32_t m_valid = tile_count[t_idx];
-    const std::int32_t n0      = static_cast<std::int32_t>(blockIdx.x) * kTileN;
+    const std::int32_t n0      = static_cast<std::int32_t>(blockIdx.x) * kTileN_;
 
     const std::uint8_t* w_codes = reinterpret_cast<const std::uint8_t*>(
         table[static_cast<std::int64_t>(e) * 4 + (kIsUp ? 0 : 2)]);
@@ -707,84 +712,82 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
     const std::int32_t k_tiles = k_dim >> 6;
     const std::int32_t k_bytes = k_dim >> 1;
 
-    __shared__ __align__(16) std::uint8_t smem_a[kStages][kTileM][kCodeLd];
-    __shared__ __align__(16) std::uint8_t smem_b[kStages][kTileN][kCodeLd];
-    __shared__ std::uint16_t smem_sa[kStages][kTileM];
-    __shared__ std::uint16_t smem_sb[kStages][kTileN];
-    __shared__ std::int32_t s_tok[kTileM];
+    __shared__ __align__(16) std::uint8_t smem_a[kStages][kTileM_][kCodeLd];
+    __shared__ __align__(16) std::uint8_t smem_b[kStages][kTileN_][kCodeLd];
+    __shared__ std::uint16_t smem_sa[kStages][kTileM_];
+    __shared__ std::uint16_t smem_sb[kStages][kTileN_];
+    __shared__ std::int32_t s_tok[kTileM_];
 
     const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t warp = tid >> 5;
     const std::int32_t lane = tid & 31;
-    const std::int32_t wm   = warp / kWarpsN; // 0..3 (32 tokens each: mi=0,1 x 16)
-    const std::int32_t wn   = warp % kWarpsN; // 0..1 (32 output rows = 1 MXFP4 group)
+    const std::int32_t wm   = warp / kWarpsN;
+    const std::int32_t wn   = warp % kWarpsN;
 
-    if (tid < kTileM) {
-        s_tok[tid] = tid < m_valid ? (kIsUp ? sorted_tok[row0 + tid] : (row0 + tid)) : -1;
+    for (std::int32_t i = tid; i < kTileM_; i += kThreads_) {
+        s_tok[i] = i < m_valid ? (kIsUp ? sorted_tok[row0 + i] : (row0 + i)) : -1;
     }
     __syncthreads();
 
-    // 100% coalesced 2-threads/row cp.async:
-    //   A (128 rows x 32 B): all 256 threads load 16 B each -> one 32 B L2 sector per token.
-    //   B ( 64 rows x 32 B): tid < 128 load 16 B each -> one 32 B L2 sector per weight row.
-    const std::int32_t a_m     = tid >> 1; // 0..127
-    const std::int32_t a_half  = tid & 1;  // 0..1
-    const std::int32_t a_tok   = s_tok[a_m];
-    const bool a_valid         = (a_tok >= 0);
-    const std::uint8_t* a_rowp =
-        a_valid ? (a_codes + static_cast<std::int64_t>(a_tok) * k_bytes + a_half * 16) : a_codes;
-    const int a_src_bytes      = a_valid ? 16 : 0;
-
-    const std::int32_t b_rn    = tid >> 1; // valid when tid < 128 -> 0..63
-    const std::int32_t b_half  = tid & 1;
-    const std::int32_t b_nr    = n0 + b_rn;
-    const bool b_valid         = (tid < 128) && (b_nr < n_dim);
-    const std::uint8_t* b_rowp =
-        b_valid ? (w_codes + static_cast<std::int64_t>(b_nr) * k_bytes + b_half * 16) : w_codes;
-    const int b_src_bytes      = b_valid ? 16 : 0;
-
-    const std::uint8_t* ws_rowp =
-        (tid < kTileN && (n0 + tid) < n_dim)
-            ? (w_scales + static_cast<std::int64_t>((n0 + tid) >> 4) * groups * 16 +
-               ((n0 + tid) & 15))
-            : nullptr;
-    const std::int32_t as_tok = (tid >= 128) ? s_tok[tid - 128] : -1;
-    const std::uint8_t* as_rowp =
-        (as_tok >= 0) ? (a_scales + static_cast<std::int64_t>(as_tok) * groups) : nullptr;
-
     const auto issue_stage = [&](int st, std::int32_t k64) {
         const std::int64_t k_off = static_cast<std::int64_t>(k64) * 32;
-        cp_async_cg_16(&smem_a[st][a_m][a_half * 16], a_valid ? (a_rowp + k_off) : a_rowp,
-                       a_src_bytes);
-        if (tid < 128) {
-            cp_async_cg_16(&smem_b[st][b_rn][b_half * 16], b_valid ? (b_rowp + k_off) : b_rowp,
-                           b_src_bytes);
+#pragma unroll
+        for (int i = tid; i < kTileM_ * 2; i += kThreads_) {
+            const int a_m          = i >> 1;
+            const int a_half       = i & 1;
+            const std::int32_t tok = s_tok[a_m];
+            const bool valid       = (tok >= 0);
+            const std::uint8_t* p  = valid
+                                         ? (a_codes + static_cast<std::int64_t>(tok) * k_bytes +
+                                            a_half * 16 + k_off)
+                                         : a_codes;
+            cp_async_cg_16(&smem_a[st][a_m][a_half * 16], p, valid ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = tid; i < kTileN_ * 2; i += kThreads_) {
+            const int b_rn         = i >> 1;
+            const int b_half       = i & 1;
+            const std::int32_t nr  = n0 + b_rn;
+            const bool valid       = (nr < n_dim);
+            const std::uint8_t* p  = valid
+                                         ? (w_codes + static_cast<std::int64_t>(nr) * k_bytes +
+                                            b_half * 16 + k_off)
+                                         : w_codes;
+            cp_async_cg_16(&smem_b[st][b_rn][b_half * 16], p, valid ? 16 : 0);
         }
         cp_async_commit();
     };
 
     const auto load_scales = [&](int st, std::int32_t k64) {
         const std::int32_t g0 = k64 << 1;
-        if (tid < kTileN) {
-            if (ws_rowp != nullptr) {
-                smem_sb[st][tid] =
-                    static_cast<std::uint16_t>(__ldg(ws_rowp + g0 * 16)) |
-                    (static_cast<std::uint16_t>(__ldg(ws_rowp + (g0 + 1) * 16)) << 8);
+#pragma unroll
+        for (int i = tid; i < kTileN_; i += kThreads_) {
+            const std::int32_t nr = n0 + i;
+            if (nr < n_dim) {
+                const std::uint8_t* ws_p =
+                    w_scales + static_cast<std::int64_t>(nr >> 4) * groups * 16 + (nr & 15);
+                smem_sb[st][i] =
+                    static_cast<std::uint16_t>(__ldg(ws_p + g0 * 16)) |
+                    (static_cast<std::uint16_t>(__ldg(ws_p + (g0 + 1) * 16)) << 8);
             } else {
-                smem_sb[st][tid] = 0U;
+                smem_sb[st][i] = 0U;
             }
-        } else if (tid >= 128) {
-            if (as_rowp != nullptr) {
-                smem_sa[st][tid - 128] =
-                    static_cast<std::uint16_t>(__ldg(as_rowp + g0)) |
-                    (static_cast<std::uint16_t>(__ldg(as_rowp + g0 + 1)) << 8);
+        }
+#pragma unroll
+        for (int i = tid; i < kTileM_; i += kThreads_) {
+            const std::int32_t tok = s_tok[i];
+            if (tok >= 0) {
+                const std::uint8_t* as_p = a_scales + static_cast<std::int64_t>(tok) * groups;
+                smem_sa[st][i] =
+                    static_cast<std::uint16_t>(__ldg(as_p + g0)) |
+                    (static_cast<std::uint16_t>(__ldg(as_p + g0 + 1)) << 8);
             } else {
-                smem_sa[st][tid - 128] = 0U;
+                smem_sa[st][i] = 0U;
             }
         }
     };
 
-    float acc[2][4][4] = {};
+    float acc[kMSubtiles][4][4] = {};
     const std::int32_t gid        = lane >> 2;
     const std::int32_t l4         = lane & 3;
     const std::int32_t a_matrix   = lane >> 3;
@@ -794,8 +797,8 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
     const std::int32_t b_col_byte = ((lane >> 3) & 1) * 16;
     const std::int32_t sfa_row    = ((lane & 1) << 3) | (lane >> 2);
     const std::int32_t sfb_row    = lane >> 2;
-    const bool active_m0          = (wm * 32) < m_valid;
-    const bool active_m1          = (wm * 32 + 16) < m_valid;
+    const bool active_m0          = (wm * kWarpM_) < m_valid;
+    const bool active_m1          = (kMSubtiles > 1) && ((wm * kWarpM_ + 16) < m_valid);
 
     // 3-stage prologue: launch up to 2 async stages into SMEM before loop starts.
     if (k_tiles > 0) { issue_stage(0, 0); }
@@ -815,16 +818,19 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
         if (nxt < k_tiles) { issue_stage(nxt % kStages, nxt); }
 
         if (active_m0) {
-            const int mb0 = wm * 32;
-            const int mb1 = wm * 32 + 16;
-            unsigned a0[4], a1[4];
+            const int mb0 = wm * kWarpM_;
+            unsigned a0[4];
             ldmatrix_x4_u8(a0[0], a0[1], a0[2], a0[3], &smem_a[st][mb0 + a_row_off][a_col_byte]);
             const unsigned sa0 = static_cast<unsigned>(smem_sa[st][mb0 + sfa_row]);
-            unsigned sa1       = 0U;
-            if (active_m1) {
-                ldmatrix_x4_u8(a1[0], a1[1], a1[2], a1[3],
-                               &smem_a[st][mb1 + a_row_off][a_col_byte]);
-                sa1 = static_cast<unsigned>(smem_sa[st][mb1 + sfa_row]);
+            unsigned a1[4];
+            unsigned sa1 = 0U;
+            if constexpr (kMSubtiles > 1) {
+                if (active_m1) {
+                    const int mb1 = mb0 + 16;
+                    ldmatrix_x4_u8(a1[0], a1[1], a1[2], a1[3],
+                                   &smem_a[st][mb1 + a_row_off][a_col_byte]);
+                    sa1 = static_cast<unsigned>(smem_sa[st][mb1 + sfa_row]);
+                }
             }
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
@@ -833,7 +839,9 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
                 ldmatrix_x2_u8(b0, b1, &smem_b[st][n_base + b_row_off][b_col_byte]);
                 const unsigned b_sc = static_cast<unsigned>(smem_sb[st][n_base + sfb_row]);
                 mma_mxfp4_m16n8k64(acc[0][ni], a0, b0, b1, sa0, b_sc);
-                if (active_m1) { mma_mxfp4_m16n8k64(acc[1][ni], a1, b0, b1, sa1, b_sc); }
+                if constexpr (kMSubtiles > 1) {
+                    if (active_m1) { mma_mxfp4_m16n8k64(acc[1][ni], a1, b0, b1, sa1, b_sc); }
+                }
             }
         }
 
@@ -862,9 +870,9 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
             return r * r;
         };
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < kMSubtiles; ++mi) {
             if (mi == 1 && !active_m1) break;
-            const int m_base = wm * 32 + mi * 16;
+            const int m_base = wm * kWarpM_ + mi * 16;
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int mr   = m_base + gid + half * 8;
@@ -913,9 +921,9 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
         }
     } else {
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < kMSubtiles; ++mi) {
             if (mi == 1 && !active_m1) break;
-            const int mr0 = wm * 32 + mi * 16 + gid;
+            const int mr0 = wm * kWarpM_ + mi * 16 + gid;
             const int mr1 = mr0 + 8;
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {

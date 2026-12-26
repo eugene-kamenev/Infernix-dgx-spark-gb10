@@ -330,4 +330,22 @@ void linear_gated_rmsnorm(const Tensor& x, const Tensor& z, const Tensor& norm_w
                                          w, out, policy, &workspace, stream, routes);
 }
 
+void linear_pair_bf16(const Tensor& x, const Weight& w0, Tensor& out0, const Weight& w1,
+                      Tensor& out1, cudaStream_t stream) {
+    if (detail::bf16_pair_skinny_launch(x, w0, out0, w1, out1, stream)) { return; }
+    linear(x, w0, out0, stream);
+    linear(x, w1, out1, stream);
+}
+
+void linear_multi_nvfp4(const Tensor& x, std::span<const Weight* const> weights,
+                        std::span<Tensor* const> outs, LinearPolicy policy,
+                        WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes) {
+    if (!column_invariant(policy) && detail::nvfp4_multi_k3072_launch(x, weights, outs, stream)) {
+        return;
+    }
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        linear(x, *weights[i], *outs[i], policy, workspace, stream, routes);
+    }
+}
+
 } // namespace infernix::ops

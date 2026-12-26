@@ -201,7 +201,17 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
     token_embedding = weight(model, w.token_embedding);
     output_head = linear(model, w.output_head, /*allow_a8=*/false);
     final_norm = tensor(model, w.final_norm, {static_cast<std::int32_t>(t.hidden_size)});
-    if (output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+    const bool env_tiered_target = []() {
+        const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
+        if (env == nullptr || env[0] == '\0') { return true; }
+        std::string v(env);
+        for (char& ch : v) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
+        return v != "0" && v != "false" && v != "off" && v != "no";
+    }();
+    const bool will_build_tiered_target =
+        env_tiered_target && output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        output_head.weight.k == 3072 && output_head.weight.n >= ops::kTieredLmHeadTopK;
+    if (!will_build_tiered_target && output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         output_head.weight.k == 3072 && output_head.weight.n > 0 &&
         (output_head.weight.n % 16) == 0) {
         const std::int32_t r = output_head.weight.n;
@@ -341,13 +351,6 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
         dp.successor_codebook   = tensor(model, dw.successor_codebook, {rank, v});
         this->dflash2           = std::move(dp);
     }
-    const bool env_tiered_target = []() {
-        const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
-        if (env == nullptr || env[0] == '\0') { return true; }
-        std::string v(env);
-        for (char& ch : v) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
-        return v != "0" && v != "false" && v != "off" && v != "no";
-    }();
     if ((this->dflash2.has_value() || env_tiered_target) &&
         output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         output_head.weight.k == 3072 && output_head.weight.n >= ops::kTieredLmHeadTopK) {

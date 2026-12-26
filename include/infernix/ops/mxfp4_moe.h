@@ -43,7 +43,7 @@ void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const
                      float route_scale = 3.16F, const Tensor* rmsnorm_weight = nullptr,
                      float rmsnorm_eps = 0.0F, Tensor* normed_out = nullptr,
                      bool causal_decay = true, std::int32_t batch_lanes = 1,
-                     std::uint64_t lead_token_mask = 0ULL);
+                     std::uint64_t lead_token_mask = 0ULL, bool allow_a4 = false);
 
 /**
  * GPU-grouped prefill latent shortcut MoE over packed MXFP4 weights using BF16 Tensor Core

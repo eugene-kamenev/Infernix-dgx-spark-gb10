@@ -20,10 +20,9 @@
 namespace infernix::ops::detail {
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy>
-__global__
-__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_sliced_k_mma_kernel(
+__device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
     Nvfp4A16Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
-    int token_offset) {
+    int block_row_idx, int token_offset) {
     std::uint64_t weight_policy = 0ULL;
     if constexpr (Schedule::kWeightCache == Cache::cg_evict_first) {
         weight_policy = l2_evict_first_policy();
@@ -67,7 +66,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int lane = tid & 31;
     const int gid  = lane >> 2;
     const int lid  = lane & 3;
-    const int row0 = static_cast<int>(blockIdx.x) * (kBlockRows / (RowPolicy::kPaired ? 2 : 1));
+    const int row0 = block_row_idx * (kBlockRows / (RowPolicy::kPaired ? 2 : 1));
     const int token_begin = token_offset + static_cast<int>(blockIdx.y) * ActiveTokens;
     const int live_columns =
         MaskedColumns ? min(ActiveTokens, operands.tokens - token_begin) : ActiveTokens;
@@ -389,6 +388,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
             }
         }
     }
+}
+
+template <class Schedule, class Output, class Epilogue, class RowPolicy>
+__global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_sliced_k_mma_kernel(
+    Nvfp4A16Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
+    int token_offset) {
+    nvfp4_a16_sliced_k_mma_body<Schedule, Output, Epilogue, RowPolicy>(
+        operands, output, epilogue, row_policy, static_cast<int>(blockIdx.x), token_offset);
 }
 
 } // namespace infernix::ops::detail

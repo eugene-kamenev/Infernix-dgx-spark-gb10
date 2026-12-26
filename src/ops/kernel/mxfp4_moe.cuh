@@ -5,6 +5,8 @@
 //   - Native FP16-FMA (__hfma2) inner dot product with SMEM-staged FP16 activations
 //   - SMEM-accelerated single-CTA expert deduplication + optional base-preserving draft pruning.
 
+#include "core/pdl.cuh"
+#include "ops/common/memory.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -45,9 +47,9 @@ __device__ __forceinline__ uint4 bf16_u4_to_half_u4(uint4 raw) {
 
 __device__ __forceinline__ uint4 ld_global_cs_u4(const void* ptr) {
     uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr));
     return v;
 }
 
@@ -159,8 +161,8 @@ __device__ __forceinline__ void mxfp4_row_dot_f16_multi(
 // Single-token (T=1) up projection: 8 warps x 4 rows/warp = 32 rows/CTA.
 template <int kWarps>
 __global__ void __launch_bounds__(kWarps * 32)
-    mxfp4_moe_up_kernel(const __nv_bfloat16* __restrict__ x,
-                        const std::int32_t* __restrict__ idx,
+    mxfp4_moe_up_kernel(const __nv_bfloat16* x_arg,
+                        const std::int32_t* idx_arg,
                         const std::uint64_t* __restrict__ table,
                         __half* __restrict__ act, std::int32_t experts,
                         std::int32_t latent, std::int32_t inter, std::int32_t topk,
@@ -175,8 +177,14 @@ __global__ void __launch_bounds__(kWarps * 32)
     const std::int32_t slot      = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t tok       = static_cast<std::int32_t>(blockIdx.z);
     const std::int64_t flat_slot = static_cast<std::int64_t>(tok) * topk + slot;
+    pdl::enter();
+    const __nv_bfloat16* __restrict__ x  = pdl::after_wait_restrict(x_arg);
+    const std::int32_t* __restrict__ idx = pdl::after_wait_restrict(idx_arg);
     const std::int32_t e         = idx[flat_slot];
-    if (e < 0 || e >= experts) return;
+    if (e < 0 || e >= experts) {
+        pdl::trigger_dependents();
+        return;
+    }
 
     const std::int32_t latent_u4 = latent >> 3;
     const uint4* x_u4 = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * latent);
@@ -196,13 +204,14 @@ __global__ void __launch_bounds__(kWarps * 32)
         const float r       = clamped > 0.0F ? clamped : 0.0F;
         act[flat_slot * inter + row] = __float2half_rn(r * r);
     }
+    pdl::trigger_dependents();
 }
 
 // Single-token (T=1) down projection: 8 warps x 4 rows/warp = 32 rows/CTA.
 template <int kWarps>
 __global__ void __launch_bounds__(kWarps * 32)
-    mxfp4_moe_down_kernel(const __half* __restrict__ act,
-                          const std::int32_t* __restrict__ idx,
+    mxfp4_moe_down_kernel(const __half* act_arg,
+                          const std::int32_t* idx_arg,
                           const std::uint64_t* __restrict__ table,
                           __nv_bfloat16* __restrict__ part, std::int32_t experts,
                           std::int32_t latent, std::int32_t inter, std::int32_t topk) {
@@ -216,8 +225,14 @@ __global__ void __launch_bounds__(kWarps * 32)
     const std::int32_t slot      = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t tok       = static_cast<std::int32_t>(blockIdx.z);
     const std::int64_t flat_slot = static_cast<std::int64_t>(tok) * topk + slot;
+    pdl::enter();
+    const __half* __restrict__ act       = pdl::after_wait_restrict(act_arg);
+    const std::int32_t* __restrict__ idx = pdl::after_wait_restrict(idx_arg);
     const std::int32_t e         = idx[flat_slot];
-    if (e < 0 || e >= experts) return;
+    if (e < 0 || e >= experts) {
+        pdl::trigger_dependents();
+        return;
+    }
 
     const std::int32_t inter_u4 = inter >> 3;
     const uint4* a_u4           = reinterpret_cast<const uint4*>(act + flat_slot * inter);
@@ -234,6 +249,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     if (sub_lane == 0) {
         part[flat_slot * latent + row] = __float2bfloat16_rn(acc[0]);
     }
+    pdl::trigger_dependents();
 }
 
 __global__ void mxfp4_moe_reduce_kernel(const __nv_bfloat16* __restrict__ part,
@@ -260,11 +276,14 @@ __global__ void mxfp4_moe_reduce_kernel(const __nv_bfloat16* __restrict__ part,
 // 256 threads). Matches `reduce -> cast_fp32_to_bf16 -> rmsnorm` bit-for-bit while eliminating 2
 // kernel launches and 2 DRAM roundtrips per MoE layer.
 __global__ void __launch_bounds__(256)
-    mxfp4_moe_reduce_rmsnorm_kernel(const __nv_bfloat16* __restrict__ part,
-                                    const float* __restrict__ wt,
+    mxfp4_moe_reduce_rmsnorm_kernel(const __nv_bfloat16* part_arg,
+                                    const float* wt_arg,
                                     const __nv_bfloat16* __restrict__ norm_weight,
                                     __nv_bfloat16* __restrict__ normed_out, std::int32_t latent,
                                     std::int32_t topk, float eps) {
+    pdl::enter();
+    const __nv_bfloat16* __restrict__ part = pdl::after_wait_restrict(part_arg);
+    const float* __restrict__ wt           = pdl::after_wait_restrict(wt_arg);
     __shared__ float s_warp_sq[8];
     __shared__ float s_wt[16];
     const std::int32_t tok  = static_cast<std::int32_t>(blockIdx.x);
@@ -310,6 +329,7 @@ __global__ void __launch_bounds__(256)
     __syncthreads();
     const float inv_rms = s_warp_sq[0];
     __nv_bfloat16* dst  = normed_out + static_cast<std::int64_t>(tok) * latent;
+    pdl::trigger_dependents();
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const std::int32_t row = tid + i * 256;
@@ -694,46 +714,53 @@ __global__ void __launch_bounds__(256)
         }
     }
 
-    // Parallel warp-ballot compaction of kept unique experts in 256-expert passes.
-    for (std::int32_t e0 = 0; e0 < experts; e0 += 256) {
-        const std::int32_t e = e0 + tid;
-        const bool active    = (e < experts) && (s_cnt[e] > 0);
-        const bool dropped   = active && do_prune && (s_has_base[e] == 0U) &&
-                               (do_budget || (s_wmax_u[e] < cutoff_u));
-        const bool keep        = active && !dropped;
-        if (dropped) { s_pruned = 1; }
-        const unsigned kmask   = __ballot_sync(0xFFFFFFFFU, keep);
-        const int warp_total   = __popc(kmask);
-        const int lane_off     = __popc(kmask & ((1U << lane) - 1U));
-        if (lane == 0) { s_warp_cnt[warp] = warp_total; }
-        __syncthreads();
+    // Parallel warp-ballot compaction of kept unique experts in 3 u_count-descending buckets
+    // (heavy >= 5, medium 2..4, tail == 1) so multi-token experts schedule in Wave 0 without
+    // wave-tail stragglers. Bit-identical output: up/down index act/part by u_slots.
+    for (int bucket = 0; bucket < 3; ++bucket) {
+        for (std::int32_t e0 = 0; e0 < experts; e0 += 256) {
+            const std::int32_t e = e0 + tid;
+            const std::int32_t cnt = (e < experts) ? s_cnt[e] : 0;
+            const bool active      = (cnt > 0);
+            const bool dropped     = active && do_prune && (s_has_base[e] == 0U) &&
+                                     (do_budget || (s_wmax_u[e] < cutoff_u));
+            if (bucket == 0 && dropped) { s_pruned = 1; }
+            const bool in_bucket = (bucket == 0) ? (cnt >= 5)
+                                                 : ((bucket == 1) ? (cnt >= 2 && cnt <= 4) : (cnt == 1));
+            const bool keep      = active && !dropped && in_bucket;
+            const unsigned kmask = __ballot_sync(0xFFFFFFFFU, keep);
+            const int warp_total = __popc(kmask);
+            const int lane_off   = __popc(kmask & ((1U << lane) - 1U));
+            if (lane == 0) { s_warp_cnt[warp] = warp_total; }
+            __syncthreads();
 
-        int warp_base = 0;
-        if (warp == 0) {
-            int wc = (lane < 8) ? s_warp_cnt[lane] : 0;
-            int ex = wc;
+            int warp_base = 0;
+            if (warp == 0) {
+                int wc = (lane < 8) ? s_warp_cnt[lane] : 0;
+                int ex = wc;
 #pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                const int n = __shfl_up_sync(0xFFFFFFFFU, ex, off);
-                if (lane >= off) ex += n;
+                for (int off = 1; off < 8; off <<= 1) {
+                    const int n = __shfl_up_sync(0xFFFFFFFFU, ex, off);
+                    if (lane >= off) ex += n;
+                }
+                const int base_u = s_total_u;
+                __syncwarp();
+                if (lane < 8) { s_warp_cnt[lane] = base_u + ex - wc; }
+                if (lane == 7) { s_total_u = base_u + ex; }
             }
-            const int base_u = s_total_u;
-            __syncwarp();
-            if (lane < 8) { s_warp_cnt[lane] = base_u + ex - wc; }
-            if (lane == 7) { s_total_u = base_u + ex; }
-        }
-        __syncthreads();
-        warp_base = s_warp_cnt[warp];
+            __syncthreads();
+            warp_base = s_warp_cnt[warp];
 
-        if (keep) {
-            const std::int32_t u = warp_base + lane_off;
-            if (u < total) {
-                s_uid[e]      = u;
-                u_expert[u]   = e;
-                s_u_cursor[u] = 0;
+            if (keep) {
+                const std::int32_t u = warp_base + lane_off;
+                if (u < total) {
+                    s_uid[e]      = u;
+                    u_expert[u]   = e;
+                    s_u_cursor[u] = 0;
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     const std::int32_t nu = s_total_u;
@@ -771,20 +798,28 @@ __global__ void __launch_bounds__(256)
     __syncthreads();
 
     for (std::int32_t s = tid; s < total; s += 256) { wt_eff[s] = s_wt[s]; }
+    pdl::trigger_dependents();
 }
 
 template <int kWarps, int kRowsPerSubWarp = 1, int kMaxChunk = 8>
 __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 4) ? 3 : ((kMaxChunk <= 8) ? 2 : 1))
-    mxfp4_moe_up_dedup_kernel(const __nv_bfloat16* __restrict__ x,
+    mxfp4_moe_up_dedup_kernel(const __nv_bfloat16* x_arg,
                               const std::uint64_t* __restrict__ table,
-                              const std::int32_t* __restrict__ u_expert,
-                              const std::int32_t* __restrict__ u_count,
-                              const std::int32_t* __restrict__ u_slots,
-                              const std::int32_t* __restrict__ u_toks,
-                              const std::int32_t* __restrict__ num_unique,
+                              const std::int32_t* u_expert_arg,
+                              const std::int32_t* u_count_arg,
+                              const std::int32_t* u_slots_arg,
+                              const std::int32_t* u_toks_arg,
+                              const std::int32_t* num_unique_arg,
                               __half* __restrict__ act,
                               std::int32_t latent, std::int32_t inter,
                               float clamp_scale, std::int32_t slot_stride = 16) {
+    pdl::enter_streaming();
+    const __nv_bfloat16* __restrict__ x        = pdl::after_wait_restrict(x_arg);
+    const std::int32_t* __restrict__ u_expert  = pdl::after_wait_restrict(u_expert_arg);
+    const std::int32_t* __restrict__ u_count   = pdl::after_wait_restrict(u_count_arg);
+    const std::int32_t* __restrict__ u_slots   = pdl::after_wait_restrict(u_slots_arg);
+    const std::int32_t* __restrict__ u_toks    = pdl::after_wait_restrict(u_toks_arg);
+    const std::int32_t* __restrict__ num_unique = pdl::after_wait_restrict(num_unique_arg);
     extern __shared__ __half s_x[];
     const std::int32_t u = static_cast<std::int32_t>(blockIdx.y);
     if (u >= *num_unique) return;
@@ -872,6 +907,7 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 4) ? 3 : ((kMaxChun
             default: run_up_chunk(c0, std::integral_constant<int, 12>{}); break;
             }
         }
+        if (c0 + kMaxChunk >= count) { pdl::trigger_dependents(); }
         __syncthreads();
     }
 }
@@ -881,15 +917,21 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 4) ? 3 : ((kMaxChun
 // shared base experts at T=5..16 vs 4-token chunking) with 24 CTAs/unique expert.
 template <int kWarps, int kRowsPerSubWarp = 1, int kInterTile = 1024, int kMaxChunk = 8>
 __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 8) ? 2 : 1)
-    mxfp4_moe_down_dedup_kernel(const __half* __restrict__ act,
+    mxfp4_moe_down_dedup_kernel(const __half* act_arg,
                                 const std::uint64_t* __restrict__ table,
-                                const std::int32_t* __restrict__ u_expert,
-                                const std::int32_t* __restrict__ u_count,
-                                const std::int32_t* __restrict__ u_slots,
-                                const std::int32_t* __restrict__ num_unique,
+                                const std::int32_t* u_expert_arg,
+                                const std::int32_t* u_count_arg,
+                                const std::int32_t* u_slots_arg,
+                                const std::int32_t* num_unique_arg,
                                 __nv_bfloat16* __restrict__ part,
                                 std::int32_t latent, std::int32_t inter,
                                 std::int32_t slot_stride = 16) {
+    pdl::enter_streaming();
+    const __half* __restrict__ act             = pdl::after_wait_restrict(act_arg);
+    const std::int32_t* __restrict__ u_expert  = pdl::after_wait_restrict(u_expert_arg);
+    const std::int32_t* __restrict__ u_count   = pdl::after_wait_restrict(u_count_arg);
+    const std::int32_t* __restrict__ u_slots   = pdl::after_wait_restrict(u_slots_arg);
+    const std::int32_t* __restrict__ num_unique = pdl::after_wait_restrict(num_unique_arg);
     extern __shared__ __half s_x[];
     const std::int32_t u = static_cast<std::int32_t>(blockIdx.y);
     if (u >= *num_unique) return;
@@ -991,6 +1033,263 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 8) ? 2 : 1)
             case 11: run_down_chunk(c0, std::integral_constant<int, 11>{}); break;
             default: run_down_chunk(c0, std::integral_constant<int, 12>{}); break;
             }
+        }
+        if (c0 + kMaxChunk >= count) { pdl::trigger_dependents(); }
+    }
+}
+
+// ============================================================================
+// Transposed m16n8k64 OMMA Narrow-Batch Deduplicated MXFP4 MoE (W2-T02 / MTP-T10)
+//   - Places 16 weight output rows on M=16 and 1..8 deduplicated tokens on N=8.
+//   - Reads each unique expert's weights strictly once per chunk of up to 8 tokens.
+//   - kIsUp == true: fuses clamped_relu2 + hardware cvt.rn.satfinite.e2m1x2.f32 into
+//     MXFP4 act_codes [inter/2, total] + act_scales [inter/32, total] (3.76x less GMEM).
+//   - kIsUp == false: reads act_codes/act_scales into SMEM, writes BF16 part [latent, total].
+// ============================================================================
+namespace mxfp4_narrow_omma_detail {
+
+constexpr int kWarps   = 8;
+constexpr int kThreads = kWarps * 32; // 256
+constexpr int kTileM   = 128;         // 8 warps * 16 weight rows/warp (for kIsUp: 4096/128 = 32 CTAs;
+                                      // for kIsDown: 768/128 = 6 CTAs or kTileM=64 -> 12 CTAs)
+constexpr int kTileK   = 64;          // 2 MXFP4 groups per OMMA k-step
+
+__device__ __forceinline__ std::uint8_t pack_e2m1x2_f32(float lo, float hi) {
+    unsigned out;
+    asm("{\n\t"
+        ".reg .b8 b0;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n\t"
+        "mov.b32 %0, {b0, 0, 0, 0};\n\t"
+        "}"
+        : "=r"(out)
+        : "f"(lo), "f"(hi));
+    return static_cast<std::uint8_t>(out & 0xFFU);
+}
+
+__device__ __forceinline__ void ue8m0_quant_scale(float amax, std::uint8_t& scale_byte,
+                                                  float& inv_scale) {
+    if (amax <= 0.0F) {
+        scale_byte = 0U;
+        inv_scale  = 0.0F;
+        return;
+    }
+    const float s         = amax * (1.0F / 6.0F);
+    const std::uint32_t b = __float_as_uint(s);
+    int e                 = static_cast<int>((b + 0x007FFFFFU) >> 23);
+    e                     = e < 1 ? 1 : (e > 254 ? 254 : e);
+    scale_byte            = static_cast<std::uint8_t>(e);
+    inv_scale             = __uint_as_float(static_cast<std::uint32_t>(254 - e) << 23);
+}
+
+__device__ __forceinline__ void mma_mxfp4_m16n8k64(float (&c)[4], const unsigned (&a)[4],
+                                                   unsigned b0, unsigned b1, unsigned sfa,
+                                                   unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr unsigned short kBid = 0;
+    constexpr unsigned short kTid = 0;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X."
+        "m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kBid),
+          "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#else
+    (void)c; (void)a; (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+
+} // namespace mxfp4_narrow_omma_detail
+
+template <bool kIsUp, int kWarpsPerCta = 8>
+__global__ void __launch_bounds__(kWarpsPerCta * 32, 3)
+    mxfp4_moe_dedup_omma_kernel(const std::uint8_t* x_codes_arg,
+                                const std::uint8_t* x_scales_arg,
+                                const std::uint64_t* __restrict__ table,
+                                const std::int32_t* u_expert_arg,
+                                const std::int32_t* u_count_arg,
+                                const std::int32_t* u_slots_arg,
+                                const std::int32_t* u_toks_arg,
+                                const std::int32_t* num_unique_arg,
+                                std::uint8_t* __restrict__ out_codes,
+                                std::uint8_t* __restrict__ out_scales,
+                                __nv_bfloat16* __restrict__ out_bf16,
+                                std::int32_t n_dim, std::int32_t k_dim, float clamp_scale,
+                                std::int32_t slot_stride = 16) {
+    using namespace mxfp4_narrow_omma_detail;
+    pdl::enter_streaming();
+    const std::uint8_t* __restrict__ x_codes   = pdl::after_wait_restrict(x_codes_arg);
+    const std::uint8_t* __restrict__ x_scales  = pdl::after_wait_restrict(x_scales_arg);
+    const std::int32_t* __restrict__ u_expert  = pdl::after_wait_restrict(u_expert_arg);
+    const std::int32_t* __restrict__ u_count   = pdl::after_wait_restrict(u_count_arg);
+    const std::int32_t* __restrict__ u_slots   = pdl::after_wait_restrict(u_slots_arg);
+    const std::int32_t* __restrict__ u_toks    = pdl::after_wait_restrict(u_toks_arg);
+    const std::int32_t* __restrict__ num_unique = pdl::after_wait_restrict(num_unique_arg);
+
+    const std::int32_t u = static_cast<std::int32_t>(blockIdx.y);
+    if (u >= *num_unique) return;
+    const std::int32_t e     = u_expert[u];
+    const std::int32_t count = u_count[u];
+    const std::uint8_t* w_codes = reinterpret_cast<const std::uint8_t*>(
+        table[static_cast<std::int64_t>(e) * 4 + (kIsUp ? 0 : 2)]);
+    const std::uint8_t* w_scales = reinterpret_cast<const std::uint8_t*>(
+        table[static_cast<std::int64_t>(e) * 4 + (kIsUp ? 1 : 3)]);
+
+    const std::int32_t tid     = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp    = tid >> 5;
+    const std::int32_t lane    = tid & 31;
+    const std::int32_t gid     = lane >> 2; // 0..7
+    const std::int32_t l4      = lane & 3;  // 0..3
+    const std::int32_t m_base  = static_cast<std::int32_t>(blockIdx.x) * (kWarpsPerCta * 16) + warp * 16;
+    const bool m_valid         = (m_base < n_dim);
+    const std::int32_t k_bytes = k_dim >> 1;
+    const std::int32_t groups  = k_dim >> 5;
+
+    // SMEM for up to 8 tokens x 1024 K-elements (512 B codes + 32 B scales per token = 4.35 KiB).
+    constexpr int kSmemK      = 1024;
+    constexpr int kSmemKBytes = kSmemK >> 1; // 512 B
+    constexpr int kSmemKGrps  = kSmemK >> 5; // 32
+    __shared__ __align__(16) std::uint8_t s_bc[8][kSmemKBytes];
+    __shared__ std::uint8_t s_bs[8][kSmemKGrps];
+    // For kIsUp epilogue: stage [kWarpsPerCta * 16][8] floats -> warp pairs quantize 32 rows/group.
+    __shared__ float s_ep[kIsUp ? (kWarpsPerCta * 16) : 1][kIsUp ? 8 : 1];
+
+    const std::int32_t row_lo = m_base + gid;
+    const std::int32_t row_hi = row_lo + 8;
+    const std::uint8_t* wc_lo = w_codes + static_cast<std::int64_t>(row_lo) * k_bytes;
+    const std::uint8_t* wc_hi = w_codes + static_cast<std::int64_t>(row_hi) * k_bytes;
+    const std::uint8_t* ws_blk =
+        w_scales + static_cast<std::int64_t>(m_base >> 4) * groups * 16;
+    const std::int32_t sfa_row = ((lane & 1) << 3) | (lane >> 2); // 0..15
+    const std::int32_t sfb_tok = lane >> 2;                        // 0..7
+    const float inv_clamp      = kIsUp ? (1.0F / clamp_scale) : 0.0F;
+
+    for (std::int32_t c0 = 0; c0 < count; c0 += 8) {
+        const std::int32_t c_cnt = min(8, count - c0);
+        float acc[4]             = {0.0F, 0.0F, 0.0F, 0.0F};
+
+        for (std::int32_t k0 = 0; k0 < k_dim; k0 += kSmemK) {
+            const std::int32_t tk_bytes = min(kSmemKBytes, k_bytes - (k0 >> 1));
+            const std::int32_t tk_u4    = tk_bytes >> 4;
+            const std::int32_t tk_grps  = min(kSmemKGrps, groups - (k0 >> 5));
+            const std::int32_t g_base   = k0 >> 5;
+            for (std::int32_t s = 0; s < c_cnt; ++s) {
+                const std::int64_t src_idx =
+                    kIsUp ? static_cast<std::int64_t>(u_toks[u * slot_stride + c0 + s])
+                          : static_cast<std::int64_t>(u_slots[u * slot_stride + c0 + s]);
+                const uint4* src_c =
+                    reinterpret_cast<const uint4*>(x_codes + src_idx * k_bytes + (k0 >> 1));
+                uint4* dst_c = reinterpret_cast<uint4*>(&s_bc[s][0]);
+                for (std::int32_t i = tid; i < tk_u4; i += kWarpsPerCta * 32) {
+                    dst_c[i] = src_c[i];
+                }
+                const std::uint8_t* src_s = x_scales + src_idx * groups + g_base;
+                for (std::int32_t i = tid; i < tk_grps; i += kWarpsPerCta * 32) {
+                    s_bs[s][i] = src_s[i];
+                }
+            }
+            for (std::int32_t s = c_cnt; s < 8; ++s) {
+                for (std::int32_t i = tid; i < tk_grps; i += kWarpsPerCta * 32) {
+                    s_bs[s][i] = 0U;
+                }
+            }
+            __syncthreads();
+
+            if (m_valid) {
+                const std::int32_t local_tiles = tk_bytes >> 5;
+                for (std::int32_t kt = 0; kt < local_tiles; ++kt) {
+                    const std::int32_t g0      = g_base + (kt << 1);
+                    const std::int32_t kb_glob = (k0 >> 1) + (kt << 5);
+                    const std::int32_t kb_smem = kt << 5;
+                    // Load A (m16 x k64): each lane loads 4 bytes from row_lo (k0..31 & k32..63)
+                    // and 4 bytes from row_hi (k0..31 & k32..63).
+                    unsigned a[4];
+                    a[0] = *reinterpret_cast<const unsigned*>(wc_lo + kb_glob + l4 * 4);
+                    a[1] = *reinterpret_cast<const unsigned*>(wc_hi + kb_glob + l4 * 4);
+                    a[2] = *reinterpret_cast<const unsigned*>(wc_lo + kb_glob + 16 + l4 * 4);
+                    a[3] = *reinterpret_cast<const unsigned*>(wc_hi + kb_glob + 16 + l4 * 4);
+                    const unsigned sfa =
+                        static_cast<unsigned>(__ldg(ws_blk + g0 * 16 + sfa_row)) |
+                        (static_cast<unsigned>(__ldg(ws_blk + (g0 + 1) * 16 + sfa_row)) << 8);
+                    // Load B (n8 x k64): lane gid (0..7) = token, l4 (0..3) = 4-byte k-word.
+                    const unsigned b0 =
+                        *reinterpret_cast<const unsigned*>(&s_bc[gid][kb_smem + l4 * 4]);
+                    const unsigned b1 =
+                        *reinterpret_cast<const unsigned*>(&s_bc[gid][kb_smem + 16 + l4 * 4]);
+                    const unsigned sfb =
+                        static_cast<unsigned>(s_bs[sfb_tok][kt << 1]) |
+                        (static_cast<unsigned>(s_bs[sfb_tok][(kt << 1) + 1]) << 8);
+                    mma_mxfp4_m16n8k64(acc, a, b0, b1, sfa, sfb);
+                }
+            }
+            __syncthreads();
+        }
+
+        if constexpr (kIsUp) {
+            if (m_valid) {
+                const auto ep = [&](float v) -> float {
+                    const float h = __bfloat162float(__float2bfloat16_rn(v));
+                    const float c = clamp_scale * fast_tanhf_moe(h * inv_clamp);
+                    const float r = c > 0.0F ? c : 0.0F;
+                    return r * r;
+                };
+                const int w_off = warp * 16;
+                s_ep[w_off + gid][2 * l4]         = ep(acc[0]);
+                s_ep[w_off + gid][2 * l4 + 1]     = ep(acc[1]);
+                s_ep[w_off + gid + 8][2 * l4]     = ep(acc[2]);
+                s_ep[w_off + gid + 8][2 * l4 + 1] = ep(acc[3]);
+            }
+            __syncthreads();
+            // Quantize (kWarpsPerCta / 2) groups of 32 output rows x c_cnt tokens into MXFP4.
+            const std::int32_t out_bytes  = n_dim >> 1;
+            const std::int32_t out_groups = n_dim >> 5;
+            const std::int32_t cta_m0     = static_cast<std::int32_t>(blockIdx.x) * (kWarpsPerCta * 16);
+            constexpr int kGroupsPerCta   = (kWarpsPerCta * 16) / 32;
+            const int total_jobs          = kGroupsPerCta * c_cnt;
+            for (int job = warp; job < total_jobs; job += kWarpsPerCta) {
+                const int g_loc = job / c_cnt;
+                const int s     = job - g_loc * c_cnt;
+                const std::int32_t g_out = (cta_m0 >> 5) + g_loc;
+                if (g_out >= out_groups) continue;
+                const float val = s_ep[g_loc * 32 + lane][s];
+                float amax      = fabsf(val);
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off));
+                }
+                std::uint8_t sc_byte = 0U;
+                float inv_sc         = 0.0F;
+                ue8m0_quant_scale(amax, sc_byte, inv_sc);
+                const float q    = val * inv_sc;
+                const float q_hi = __shfl_down_sync(0xFFFFFFFFU, q, 1);
+                const std::int64_t slot = u_slots[u * slot_stride + c0 + s];
+                if ((lane & 1) == 0) {
+                    out_codes[slot * out_bytes + g_out * 16 + (lane >> 1)] =
+                        pack_e2m1x2_f32(q, q_hi);
+                }
+                if (lane == 0) {
+                    out_scales[slot * out_groups + g_out] = sc_byte;
+                }
+            }
+            if (c0 + 8 >= count) { pdl::trigger_dependents(); }
+            __syncthreads();
+        } else {
+            if (m_valid) {
+                const int s0 = 2 * l4;
+                const int s1 = s0 + 1;
+                if (s0 < c_cnt) {
+                    const std::int64_t slot0 = u_slots[u * slot_stride + c0 + s0];
+                    if (row_lo < n_dim) out_bf16[slot0 * n_dim + row_lo] = __float2bfloat16_rn(acc[0]);
+                    if (row_hi < n_dim) out_bf16[slot0 * n_dim + row_hi] = __float2bfloat16_rn(acc[2]);
+                }
+                if (s1 < c_cnt) {
+                    const std::int64_t slot1 = u_slots[u * slot_stride + c0 + s1];
+                    if (row_lo < n_dim) out_bf16[slot1 * n_dim + row_lo] = __float2bfloat16_rn(acc[1]);
+                    if (row_hi < n_dim) out_bf16[slot1 * n_dim + row_hi] = __float2bfloat16_rn(acc[3]);
+                }
+            }
+            if (c0 + 8 >= count) { pdl::trigger_dependents(); }
         }
     }
 }

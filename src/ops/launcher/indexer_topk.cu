@@ -21,21 +21,23 @@ void indexer_topk_launch(const Tensor& scores, const Tensor& lens, const Tensor*
     if (clen <= 1024) {
         const pdl::LaunchConfig small_cfg{dim3(static_cast<std::uint32_t>(columns)), dim3(128), 0,
                                           stream};
-        CUDA_CHECK(pdl::launch_consumer(small_cfg, indexer_topk_small_kernel,
-                                        static_cast<const float*>(scores.data),
-                                        static_cast<const std::int32_t*>(lens.data), blk,
-                                        static_cast<std::int32_t*>(out.data), clen, columns,
-                                        topk, offset, nb));
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, small_cfg,
+                                    indexer_topk_small_kernel,
+                                    static_cast<const float*>(scores.data),
+                                    static_cast<const std::int32_t*>(lens.data), blk,
+                                    static_cast<std::int32_t*>(out.data), clen, columns,
+                                    topk, offset, nb));
         return;
     }
     if (blk == nullptr && topk == clen) {
         const pdl::LaunchConfig full_cfg{dim3(static_cast<std::uint32_t>(columns)), dim3(128), 0,
                                          stream};
-        CUDA_CHECK(pdl::launch_consumer(full_cfg, indexer_topk_full_kernel,
-                                        static_cast<const float*>(scores.data),
-                                        static_cast<const std::int32_t*>(lens.data),
-                                        static_cast<std::int32_t*>(out.data), clen, columns,
-                                        topk, offset));
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, full_cfg,
+                                    indexer_topk_full_kernel,
+                                    static_cast<const float*>(scores.data),
+                                    static_cast<const std::int32_t*>(lens.data),
+                                    static_cast<std::int32_t*>(out.data), clen, columns,
+                                    topk, offset));
         return;
     }
     // Multi-CTA split-N exact radix top-k for deep context (clen >= 32768, blocks == nullptr,
@@ -119,11 +121,12 @@ void indexer_topk_launch(const Tensor& scores, const Tensor& lens, const Tensor*
     (void)kCarveoutInit;
     const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>(columns)),
                                 dim3(indexer_topk_detail::kRadixThreads), 0, stream};
-    CUDA_CHECK(pdl::launch_consumer(cfg, indexer_topk_detail::indexer_topk_radix_kernel,
-                                    static_cast<const float*>(scores.data),
-                                    static_cast<const std::int32_t*>(lens.data), blk,
-                                    static_cast<std::int32_t*>(out.data), clen, columns, topk,
-                                    offset, nb));
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                indexer_topk_detail::indexer_topk_radix_kernel,
+                                static_cast<const float*>(scores.data),
+                                static_cast<const std::int32_t*>(lens.data), blk,
+                                static_cast<std::int32_t*>(out.data), clen, columns, topk,
+                                offset, nb));
 }
 
 }  // namespace infernix::ops::detail

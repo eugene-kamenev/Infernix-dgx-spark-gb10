@@ -2,6 +2,7 @@
 
 // infernix::ops - NemoChonk wide-residual read+norm and write kernels.
 
+#include "core/pdl.cuh"
 #include <cuda_bf16.h>
 
 #include <cstdint>
@@ -506,6 +507,7 @@ __global__ void __launch_bounds__(kThreads)
     const float inv_rms2   = kSecondRead ? sums2[0] : 0.0F;
     __nv_bfloat16* o1_base = read_out1 + static_cast<std::int64_t>(t) * kH;
     __nv_bfloat16* o2_base = kSecondRead ? (read_out2 + static_cast<std::int64_t>(t) * kH) : nullptr;
+    pdl::trigger_dependents();
 #pragma unroll
     for (int it = 0; it < 3; ++it) {
         const std::int32_t i4     = it * (kThreads * 4) + tid * 4;
@@ -541,8 +543,8 @@ __global__ void __launch_bounds__(kThreads)
 // 0 spills). `kWriteOut=false` skips dead stream writes on the final readout layer.
 template <int kThreads = 256, bool kSecondRead = false, bool kWriteOut = true>
 __global__ void __launch_bounds__(kThreads)
-    wide_residual_write_read2_3072_kernel(const __nv_bfloat16* __restrict__ streams,
-                                          const __nv_bfloat16* __restrict__ update,
+    wide_residual_write_read2_3072_kernel(const __nv_bfloat16* streams_arg,
+                                          const __nv_bfloat16* update_arg,
                                           const __nv_bfloat16* __restrict__ write_logit,
                                           const __nv_bfloat16* __restrict__ retention_logit,
                                           const __nv_bfloat16* __restrict__ read_logit1,
@@ -581,6 +583,9 @@ __global__ void __launch_bounds__(kThreads)
             if constexpr (kSecondRead) rd2[tid] = 0.0F;
         }
     }
+    pdl::enter();
+    const __nv_bfloat16* __restrict__ streams = pdl::after_wait_restrict(streams_arg);
+    const __nv_bfloat16* __restrict__ update  = pdl::after_wait_restrict(update_arg);
     __syncthreads();
 
     const __nv_bfloat16* s_in  = streams + static_cast<std::int64_t>(t) * s_count * kH;
@@ -681,6 +686,7 @@ __global__ void __launch_bounds__(kThreads)
     const float inv_rms2   = kSecondRead ? sums2[0] : 0.0F;
     __nv_bfloat16* o1_base = read_out1 + static_cast<std::int64_t>(t) * kH;
     __nv_bfloat16* o2_base = kSecondRead ? (read_out2 + static_cast<std::int64_t>(t) * kH) : nullptr;
+    pdl::trigger_dependents();
 #pragma unroll
     for (int it = 0; it < 3; ++it) {
         const std::int32_t i4     = it * (kThreads * 4) + tid * 4;
@@ -845,6 +851,7 @@ __global__ void __launch_bounds__(kThreads)
     const float inv_rms2   = kSecondRead ? sums2[0] : 0.0F;
     __nv_bfloat16* o1_base = read_out1 + static_cast<std::int64_t>(t) * kH;
     __nv_bfloat16* o2_base = kSecondRead ? (read_out2 + static_cast<std::int64_t>(t) * kH) : nullptr;
+    pdl::trigger_dependents();
 #pragma unroll
     for (int it = 0; it < 3; ++it) {
         const std::int32_t i4     = it * (kThreads * 4) + tid * 4;
@@ -1048,6 +1055,7 @@ __global__ void __launch_bounds__(kThreads)
     const float inv_rms2   = kSecondRead ? sums2[0] : 0.0F;
     __nv_bfloat16* o1_base = read_out1 + static_cast<std::int64_t>(t) * kH;
     __nv_bfloat16* o2_base = kSecondRead ? (read_out2 + static_cast<std::int64_t>(t) * kH) : nullptr;
+    pdl::trigger_dependents();
 #pragma unroll
     for (int it = 0; it < 3; ++it) {
         const std::int32_t i4     = it * (kThreads * 4) + tid * 4;

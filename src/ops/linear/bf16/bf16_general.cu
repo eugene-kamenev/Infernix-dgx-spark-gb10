@@ -132,4 +132,28 @@ void bf16_general_small(const Tensor& x, const Weight& weight, Tensor& out, cuda
     return tokens <= kSkinnyMaxTokens ? &bf16_general_small : &bf16_general_gemm;
 }
 
+bool bf16_pair_skinny_launch(const Tensor& x, const Weight& w0, Tensor& out0, const Weight& w1,
+                             Tensor& out1, cudaStream_t stream) {
+    const std::int32_t T = x.ne[1];
+    if (T < 1 || T > 8 || w0.qtype != QType::BF16 || w1.qtype != QType::BF16 ||
+        out0.dtype != DType::BF16 || out1.dtype != DType::BF16 || w0.k != w1.k ||
+        (w0.k % 8) != 0 || (w0.n + w1.n) > 256 ||
+        (reinterpret_cast<std::uintptr_t>(x.data) & 15U) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(w0.qdata) & 15U) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(w1.qdata) & 15U) != 0) {
+        return false;
+    }
+    switch (T) {
+    case 1: launch_bf16_dual_skinny_t<1>(x, w0, out0, w1, out1, stream); return true;
+    case 2: launch_bf16_dual_skinny_t<2>(x, w0, out0, w1, out1, stream); return true;
+    case 3: launch_bf16_dual_skinny_t<3>(x, w0, out0, w1, out1, stream); return true;
+    case 4: launch_bf16_dual_skinny_t<4>(x, w0, out0, w1, out1, stream); return true;
+    case 5: launch_bf16_dual_skinny_t<5>(x, w0, out0, w1, out1, stream); return true;
+    case 6: launch_bf16_dual_skinny_t<6>(x, w0, out0, w1, out1, stream); return true;
+    case 7: launch_bf16_dual_skinny_t<7>(x, w0, out0, w1, out1, stream); return true;
+    case 8: launch_bf16_dual_skinny_t<8>(x, w0, out0, w1, out1, stream); return true;
+    default: return false;
+    }
+}
+
 } // namespace infernix::ops::detail

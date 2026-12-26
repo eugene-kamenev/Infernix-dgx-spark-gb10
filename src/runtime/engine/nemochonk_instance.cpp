@@ -61,7 +61,15 @@ std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesyst
 bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemochonk::is_nemochonk(reader); }
 
 EngineOptions normalize_nemochonk_options(EngineOptions options) {
-    refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
+    if (options.purpose == EnginePurpose::CausalScoring) {
+        options.max_concurrency       = 1;
+        options.max_pending_requests  = 1;
+        options.kv_capacity           = KvCapacityPolicy::explicit_capacity(options.max_context);
+        options.speculative           = {};
+        options.enable_vision         = false;
+        options.use_cuda_graph        = false;
+        options.context_cache.enabled = false;
+    }
     const bool ok_backend = options.speculative.backend == SpeculativeBackend::None ||
                             options.speculative.backend == SpeculativeBackend::Mtp ||
                             options.speculative.backend == SpeculativeBackend::DFlash2;
@@ -79,8 +87,25 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
         refuse(!std::isfinite(mp) || mp < 0.0F || mp > 1.0F,
                "--spec-min-p must be finite and in [0, 1]");
     }
-    refuse(options.lossless || options.reference, "the lossless route is not supported yet");
-    if (options.prefill_chunk == 0) { options.prefill_chunk = 4096; }
+    refuse(options.reference && (!options.lossless || options.purpose != EnginePurpose::CausalScoring),
+           "the design reference (--reference) is the lossless route's causal scoring");
+    refuse(options.lossless && (options.fast_paths || !options.fast_path_candidates.empty()),
+           "the lossless route runs no fast path: disable fast paths");
+    refuse(options.lossless && options.purpose == EnginePurpose::CausalScoring &&
+               options.prefill_chunk != 0 && options.prefill_chunk < options.max_context,
+           "the lossless route scores each window in one call: --prefill-chunk must cover --max-context");
+    refuse(options.lossless && (options.enable_vision ||
+                                options.speculative.backend != SpeculativeBackend::None ||
+                                options.speculative.ngram_draft_tokens != 0 ||
+                                !options.speculative.draft_model.empty()),
+           "the lossless route takes text without speculation or the vision tower");
+    refuse(options.lossless && options.purpose == EnginePurpose::Generation &&
+               options.kv_cache != KvCacheStorage::BFloat16,
+           "lossless generation takes bf16 KV");
+    if (options.lossless) { options.use_cuda_graph = false; }
+    if (options.prefill_chunk == 0) {
+        options.prefill_chunk = options.lossless ? options.max_context : 4096U;
+    }
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }
     // Serving consumers (metrics.cpp, request_log.cpp, operational_log.cpp) read both fields
     // unconditionally. NemoChonk keeps its block-paged prefix snapshots in device memory (up to
@@ -154,10 +179,14 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency,
                                                             models::nemochonk::kMaximumConcurrency));
     models::nemochonk::ProgramOptions program_options;
-    program_options.max_context = options.max_context;
-    program_options.max_concurrency = concurrency;
-    program_options.prefill_chunk = options.prefill_chunk;
-    program_options.use_cuda_graph = options.use_cuda_graph;
+    program_options.max_context      = options.max_context;
+    program_options.max_concurrency  = concurrency;
+    program_options.causal_scoring   = (options.purpose == EnginePurpose::CausalScoring);
+    program_options.lossless         = options.lossless;
+    program_options.design_reference = options.lossless && options.reference;
+    program_options.bf16_logits      = (options.logits_dtype == LogitsDtype::BF16);
+    program_options.prefill_chunk    = options.prefill_chunk;
+    program_options.use_cuda_graph   = options.use_cuda_graph;
     if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
         plan.config().dflash2.has_value()) {
         const std::uint32_t max_k = std::min<std::uint32_t>(15U, plan.config().dflash2->block_size - 1U);

@@ -4,6 +4,7 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
+#include "ops/linear/nvfp4/nvfp4_multi.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -495,5 +496,91 @@ const Nvfp4LinearShape kNvfp4N3072K768{
     no_a4, launch_nvfp4_a4_pair, 65};
 
 #undef INFERNIX_NEMOCHONK_NVFP4_REG
+
+bool nvfp4_multi_k3072_launch(const Tensor& x, std::span<const Weight* const> weights,
+                              std::span<Tensor* const> outs, cudaStream_t stream) {
+    const std::int32_t parts = static_cast<std::int32_t>(weights.size());
+    const std::int32_t T     = x.ne[1];
+    if (parts < 2 || parts > Nvfp4MultiDesc::kMaxParts || static_cast<std::int32_t>(outs.size()) != parts ||
+        T < 1 || T > 16 || x.dtype != DType::BF16 || x.ne[0] != 3072) {
+        return false;
+    }
+    for (std::int32_t m = 0; m < parts; ++m) {
+        const Weight* w = weights[m];
+        const Tensor* o = outs[m];
+        if (w == nullptr || o == nullptr || w->qtype != QType::NVFP4 ||
+            w->layout != QuantLayout::BlockScaleK16M128x4 || w->k != 3072 || (w->n % 256) != 0 ||
+            o->dtype != DType::BF16 || o->ne[0] != w->n || o->ne[1] != T) {
+            return false;
+        }
+    }
+
+    auto build_desc = [&](int block_rows) -> std::pair<Nvfp4MultiDesc, int> {
+        Nvfp4MultiDesc d{};
+        d.parts       = parts;
+        int total_cta = 0;
+        for (int m = 0; m < parts; ++m) {
+            const Weight& w = *weights[m];
+            d.codes[m]      = static_cast<const std::uint8_t*>(w.qdata);
+            d.scales[m]     = static_cast<const std::uint8_t*>(w.scales);
+            d.out[m]        = static_cast<__nv_bfloat16*>(outs[m]->data);
+            d.alpha[m]      = 1.0F / w.weight_scale_divisor;
+            d.rows[m]       = w.n;
+            total_cta += w.n / block_rows;
+            d.cta_end[m]    = total_cta;
+        }
+        return {d, total_cta};
+    };
+
+    if (T == 1) {
+        // Use GemvR4Staged (4 rows/CTA) for smaller total N (DSA 4608 -> 1152 CTAs = 24 waves)
+        // and GemvR16Staged (16 rows/CTA) for wide GDP (18432 -> 1152 CTAs = 24 waves).
+        int total_n = 0;
+        for (int m = 0; m < parts; ++m) total_n += weights[m]->n;
+        if (total_n <= 8192) {
+            using S = Nvfp4ScheduleInstance<GemvR4Staged, 3072>;
+            auto [d, ctas] = build_desc(S::kBlockRows);
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), 0, stream},
+                nvfp4_a16_gemv_multi_kernel<S>, static_cast<const __nv_bfloat16*>(x.data), d));
+        } else {
+            using S = Nvfp4ScheduleInstance<GemvR16Staged, 3072>;
+            auto [d, ctas] = build_desc(S::kBlockRows);
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), 0, stream},
+                nvfp4_a16_gemv_multi_kernel<S>, static_cast<const __nv_bfloat16*>(x.data), d));
+        }
+        return true;
+    }
+    if (T == 2) {
+        using S = Nvfp4ScheduleInstance<SimtWpr2R4T2, 3072, 2, false>;
+        auto [d, ctas] = build_desc(S::kBlockRows);
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), 0, stream},
+            nvfp4_a16_simt_multi_kernel<S>, static_cast<const __nv_bfloat16*>(x.data), d, T));
+        return true;
+    }
+    if (T <= 8) {
+        using S = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 16, 2>, 3072>;
+        auto [d, ctas] = build_desc(S::kBlockRows);
+        static constexpr auto kernel = nvfp4_a16_sliced_k_multi_kernel<S>;
+        const int bytes              = nvfp4_prepare_shared<S::kSharedBytes, kernel>();
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), static_cast<std::size_t>(bytes),
+             stream},
+            kernel, static_cast<const __nv_bfloat16*>(x.data), d, 3072, T));
+        return true;
+    }
+    // 9 <= T <= 16
+    using S = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 16, 1>, 3072>;
+    auto [d, ctas] = build_desc(S::kBlockRows);
+    static constexpr auto kernel = nvfp4_a16_sliced_k_multi_kernel<S>;
+    const int bytes              = nvfp4_prepare_shared<S::kSharedBytes, kernel>();
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), static_cast<std::size_t>(bytes),
+         stream},
+        kernel, static_cast<const __nv_bfloat16*>(x.data), d, 3072, T));
+    return true;
+}
 
 } // namespace infernix::ops::detail

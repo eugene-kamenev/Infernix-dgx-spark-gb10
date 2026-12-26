@@ -840,7 +840,11 @@ __global__ void __launch_bounds__(256)
         float* __restrict__ q_norm, float* __restrict__ k_norm, __nv_bfloat16* __restrict__ vc,
         float* __restrict__ decay, float* __restrict__ beta, std::int32_t heads,
         std::int32_t h_steps, std::int32_t v_w, std::int32_t tokens_per_lane, float lower_bound,
-        bool has_lower_bound) {
+        bool has_lower_bound,
+        const std::uint64_t* __restrict__ vout_rec_ptrs = nullptr,
+        const std::uint64_t* __restrict__ knorm_rec_ptrs = nullptr,
+        const std::uint64_t* __restrict__ decay_rec_ptrs = nullptr,
+        const std::uint64_t* __restrict__ beta_rec_ptrs = nullptr) {
     const std::int32_t warp   = static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x & 31);
     const std::int32_t w_idx  = static_cast<std::int32_t>(blockIdx.x) * 8 + warp;
@@ -883,8 +887,12 @@ __global__ void __launch_bounds__(256)
             const float ss =
                 gdp_scan_detail::warp_sum(p0.x * p0.x + p0.y * p0.y + p1.x * p1.x + p1.y * p1.y);
             const float inv = rsqrtf(ss + gdp_scan_detail::kL2Eps);
-            *reinterpret_cast<float4*>(dst_norm + row) =
-                make_float4(p0.x * inv, p0.y * inv, p1.x * inv, p1.y * inv);
+            const float4 n4 = make_float4(p0.x * inv, p0.y * inv, p1.x * inv, p1.y * inv);
+            *reinterpret_cast<float4*>(dst_norm + row) = n4;
+            if (!is_q && knorm_rec_ptrs != nullptr) {
+                float* knorm_rec = reinterpret_cast<float*>(knorm_rec_ptrs[b]);
+                *reinterpret_cast<float4*>(knorm_rec + static_cast<std::int64_t>(t) * W + ch) = n4;
+            }
             s0 = s1;
             s1 = s2;
             s2 = xt;
@@ -896,6 +904,9 @@ __global__ void __launch_bounds__(256)
         }
         // Piggyback decay and beta on the first two warps of each lane.
         if (w_idx == 0) {
+            float* dec_rec = decay_rec_ptrs != nullptr
+                                 ? reinterpret_cast<float*>(decay_rec_ptrs[b])
+                                 : nullptr;
             for (std::int32_t i = lane; i < heads; i += 32) {
                 const float neg_exp_a = -expf(__bfloat162float(a_log[i]));
                 const float dtb       = __bfloat162float(dt_bias[i]);
@@ -904,16 +915,27 @@ __global__ void __launch_bounds__(256)
                     const float x          = __bfloat162float(a[idx]) + dtb;
                     float g                = neg_exp_a * gdp_scan_detail::softplusf(x);
                     if (has_lower_bound && g < lower_bound) { g = lower_bound; }
-                    decay[idx] = expf(g);
+                    const float dv = expf(g);
+                    decay[idx] = dv;
+                    if (dec_rec != nullptr) {
+                        dec_rec[static_cast<std::int64_t>(t) * heads + i] = dv;
+                    }
                 }
             }
         } else if (w_idx == 1) {
             const std::int32_t n_beta = heads * h_steps;
+            float* bt_rec = beta_rec_ptrs != nullptr
+                                ? reinterpret_cast<float*>(beta_rec_ptrs[b])
+                                : nullptr;
             for (std::int32_t i = lane; i < n_beta; i += 32) {
                 for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
                     const std::int64_t idx = (tok0 + t) * n_beta + i;
                     const float x          = __bfloat162float(beta_logits[idx]);
-                    beta[idx]              = 1.0F / (1.0F + expf(-x));
+                    const float bv         = 1.0F / (1.0F + expf(-x));
+                    beta[idx]              = bv;
+                    if (bt_rec != nullptr) {
+                        bt_rec[static_cast<std::int64_t>(t) * n_beta + i] = bv;
+                    }
                 }
             }
         }
@@ -939,8 +961,12 @@ __global__ void __launch_bounds__(256)
         if (rec != nullptr) {
             *reinterpret_cast<uint2*>(rec + static_cast<std::int64_t>(t) * W + ch) = xt;
         }
-        *reinterpret_cast<uint2*>(vc + row) =
-            gdp_conv_detail::silu_conv4_bf16x4(s0, s1, s2, xt, w0, w1, w2, w3);
+        const uint2 v_out = gdp_conv_detail::silu_conv4_bf16x4(s0, s1, s2, xt, w0, w1, w2, w3);
+        *reinterpret_cast<uint2*>(vc + row) = v_out;
+        if (vout_rec_ptrs != nullptr) {
+            __nv_bfloat16* vout_rec = reinterpret_cast<__nv_bfloat16*>(vout_rec_ptrs[b]);
+            *reinterpret_cast<uint2*>(vout_rec + static_cast<std::int64_t>(t) * W + ch) = v_out;
+        }
         s0 = s1;
         s1 = s2;
         s2 = xt;
@@ -970,7 +996,11 @@ __global__ void __launch_bounds__(64, 8)
         float* __restrict__ decay, float* __restrict__ beta,
         const SpeculativeTreeRow* __restrict__ tree_rows, std::int32_t heads,
         std::int32_t h_steps, std::int32_t v_w, std::int32_t tokens_per_lane, float lower_bound,
-        bool has_lower_bound) {
+        bool has_lower_bound,
+        const std::uint64_t* __restrict__ vout_rec_ptrs = nullptr,
+        const std::uint64_t* __restrict__ knorm_rec_ptrs = nullptr,
+        const std::uint64_t* __restrict__ decay_rec_ptrs = nullptr,
+        const std::uint64_t* __restrict__ beta_rec_ptrs = nullptr) {
     const std::int32_t tid    = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t warp   = tid >> 5;
     const std::int32_t lane   = tid & 31;
@@ -1038,10 +1068,17 @@ __global__ void __launch_bounds__(64, 8)
             const float ss =
                 gdp_scan_detail::warp_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
             const float inv = rsqrtf(ss + gdp_scan_detail::kL2Eps);
-            *reinterpret_cast<float4*>(dst_norm + row) =
-                make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+            const float4 n4 = make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+            *reinterpret_cast<float4*>(dst_norm + row) = n4;
+            if (!is_q && knorm_rec_ptrs != nullptr) {
+                float* knorm_rec = reinterpret_cast<float*>(knorm_rec_ptrs[b]);
+                *reinterpret_cast<float4*>(knorm_rec + static_cast<std::int64_t>(t) * W + ch) = n4;
+            }
         }
         if (w_idx == 0) {
+            float* dec_rec = decay_rec_ptrs != nullptr
+                                 ? reinterpret_cast<float*>(decay_rec_ptrs[b])
+                                 : nullptr;
             for (std::int32_t i = lane; i < heads; i += 32) {
                 const float neg_exp_a = -expf(__bfloat162float(a_log[i]));
                 const float dtb       = __bfloat162float(dt_bias[i]);
@@ -1050,16 +1087,27 @@ __global__ void __launch_bounds__(64, 8)
                     const float x          = __bfloat162float(a[idx]) + dtb;
                     float g                = neg_exp_a * gdp_scan_detail::softplusf(x);
                     if (has_lower_bound && g < lower_bound) { g = lower_bound; }
-                    decay[idx] = expf(g);
+                    const float dv = expf(g);
+                    decay[idx] = dv;
+                    if (dec_rec != nullptr) {
+                        dec_rec[static_cast<std::int64_t>(t) * heads + i] = dv;
+                    }
                 }
             }
         } else if (w_idx == 1) {
             const std::int32_t n_beta = heads * h_steps;
+            float* bt_rec = beta_rec_ptrs != nullptr
+                                ? reinterpret_cast<float*>(beta_rec_ptrs[b])
+                                : nullptr;
             for (std::int32_t i = lane; i < n_beta; i += 32) {
                 for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
                     const std::int64_t idx = (tok0 + t) * n_beta + i;
                     const float x          = __bfloat162float(beta_logits[idx]);
-                    beta[idx]              = 1.0F / (1.0F + expf(-x));
+                    const float bv         = 1.0F / (1.0F + expf(-x));
+                    beta[idx]              = bv;
+                    if (bt_rec != nullptr) {
+                        bt_rec[static_cast<std::int64_t>(t) * n_beta + i] = bv;
+                    }
                 }
             }
         }
@@ -1100,8 +1148,13 @@ __global__ void __launch_bounds__(64, 8)
         const int p1 = (t > 0 && t < nodes) ? static_cast<int>(s_par[t]) : -1;
         const int p2 = (p1 >= 0) ? static_cast<int>(s_par[p1]) : (p1 - 1);
         const int p3 = (p2 >= 0) ? static_cast<int>(s_par[p2]) : (p2 - 1);
-        *reinterpret_cast<uint2*>(vc + row) = gdp_conv_detail::silu_conv4_bf16x4(
+        const uint2 v_out = gdp_conv_detail::silu_conv4_bf16x4(
             fetch(p3), fetch(p2), fetch(p1), xt, w0, w1, w2, w3);
+        *reinterpret_cast<uint2*>(vc + row) = v_out;
+        if (vout_rec_ptrs != nullptr) {
+            __nv_bfloat16* vout_rec = reinterpret_cast<__nv_bfloat16*>(vout_rec_ptrs[b]);
+            *reinterpret_cast<uint2*>(vout_rec + static_cast<std::int64_t>(t) * W + ch) = v_out;
+        }
     }
 }
 

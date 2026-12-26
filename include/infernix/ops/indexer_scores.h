@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "infernix/ops/dsa_attention.h"
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -76,5 +77,76 @@ void indexer_broadcast_blk8_idx(const Tensor& idx_blk, Tensor& out_idx, std::int
 void indexer_expand_cached_idx(const Tensor& cached_idx, Tensor& out_idx, std::int32_t k_hist,
                                std::int32_t base_pos, std::int32_t pos,
                                cudaStream_t stream = nullptr);
+
+struct DsaIndexerBatchDesc {
+    static constexpr std::int32_t kMaxLanes = 8;
+    const void* k_ptr[kMaxLanes]{};
+    const float* ks_ptr[kMaxLanes]{};
+    std::int32_t n[kMaxLanes]{};
+    std::int32_t start_pos[kMaxLanes]{};
+};
+
+void indexer_pool_q_blk8_batch(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& q,
+                               const Tensor& wts, Tensor& q_blk, Tensor& wts_blk, Tensor& len_blk,
+                               const DsaIndexerBatchDesc& desc, cudaStream_t stream = nullptr,
+                               Tensor* coarse_len_blk = nullptr, std::int32_t coarse_group = 0,
+                               Tensor* fine_len_blk = nullptr, std::int32_t fine_cand = 0);
+
+void indexer_scores_batch(std::int32_t lanes, const Tensor& q, const DsaIndexerBatchDesc& desc,
+                          const Tensor& wts, Tensor& out, std::int32_t heads, std::int32_t head_dim,
+                          float wts_scale, bool fp8_k, std::int32_t max_n,
+                          cudaStream_t stream = nullptr);
+
+void indexer_scores_gathered_batch(std::int32_t lanes, const Tensor& q,
+                                   const DsaIndexerBatchDesc& desc, const Tensor& wts,
+                                   const Tensor& coarse_idx, std::int32_t group_size, Tensor& out,
+                                   std::int32_t heads, std::int32_t head_dim, float wts_scale,
+                                   bool fp8_k, cudaStream_t stream = nullptr);
+
+void indexer_broadcast_blk8_idx_batch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                      const Tensor& idx_blk, Tensor& out_idx,
+                                      const DsaIndexerBatchDesc& desc,
+                                      cudaStream_t stream = nullptr,
+                                      const Tensor* coarse_idx = nullptr,
+                                      std::int32_t coarse_group = 0);
+
+// Device-descriptor variants for monolithic CUDA-Graph-captured sparse/hierarchical/tree DSA.
+void indexer_pool_q_blk8_batch_device(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                      const Tensor& q, const Tensor& wts, Tensor& q_blk,
+                                      Tensor& wts_blk, Tensor& len_blk,
+                                      const DsaGraphLayerDesc* d_desc,
+                                      cudaStream_t stream = nullptr,
+                                      Tensor* coarse_len_blk = nullptr,
+                                      std::int32_t coarse_group = 0,
+                                      Tensor* fine_len_blk = nullptr,
+                                      std::int32_t fine_cand = 0);
+
+void indexer_scores_batch_device(std::int32_t lanes, const Tensor& q,
+                                 const DsaGraphLayerDesc* d_desc, bool use_coarse,
+                                 const Tensor& wts, Tensor& out, std::int32_t heads,
+                                 std::int32_t head_dim, float wts_scale, bool fp8_k,
+                                 std::int32_t bucket_n, cudaStream_t stream = nullptr);
+
+void indexer_scores_gathered_batch_device(std::int32_t lanes, const Tensor& q,
+                                          const DsaGraphLayerDesc* d_desc, const Tensor& wts,
+                                          const Tensor& coarse_idx, std::int32_t group_size,
+                                          Tensor& out, std::int32_t heads, std::int32_t head_dim,
+                                          float wts_scale, bool fp8_k,
+                                          cudaStream_t stream = nullptr);
+
+void indexer_broadcast_blk8_idx_batch_device(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                             const Tensor& idx_blk, Tensor& out_idx,
+                                             const DsaGraphLayerDesc* d_desc,
+                                             cudaStream_t stream = nullptr,
+                                             const Tensor* coarse_idx = nullptr,
+                                             std::int32_t coarse_group = 0);
+
+void indexer_scores_unpooled_batch_device(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                          const Tensor& q, const DsaGraphLayerDesc* d_desc,
+                                          const Tensor& wts, Tensor& out, Tensor& out_lens,
+                                          std::int32_t heads, std::int32_t head_dim,
+                                          float wts_scale, bool fp8_k, std::int32_t bucket_n,
+                                          const std::int32_t* tree_masks = nullptr,
+                                          cudaStream_t stream = nullptr);
 
 }  // namespace infernix::ops
