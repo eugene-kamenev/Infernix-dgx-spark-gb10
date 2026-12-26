@@ -115,11 +115,12 @@ GdpParameters gdp(const Model& model, const Config& c, const GdpWeights& w) {
 }
 
 MoeParameters moe(const Model& model, const Config& c, const MoeWeights& w, bool wide_reader,
-                  std::vector<void*>& owned) {
+                  std::uint32_t moe_layer_idx, std::vector<void*>& owned) {
     const auto& t = c.text;
     const auto h = static_cast<std::int32_t>(t.hidden_size);
     const auto latent = static_cast<std::int32_t>(t.moe.latent);
     MoeParameters out;
+    out.moe_layer_idx = moe_layer_idx;
     // gate: BF16 [experts, hidden] row-major = feature-major [hidden, experts].
     out.gate = tensor(model, w.gate, {h, static_cast<std::int32_t>(t.moe.experts)});
     out.router_biases = tensor(model, w.router_biases, {static_cast<std::int32_t>(t.moe.experts)});
@@ -132,20 +133,37 @@ MoeParameters moe(const Model& model, const Config& c, const MoeWeights& w, bool
     if (wide_reader) {
         out.shortcut_reader = tensor(model, w.shortcut_reader, {static_cast<std::int32_t>(t.residual.streams)});
     }
-    out.experts.resize(t.moe.experts);
-    for (std::uint32_t e = 0; e < t.moe.experts; ++e) {
-        out.experts[e].w1 = weight(model, w.experts[e].w1);
-        out.experts[e].w2 = weight(model, w.experts[e].w2);
-    }
-    // The one-token expert GEMV dispatches by expert on the device, so each expert's packed
-    // planes are recorded in a device pointer table.
-    std::vector<std::uint64_t> table(static_cast<std::size_t>(t.moe.experts) * 4);
-    for (std::uint32_t e = 0; e < t.moe.experts; ++e) {
-        const auto& expert = out.experts[e];
-        table[static_cast<std::size_t>(e) * 4 + 0] = reinterpret_cast<std::uint64_t>(expert.w1.qdata);
-        table[static_cast<std::size_t>(e) * 4 + 1] = reinterpret_cast<std::uint64_t>(expert.w1.scales);
-        table[static_cast<std::size_t>(e) * 4 + 2] = reinterpret_cast<std::uint64_t>(expert.w2.qdata);
-        table[static_cast<std::size_t>(e) * 4 + 3] = reinterpret_cast<std::uint64_t>(expert.w2.scales);
+    const bool offloaded = model.options().offload_experts;
+    out.offloaded = offloaded;
+    std::vector<std::uint64_t> table(static_cast<std::size_t>(t.moe.experts) * 4, 0ULL);
+    if (offloaded) {
+        out.host_experts.resize(t.moe.experts);
+        for (std::uint32_t e = 0; e < t.moe.experts; ++e) {
+            const Weight hw1 = native_weight(model.weight(w.experts[e].w1).view);
+            const Weight hw2 = native_weight(model.weight(w.experts[e].w2).view);
+            HostExpertView& hv = out.host_experts[e];
+            hv.w1_qdata        = hw1.qdata;
+            hv.w1_scales       = hw1.scales;
+            hv.w2_qdata        = hw2.qdata;
+            hv.w2_scales       = hw2.scales;
+            const std::size_t w1_elems = static_cast<std::size_t>(hw1.n) * static_cast<std::size_t>(hw1.k);
+            const std::size_t w2_elems = static_cast<std::size_t>(hw2.n) * static_cast<std::size_t>(hw2.k);
+            hv.w1_qdata_bytes  = w1_elems / 2;
+            hv.w1_scales_bytes = w1_elems / 32;
+            hv.w2_qdata_bytes  = w2_elems / 2;
+            hv.w2_scales_bytes = w2_elems / 32;
+        }
+    } else {
+        out.experts.resize(t.moe.experts);
+        for (std::uint32_t e = 0; e < t.moe.experts; ++e) {
+            out.experts[e].w1 = weight(model, w.experts[e].w1);
+            out.experts[e].w2 = weight(model, w.experts[e].w2);
+            const auto& expert = out.experts[e];
+            table[static_cast<std::size_t>(e) * 4 + 0] = reinterpret_cast<std::uint64_t>(expert.w1.qdata);
+            table[static_cast<std::size_t>(e) * 4 + 1] = reinterpret_cast<std::uint64_t>(expert.w1.scales);
+            table[static_cast<std::size_t>(e) * 4 + 2] = reinterpret_cast<std::uint64_t>(expert.w2.qdata);
+            table[static_cast<std::size_t>(e) * 4 + 3] = reinterpret_cast<std::uint64_t>(expert.w2.scales);
+        }
     }
     void* device_table = nullptr;
     if (cudaMalloc(&device_table, table.size() * sizeof(std::uint64_t)) != cudaSuccess ||
@@ -161,7 +179,7 @@ MoeParameters moe(const Model& model, const Config& c, const MoeWeights& w, bool
 }
 
 LayerParameters layer(const Model& model, const Config& c, std::uint32_t index, const BlockWeights& w,
-                      std::vector<void*>& owned) {
+                      std::uint32_t& next_moe_layer, std::vector<void*>& owned) {
     const auto& t = c.text;
     LayerParameters out;
     out.is_gdp = w.is_gdp;
@@ -187,7 +205,7 @@ LayerParameters layer(const Model& model, const Config& c, std::uint32_t index, 
         out.dense_w1 = linear(model, w.dense.w1);
         out.dense_w2 = linear(model, w.dense.w2);
     } else if (w.is_moe) {
-        out.moe = moe(model, c, w.moe, true, owned);
+        out.moe = moe(model, c, w.moe, true, next_moe_layer++, owned);
     }
     return out;
 }
@@ -245,9 +263,10 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
     }
     wide_residual_readout =
         tensor(model, w.wide_residual_readout, {static_cast<std::int32_t>(t.residual.streams)});
+    std::uint32_t next_moe_layer = 0;
     layers.resize(t.num_hidden_layers);
     for (std::uint32_t i = 0; i < t.num_hidden_layers; ++i) {
-        layers[i] = layer(model, c, i, w.layers[i], owned_buffers_);
+        layers[i] = layer(model, c, i, w.layers[i], next_moe_layer, owned_buffers_);
     }
     if (w.mtp) {
         MtpParameters mtp;
@@ -263,7 +282,9 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
             out.attention.wv = linear(model, mw.attention.wv);
             out.attention.wo = linear(model, mw.attention.wo);
             if (mw.has_indexer) { out.indexer = indexer(model, c, mw.indexer); }
-            if (mw.moe.experts.size() != 0) { out.moe = moe(model, c, mw.moe, false, owned_buffers_); }
+            if (mw.moe.experts.size() != 0) {
+                out.moe = moe(model, c, mw.moe, false, next_moe_layer++, owned_buffers_);
+            }
         }
         mtp.input_projection = linear(model, w.mtp->input_projection);
         mtp.embedding_norm = tensor(model, w.mtp->embedding_norm, {static_cast<std::int32_t>(t.hidden_size)});
@@ -271,6 +292,8 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
         mtp.final_norm = tensor(model, w.mtp->final_norm, {static_cast<std::int32_t>(t.hidden_size)});
         this->mtp = std::move(mtp);
     }
+    moe_layer_count       = next_moe_layer;
+    has_offloaded_experts = model.options().offload_experts && (moe_layer_count > 0);
     if (w.vision && c.vision) {
         const auto& v          = *c.vision;
         const auto vh          = static_cast<std::int32_t>(v.hidden_size);

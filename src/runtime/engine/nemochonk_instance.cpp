@@ -3,6 +3,7 @@
 #include "core/cuda_vmm.h"
 #include "core/device.h"
 #include "core/startup.h"
+#include "models/nemochonk/execution/expert_cache.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/program/fast_paths.h"
 #include "models/nemochonk/program/vmm_kv_pool.h"
@@ -10,7 +11,9 @@
 #include "runtime/engine/engine_plan.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -54,6 +57,20 @@ std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesyst
     }
     std::sort(out.begin(), out.end());
     return out;
+}
+
+std::uint64_t parse_discrete_prefix_cache_reserve_bytes(bool enabled) noexcept {
+    if (!enabled) { return 0ULL; }
+    constexpr std::uint64_t kDefaultDiscreteMib = 1536ULL;
+    const char* s = std::getenv("INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB");
+    if (s == nullptr || s[0] < '0' || s[0] > '9') { return kDefaultDiscreteMib << 20; }
+    errno                        = 0;
+    char* end                    = nullptr;
+    const unsigned long long mib = std::strtoull(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || mib > (1ULL << 20)) {
+        return kDefaultDiscreteMib << 20;
+    }
+    return static_cast<std::uint64_t>(mib) << 20;
 }
 
 } // namespace
@@ -262,7 +279,7 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     const std::uint32_t max_pool_tokens = options.max_context * concurrency;
     const VramSnapshot vram = open_vram_budget_source(device.device, options.vram_past_budget)->query();
     const HostMemorySnapshot host = host_memory_snapshot();
-    const std::uint64_t weights_bytes = plan.device_bytes();
+    std::uint64_t weights_bytes = plan.device_bytes();
     const std::uint64_t avail_bytes = vram.integrated
                                           ? (vram.device_total != 0
                                                  ? std::min<std::uint64_t>(vram.device_free + vram.reclaimable,
@@ -297,6 +314,53 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     }
     const models::nemochonk::ProgramDevicePlan device_plan =
         models::nemochonk::Program::plan_device(program_options, plan.config(), vmm_gran);
+    std::uint32_t moe_layers = 0;
+    for (const auto kind : plan.config().text.ffn_layer_types) {
+        if (kind == models::nemochonk::FfnKind::Moe) { ++moe_layers; }
+    }
+    if (plan.config().mtp && plan.config().mtp->is_moe) {
+        moe_layers += plan.config().mtp->layers;
+    }
+    const std::uint64_t total_experts =
+        static_cast<std::uint64_t>(moe_layers) * plan.config().text.moe.experts;
+    const bool has_routed_experts = total_experts != 0;
+    std::uint64_t expert_cache_bytes = 0;
+    std::uint64_t vram_headroom_bytes = 0;
+    if (!device.props.integrated && !load_options.offload_experts && has_routed_experts &&
+        plan.device_bytes() + device_plan.fixed_bytes() + device_plan.kv_pool > vram.device_free) {
+        load_options.offload_experts = true;
+        plan = models::nemochonk::plan_load(reader, load_options);
+        weights_bytes = plan.device_bytes();
+    }
+    const bool offload_experts = load_options.offload_experts && has_routed_experts;
+    if (offload_experts) {
+        program_options.use_cuda_graph = false;
+        const std::uint64_t frame_bytes =
+            models::nemochonk::execution::NemoChonkExpertCache::frame_bytes_for(plan.config());
+        vram_headroom_bytes =
+            options.vram_headroom_bytes.value_or(1024ULL << 20);
+        const std::uint64_t base_fixed_vram =
+            weights_bytes + device_plan.fixed_bytes() + device_plan.kv_pool + vram_headroom_bytes;
+        const std::uint64_t min_expert_bytes =
+            static_cast<std::uint64_t>(plan.config().text.moe.experts) * frame_bytes;
+        std::uint64_t prefix_reserve =
+            parse_discrete_prefix_cache_reserve_bytes(options.context_cache.enabled);
+        if (vram.device_free > base_fixed_vram + min_expert_bytes) {
+            prefix_reserve =
+                std::min(prefix_reserve, vram.device_free - base_fixed_vram - min_expert_bytes);
+        } else {
+            prefix_reserve = 0ULL;
+        }
+        program_options.prefix_cache_budget_bytes = static_cast<std::size_t>(prefix_reserve);
+        const std::uint64_t fixed_vram = base_fixed_vram + prefix_reserve;
+        if (vram.device_free > fixed_vram && frame_bytes > 0) {
+            const std::uint64_t cache_budget = vram.device_free - fixed_vram;
+            program_options.expert_cache_frames = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(cache_budget / frame_bytes, total_experts));
+            expert_cache_bytes =
+                static_cast<std::uint64_t>(program_options.expert_cache_frames) * frame_bytes;
+        }
+    }
     if (planned != nullptr) {
         plan_readings(*planned, device.props.name, vram, host, options);
         planned->architecture = std::string(models::architecture_name(models::Architecture::NemoChonk));
@@ -310,10 +374,24 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         planned->vram.bytes_per_page_group = device_plan.kv_bytes_per_token;
         planned->vram.page_group_tokens = 1U;
         const std::uint64_t required_headroom =
-            options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0ULL;
+            offload_experts ? vram_headroom_bytes
+                            : (options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0ULL);
         planned->vram.headroom_bytes = required_headroom;
         planned->vram.minimum_reservation_bytes = device_plan.fixed_bytes();
-        planned->vram.planned_bytes = weights_bytes + device_plan.fixed_bytes() + device_plan.kv_pool;
+        if (offload_experts) {
+            planned->vram.expert_cache_bytes = expert_cache_bytes;
+            planned->vram.expert_frames      = program_options.expert_cache_frames;
+            planned->ram.experts_bytes       = plan.pinned_bytes();
+            planned->ram.pinned_bytes        = plan.pinned_bytes();
+            planned->ram.tier                = EnginePlanExpertTier::Full;
+            planned->ram.planned_bytes       = plan.pinned_bytes();
+            planned->ram.left_bytes =
+                planned->ram.planned_bytes + planned->ram.ram_free_bytes <= planned->ram.available_bytes
+                    ? planned->ram.available_bytes - planned->ram.planned_bytes - planned->ram.ram_free_bytes
+                    : 0;
+        }
+        planned->vram.planned_bytes =
+            weights_bytes + device_plan.fixed_bytes() + device_plan.kv_pool + expert_cache_bytes;
         const std::uint64_t total_required =
             planned->vram.planned_bytes + os_reserve + required_headroom;
         planned->vram.left_bytes = total_required <= avail_bytes ? avail_bytes - total_required : 0;
@@ -325,8 +403,30 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
                             " MiB) + headroom (" + std::to_string(required_headroom >> 20) +
                             " MiB) exceed available memory (" +
                             std::to_string(avail_bytes >> 20) + " MiB)");
+        } else if (offload_experts &&
+                   program_options.expert_cache_frames < plan.config().text.moe.experts) {
+            plan_refuse(*planned, "NemoChonk: free device memory is too small for the minimum VRAM expert cache");
+        } else if (offload_experts &&
+                   planned->ram.planned_bytes + planned->ram.ram_free_bytes > planned->ram.available_bytes) {
+            plan_refuse(*planned, "NemoChonk: offloaded routed experts exceed available host RAM");
         }
         return {nullptr, LoadSummary{}, ModelMetadata{}, options};
+    }
+    if (offload_experts) {
+        const std::uint64_t required_vram =
+            weights_bytes + device_plan.fixed_bytes() + device_plan.kv_pool + expert_cache_bytes +
+            vram_headroom_bytes;
+        if (required_vram > vram.device_free) {
+            throw std::invalid_argument(
+                "NemoChonk: the model and the Program's fixed buffers exceed the free device memory");
+        }
+        if (program_options.expert_cache_frames < plan.config().text.moe.experts) {
+            throw std::invalid_argument(
+                "NemoChonk: free device memory is too small for the minimum VRAM expert cache");
+        }
+        if (plan.pinned_bytes() + options.ram_free_bytes > host.available_physical) {
+            throw std::invalid_argument("NemoChonk: offloaded routed experts exceed available host RAM");
+        }
     }
     auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer);
     auto instance = std::make_unique<NemoChonkInstance>(std::move(model), options);

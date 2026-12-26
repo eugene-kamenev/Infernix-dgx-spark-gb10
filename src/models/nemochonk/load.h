@@ -32,6 +32,7 @@ public:
     [[nodiscard]] const LoadOptions& options() const;
     [[nodiscard]] std::size_t parameter_count() const;
     [[nodiscard]] std::uint64_t device_bytes() const;
+    [[nodiscard]] std::uint64_t pinned_bytes() const;
     // The text frontend resources bound at plan time (the Tekken tokenizer built from the
     // artifact's tokenizer.json / tokenizer_config.json / generation_config.json).
     [[nodiscard]] const FrontendResources& resources() const;

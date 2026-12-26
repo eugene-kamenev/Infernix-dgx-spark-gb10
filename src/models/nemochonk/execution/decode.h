@@ -237,8 +237,10 @@ struct MtpStepGraph {
     void reset_segments() noexcept;
 };
 
+class NemoChonkExpertCache;
 void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                    SequenceState& state, DecodeGraph* graph = nullptr);
+                    SequenceState& state, DecodeGraph* graph = nullptr,
+                    NemoChonkExpertCache* expert_cache = nullptr);
 
 } // namespace infernix::models::nemochonk::execution

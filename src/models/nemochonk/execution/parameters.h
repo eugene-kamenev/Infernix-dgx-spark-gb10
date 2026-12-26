@@ -47,6 +47,17 @@ struct ExpertParameters {
     Weight w1, w2; // MXFP4 g32: [intermediate, latent], [latent, intermediate]
 };
 
+struct HostExpertView {
+    const void* w1_qdata        = nullptr;
+    const void* w1_scales       = nullptr;
+    const void* w2_qdata        = nullptr;
+    const void* w2_scales       = nullptr;
+    std::size_t w1_qdata_bytes  = 0;
+    std::size_t w1_scales_bytes = 0;
+    std::size_t w2_qdata_bytes  = 0;
+    std::size_t w2_scales_bytes = 0;
+};
+
 struct MoeParameters {
     Tensor gate;             // BF16 [hidden, experts] (storage [experts, hidden])
     Tensor router_biases;    // FP32 [experts]
@@ -56,6 +67,10 @@ struct MoeParameters {
     Tensor shortcut_norm;    // BF16 [hidden]
     Tensor shortcut_reader;  // BF16 [streams], invalid for the MTP layer
     std::vector<ExpertParameters> experts;
+    // True when routed experts are host-resident (HostPinned) and served via NemoChonkExpertCache.
+    bool offloaded               = false;
+    std::uint32_t moe_layer_idx  = 0;
+    std::vector<HostExpertView> host_experts;
     // I64 [experts * 4]: {w1 codes, w1 scales, w2 codes, w2 scales} device pointers per expert,
     // the one-token slot-dispatch expert GEMV's table.
     Tensor expert_table;
@@ -138,6 +153,8 @@ struct Parameters {
     std::optional<MtpParameters> mtp;
     std::optional<VisionParameters> vision;
     std::optional<DFlash2Parameters> dflash2;
+    std::uint32_t moe_layer_count = 0;
+    bool has_offloaded_experts    = false;
 
     explicit Parameters(const Model& model);
     ~Parameters();

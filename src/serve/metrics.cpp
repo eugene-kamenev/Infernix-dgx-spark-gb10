@@ -335,7 +335,7 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
     counter("response_failures_total", requests.response_failures, 0U,
             "Response rendering, storage or transport failures after generation settlement.");
     counter("chat_reasoning_missing_total", requests.reasoning_missing, 0U,
-            "Chat Completions assistant tool-call turns received without their reasoning.");
+            "OpenAI Chat Completions and Responses assistant tool-call turns received without their reasoning.");
     counter("chat_reasoning_restored_total", requests.reasoning_restored, 0U,
             "Of those, turns given back the reasoning this server generated (--restore-tool-reasoning).");
     const auto histogram = [&](std::string_view name, const Histogram& value,

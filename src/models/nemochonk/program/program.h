@@ -297,9 +297,12 @@ struct ProgramOptions {
     std::uint32_t ngram_draft_tokens   = 0;
     std::uint32_t ngram_min_match    = 12;
     bool context_cache_enabled       = true;
+    // 0 selects the environment / hardware-aware default budget.
+    std::size_t prefix_cache_budget_bytes = 0;
     bool enable_vision               = false;
     bool reproducible                = false;
     std::uint32_t vision_max_patches = 0;
+    std::uint32_t expert_cache_frames = 0;
     execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;
 };
@@ -394,7 +397,7 @@ public:
         return std::nullopt;
     }
     [[nodiscard]] std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
-    [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return std::nullopt; }
+    [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
     [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool = false) {

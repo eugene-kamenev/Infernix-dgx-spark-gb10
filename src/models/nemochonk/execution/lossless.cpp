@@ -1,4 +1,5 @@
 #include "models/nemochonk/execution/lossless.h"
+#include "models/nemochonk/execution/expert_cache.h"
 
 #include "core/device.h"
 #include "infernix/ops/embedding.h"
@@ -91,7 +92,7 @@ std::uint64_t lossless_workspace_bytes(const Config& config, std::uint32_t max_t
 void lossless_trunk_forward(const Parameters& p, const Tensor& token_ids, SequenceState* state,
                             const Tensor& final_hidden, DeviceArena& arena, cudaStream_t stream,
                             bool design_reference, PromptHiddenStatesSink* hidden_sink,
-                            std::int32_t sink_column) {
+                            std::int32_t sink_column, NemoChonkExpertCache* expert_cache) {
     const auto& c = p.config().text;
     const std::int32_t T = token_ids.ne[0];
     const std::int32_t H = static_cast<std::int32_t>(c.hidden_size);
@@ -309,7 +310,7 @@ void lossless_trunk_forward(const Parameters& p, const Tensor& token_ids, Sequen
                 run_lossless_linear(h1, lp.dense_w2.weight, update, arena, stream);
             } else {
                 const auto& m = lp.moe;
-                const std::int32_t E = static_cast<std::int32_t>(m.experts.size());
+                const std::int32_t E = static_cast<std::int32_t>(c.moe.experts);
                 const std::int32_t K_top = static_cast<std::int32_t>(c.moe.top_k);
                 const std::int32_t latent = static_cast<std::int32_t>(c.moe.latent);
                 const std::int32_t inter = static_cast<std::int32_t>(c.moe.intermediate);
@@ -322,6 +323,13 @@ void lossless_trunk_forward(const Parameters& p, const Tensor& token_ids, Sequen
                 Tensor r_wt = alloc_tensor(arena, DType::FP32, {K_top, T});
                 ops::lossless_sigmoid_router(r_logits, m.router_biases, r_idx, r_wt,
                                              K_top, c.moe.routed_scale, stream);
+                if (m.offloaded) {
+                    if (expert_cache == nullptr) {
+                        throw std::invalid_argument(
+                            "nemochonk lossless: offloaded experts require an expert cache");
+                    }
+                    expert_cache->prepare_layer_experts(m, r_idx, T, stream);
+                }
 
                 // Down projection to latent
                 Tensor routed_in = alloc_tensor(arena, DType::BF16, {latent, T});

@@ -1,0 +1,26 @@
+reasoning-effort = "high"
+reasoning-loop = "off"
+restore-tool-reasoning = true
+no-thinking-answer-room = true
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 1.0
+top-k = 0
+min-p = 0.005
+# One lane can hold the artifact's full 1,048,576-token window on a 32 GB RTX 5090.
+max-context = 262144
+max-concurrency = 1
+max-pending-requests = 7
+pending-timeout-ms = 120000
+# NemoChonk selects its FP8 KV path through PromptPv8; keep the generic KV option
+# explicit as well for frontends that consume kv-dtype directly.
+kv-dtype = "fp8"
+fast-path = ["prompt-pv8"]
+prefill-chunk = 16384
+default-max-tokens = 65536
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = "auto"
+vision = true
+model-id = "nemochonk-nano"
