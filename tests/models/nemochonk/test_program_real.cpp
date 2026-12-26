@@ -532,6 +532,90 @@ int main() {
                         lossless_c32.size());
         }
 
+        // 7. Exact-length prefix cache reuse: sampled reproducible bit-parity vs cold prefill
+        //    across plain decode (verifying lane.pos, RNG position, and endpoint snapshot save).
+        {
+            ProgramOptions exact_opts;
+            exact_opts.max_context                   = 128;
+            exact_opts.max_concurrency               = 1;
+            exact_opts.prefill_chunk                 = 128;
+            exact_opts.mtp_draft_tokens              = 2;
+            exact_opts.reproducible                  = true;
+            exact_opts.context_cache_enabled         = true;
+            exact_opts.fast_paths.free_cache_resume  = true;
+            Program exact_prog(parameters, device, exact_opts);
+
+            auto run_one = [&](bool expect_exact_hit, std::uint64_t seed) -> std::vector<TokenId> {
+                auto ro               = resolved_options(8, 1.0F, seed);
+                ro.allow_prefix_reuse = true;
+                RequestBasePlan base  = exact_prog.plan_request(clone_prompt(prepared), ro);
+                const auto srcs      = exact_prog.hybrid_sources(base, nullptr);
+                const std::uint32_t reused = srcs.front().reused_tokens;
+                if (expect_exact_hit && reused != prepared.token_ids().size()) {
+                    throw std::runtime_error("exact-length reuse: expected 100% cache hit, got " +
+                                             std::to_string(reused) + "/" +
+                                             std::to_string(prepared.token_ids().size()));
+                }
+                const auto bres = exact_prog.start_binding(base, runtime::LaneId{0}, srcs.front());
+                if (!bres.reserved) { throw std::runtime_error("exact-length reuse: bind failed"); }
+                const auto bound = exact_prog.poll_context({});
+                const SequenceHandle seq = *bound.sequence;
+                const std::vector<ExecutionUnit> units = {{seq, ExecutionUnitKind::Prefill, 0}};
+                std::optional<PendingBatch> cur;
+                std::uint32_t computed = 0;
+                for (;;) {
+                    (void)exact_prog.reserve_units(units);
+                    PrefillProgress step = exact_prog.advance_prefill(seq);
+                    computed += step.processed_prompt_tokens;
+                    if (step.complete) {
+                        cur.emplace(std::move(*step.pending));
+                        break;
+                    }
+                }
+                if (expect_exact_hit && computed != 0U) {
+                    throw std::runtime_error("exact-length reuse: expected 0 computed prompt tokens");
+                }
+                std::vector<TokenId> out;
+                out.push_back(cur->tokens()[0]);
+                runtime::CommitDecision dec0{.accepted_tokens = 1, .terminal = false};
+                (void)exact_prog.commit(std::move(*cur), std::span<const runtime::CommitDecision>(&dec0, 1));
+                while (out.size() < 8U) {
+                    const runtime::RoundBudget bud{static_cast<std::uint32_t>(8U - out.size())};
+                    PendingBatch batch = exact_prog.decode(
+                        std::span<const SequenceHandle>(&seq, 1),
+                        std::span<const runtime::RoundBudget>(&bud, 1));
+                    const std::uint32_t take =
+                        std::min<std::uint32_t>(static_cast<std::uint32_t>(batch.row_counts()[0]),
+                                                static_cast<std::uint32_t>(8U - out.size()));
+                    for (std::uint32_t j = 0; j < take; ++j) { out.push_back(batch.tokens()[j]); }
+                    runtime::CommitDecision dec{.accepted_tokens = take, .terminal = (out.size() >= 8U)};
+                    (void)exact_prog.commit(std::move(batch),
+                                            std::span<const runtime::CommitDecision>(&dec, 1));
+                }
+                (void)exact_prog.finish(seq);
+                return out;
+            };
+
+            const std::vector<TokenId> cold_toks  = run_one(/*expect_exact_hit=*/false, 12345ULL);
+            const std::vector<TokenId> exact_toks = run_one(/*expect_exact_hit=*/true, 12345ULL);
+            verify_tokens_match("exact-length prefix reuse reproducible sampled parity", cold_toks,
+                                exact_toks);
+            const std::uint64_t ep_before = exact_prog.hybrid_stats().endpoints_created;
+            if (ep_before < 1U) {
+                throw std::runtime_error("exact-length reuse: cold run did not create endpoint snapshot");
+            }
+            const std::vector<TokenId> diff_toks = run_one(/*expect_exact_hit=*/true, 99999ULL);
+            const std::uint64_t ep_after  = exact_prog.hybrid_stats().endpoints_created;
+            if (diff_toks != cold_toks && ep_after <= ep_before) {
+                throw std::runtime_error(
+                    "exact-length reuse: terminal commit did not save endpoint snapshot (lane.pos mismatch)");
+            }
+            std::printf("nemochonk program [exact-length reuse]: %zu sampled tokens identical, endpoints %llu->%llu (diff=%s) OK\n",
+                        exact_toks.size(), static_cast<unsigned long long>(ep_before),
+                        static_cast<unsigned long long>(ep_after),
+                        (diff_toks != cold_toks) ? "yes" : "no");
+        }
+
         std::printf("nemochonk program: PASS\n");
         return 0;
     } catch (const std::exception& error) {

@@ -341,6 +341,10 @@ struct MockAbortResult {
 };
 
 struct ScenarioBehavior {
+    // When nonzero, advance_prefill steps in chunks of this size instead of completing in 1 call.
+    std::uint32_t prefill_chunk = 0;
+    // Hook called on each prefill chunk of request tag (1-based chunk index).
+    std::function<void(std::string_view tag, std::uint32_t chunk_index)> on_prefill_chunk;
     // Returns token for prefill completion of request tag.
     std::function<TokenId(std::string_view tag)> on_prefill_token;
     // Hook called right before prefill completes (e.g. to submit sibling request into pending_).
@@ -383,12 +387,15 @@ public:
                                                    MockResumeState* = nullptr,
                                                    MockExecutionUnitKind = MockExecutionUnitKind::Decode,
                                                    std::uint32_t = 1) {
-        LaneState& slot   = lanes_.at(lane.value);
-        slot.active       = true;
-        slot.tag          = base.mode_tag;
-        slot.epoch        = next_epoch_++;
-        slot.decode_round = 0;
-        pending_ctx_seq_  = MockSequenceHandle{.lane = lane.value, .epoch = slot.epoch};
+        LaneState& slot     = lanes_.at(lane.value);
+        slot.active         = true;
+        slot.tag            = base.mode_tag;
+        slot.epoch          = next_epoch_++;
+        slot.decode_round   = 0;
+        slot.prompt_tokens  = base.plan_summary.prompt_tokens;
+        slot.prefill_cursor = 0;
+        slot.prefill_chunks = 0;
+        pending_ctx_seq_    = MockSequenceHandle{.lane = lane.value, .epoch = slot.epoch};
         return BindingReservation{};
     }
 
@@ -430,7 +437,21 @@ public:
     [[nodiscard]] MockPrefillProgress advance_prefill(MockSequenceHandle sequence,
                                                       runtime::ExecutionTiming* = nullptr,
                                                       runtime::TokenMaskProvider* = nullptr) {
-        const std::string tag = lanes_.at(sequence.lane).tag;
+        LaneState& slot       = lanes_.at(sequence.lane);
+        const std::string tag = slot.tag;
+        ++slot.prefill_chunks;
+        if (behavior_.on_prefill_chunk) { behavior_.on_prefill_chunk(tag, slot.prefill_chunks); }
+        const std::uint32_t total = slot.prompt_tokens > 0 ? slot.prompt_tokens : 4U;
+        if (behavior_.prefill_chunk > 0U && slot.prefill_cursor + behavior_.prefill_chunk < total) {
+            slot.prefill_cursor += behavior_.prefill_chunk;
+            MockPrefillProgress progress;
+            progress.summary                 = runtime::BeginSummary{.prompt_tokens = total};
+            progress.processed_prompt_tokens = behavior_.prefill_chunk;
+            progress.complete                = false;
+            return progress;
+        }
+        const std::uint32_t remaining = total > slot.prefill_cursor ? total - slot.prefill_cursor : 0U;
+        slot.prefill_cursor           = total;
         if (behavior_.on_before_prefill_complete) { behavior_.on_before_prefill_complete(tag); }
         const TokenId first_tok =
             behavior_.on_prefill_token ? behavior_.on_prefill_token(tag) : MockOutputSession::kTokenA;
@@ -439,8 +460,8 @@ public:
         pending.count         = 1;
         pending.token_storage = {first_tok};
         MockPrefillProgress progress;
-        progress.summary                 = runtime::BeginSummary{.prompt_tokens = 4};
-        progress.processed_prompt_tokens = 4;
+        progress.summary                 = runtime::BeginSummary{.prompt_tokens = total};
+        progress.processed_prompt_tokens = remaining;
         progress.complete                = true;
         progress.pending                 = std::move(pending);
         return progress;
@@ -526,10 +547,13 @@ public:
 
 private:
     struct LaneState {
-        bool active                 = false;
+        bool active                  = false;
         std::string tag;
-        std::uint64_t epoch         = 0;
-        std::uint32_t decode_round  = 0;
+        std::uint64_t epoch          = 0;
+        std::uint32_t decode_round   = 0;
+        std::uint32_t prompt_tokens  = 4;
+        std::uint32_t prefill_cursor = 0;
+        std::uint32_t prefill_chunks = 0;
     };
 
     ScenarioBehavior behavior_;
@@ -821,6 +845,133 @@ int test_deferred_first_output_error_preserves_sibling(DeviceContext& device) {
     return failures;
 }
 
+int test_decode_share_zero_defers_decode_across_multichunk_prefill(DeviceContext& device) {
+    int failures = 0;
+    TestCore* core_ptr = nullptr;
+    std::optional<TestCore::Submission> sibling_sub;
+    std::atomic<bool> sibling_submitted{false};
+    std::atomic<std::uint32_t> sibling_chunks_done{0};
+    std::atomic<std::uint32_t> sibling_chunks_at_first_decode{0};
+    std::atomic<bool> saw_first_decode{false};
+
+    ScenarioBehavior behavior;
+    behavior.prefill_chunk = 64U;
+    behavior.on_prefill_chunk = [&](std::string_view tag, std::uint32_t chunk_index) {
+        if (tag == "long_a" && chunk_index == 1U && !sibling_submitted.exchange(true)) {
+            MockPreparedPrompt p;
+            p.mode_tag = "long_b";
+            p.tokens.assign(192U, 7);
+            PromptSummary sum{.prompt_tokens = 192U};
+            sibling_sub.emplace(core_ptr->submit(std::move(p), sum, 0.0, make_options(),
+                                                 OutputConsumerMode::Aggregate, {}, {}));
+        }
+        if (tag == "long_b") { sibling_chunks_done.store(chunk_index, std::memory_order_release); }
+    };
+    behavior.on_prefill_token = [](std::string_view) { return MockOutputSession::kTokenA; };
+    behavior.on_decode_token  = [&](std::string_view, std::uint32_t round) {
+        if (!saw_first_decode.exchange(true, std::memory_order_acq_rel)) {
+            sibling_chunks_at_first_decode.store(sibling_chunks_done.load(std::memory_order_acquire),
+                                                 std::memory_order_release);
+        }
+        return round == 1U ? MockOutputSession::kTokenB : MockOutputSession::kStopGood;
+    };
+
+    MockInstance instance;
+    instance.program = std::make_unique<MockProgram>(std::move(behavior));
+    EngineOptions opts;
+    opts.max_context     = 512;
+    opts.max_concurrency = 2;
+    opts.prefill_chunk   = 64;
+    opts.decode_share    = 0.0;
+    TestCore core(instance, device, opts);
+    core_ptr = &core;
+
+    MockPreparedPrompt p_a;
+    p_a.mode_tag = "long_a";
+    p_a.tokens.assign(192U, 5);
+    auto sub_a = core.submit(std::move(p_a), PromptSummary{.prompt_tokens = 192U}, 0.0,
+                             make_options(), OutputConsumerMode::Aggregate, {}, {});
+    GenerationResult res_a = sub_a.wait(nullptr, CancellationView{});
+    RunOutcome sibling_out;
+    if (sibling_sub) {
+        GenerationResult res_b = sibling_sub->wait(nullptr, CancellationView{});
+        sibling_out.succeeded  = true;
+        sibling_out.text       = std::move(res_b.content);
+    }
+
+    failures += check(res_a.content == "abok", "first multi-chunk sibling did not complete cleanly");
+    failures += check(sibling_out.succeeded && sibling_out.text == "abok",
+                      "second multi-chunk sibling did not complete cleanly");
+    failures += check(sibling_chunks_at_first_decode.load(std::memory_order_acquire) == 3U,
+                      "decode_share=0 leaked a decode round before sibling multi-chunk prefill completed");
+    failures += check(instance.program->max_decode_batch_seen() >= 2,
+                      "decode_share=0 did not batch simultaneous multi-chunk siblings into decode together");
+    return failures;
+}
+
+int test_decode_share_positive_interleaves_decode_during_multichunk_prefill(DeviceContext& device) {
+    int failures = 0;
+    TestCore* core_ptr = nullptr;
+    std::optional<TestCore::Submission> long_sub;
+    std::atomic<bool> long_submitted{false};
+    std::atomic<std::uint32_t> long_chunks_done{0};
+    std::atomic<std::uint32_t> long_chunks_at_short_decode1{999};
+
+    ScenarioBehavior behavior;
+    behavior.prefill_chunk = 64U;
+    behavior.on_prefill_chunk = [&](std::string_view tag, std::uint32_t chunk_index) {
+        if (tag == "long") { long_chunks_done.store(chunk_index, std::memory_order_release); }
+    };
+    behavior.on_before_prefill_complete = [&](std::string_view tag) {
+        if (tag == "short" && !long_submitted.exchange(true)) {
+            MockPreparedPrompt p;
+            p.mode_tag = "long";
+            p.tokens.assign(192U, 7);
+            PromptSummary sum{.prompt_tokens = 192U};
+            long_sub.emplace(core_ptr->submit(std::move(p), sum, 0.0, make_options(),
+                                              OutputConsumerMode::Aggregate, {}, {}));
+        }
+    };
+    behavior.on_prefill_token = [](std::string_view) { return MockOutputSession::kTokenA; };
+    behavior.on_decode_token  = [&](std::string_view tag, std::uint32_t round) {
+        if (tag == "short") {
+            if (round == 1U) {
+                long_chunks_at_short_decode1.store(long_chunks_done.load(std::memory_order_acquire),
+                                                   std::memory_order_release);
+                return MockOutputSession::kTokenB;
+            }
+            return MockOutputSession::kStopGood;
+        }
+        return MockOutputSession::kStopGood;
+    };
+
+    MockInstance instance;
+    instance.program = std::make_unique<MockProgram>(std::move(behavior));
+    EngineOptions opts;
+    opts.max_context     = 512;
+    opts.max_concurrency = 2;
+    opts.prefill_chunk   = 64;
+    opts.decode_share    = 0.5;
+    TestCore core(instance, device, opts);
+    core_ptr = &core;
+
+    const RunOutcome short_out = run_request(core, "short");
+    RunOutcome long_out;
+    if (long_sub) {
+        GenerationResult res = long_sub->wait(nullptr, CancellationView{});
+        long_out.succeeded   = true;
+        long_out.text        = std::move(res.content);
+    }
+
+    failures += check(short_out.succeeded && short_out.text == "abok",
+                      "short sibling did not complete cleanly");
+    failures += check(long_out.succeeded && long_out.text == "aok",
+                      "multi-chunk long sibling did not complete cleanly");
+    failures += check(long_chunks_at_short_decode1.load(std::memory_order_acquire) < 3U,
+                      "decode_share>0 starved sibling decode until all prefill chunks finished");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -834,6 +985,8 @@ int main() {
     failures += test_terminal_commit_error_preserves_sibling(device);
     failures += test_non_terminal_commit_error_preserves_sibling(device);
     failures += test_deferred_first_output_error_preserves_sibling(device);
+    failures += test_decode_share_zero_defers_decode_across_multichunk_prefill(device);
+    failures += test_decode_share_positive_interleaves_decode_during_multichunk_prefill(device);
     if (failures == 0) { std::cout << "engine output error containment tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

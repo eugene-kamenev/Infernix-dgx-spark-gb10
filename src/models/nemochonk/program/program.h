@@ -45,6 +45,7 @@ struct ResumeStateImpl;
 }  // namespace detail
 
 inline constexpr std::size_t kMaximumConcurrency = 8;
+inline constexpr std::size_t kMaxPrefixEntries   = 128;
 
 struct PhysicalUsageSnapshot {
     runtime::ContextResourceUsage occupied;
@@ -285,6 +286,7 @@ struct ProgramOptions {
     // Retained for the Engine's option surface: the Mistral forward prefills the whole prompt in
     // one call (the workspace follows max_context, like DeepSeek-V4.1's).
     std::uint32_t prefill_chunk = 256;
+    double decode_share         = 0.0;
     bool use_cuda_graph         = false;
     std::uint32_t mtp_draft_tokens     = 0;
     bool mtp_draft_tokens_auto         = false;

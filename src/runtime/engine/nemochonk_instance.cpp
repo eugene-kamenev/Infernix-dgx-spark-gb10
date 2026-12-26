@@ -126,10 +126,12 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }
     // Serving consumers (metrics.cpp, request_log.cpp, operational_log.cpp) read both fields
     // unconditionally. NemoChonk keeps its block-paged prefix snapshots in device memory (up to
-    // kMaxPrefixEntries = 48 snapshots, 0 host RAM).
+    // kMaxPrefixEntries snapshots, 0 host RAM).
     options.context_cache.host_capacity_bytes = 0U;
     options.context_cache.hybrid.device_snapshot_slots =
-        options.context_cache.enabled ? 48U : 0U;
+        options.context_cache.enabled
+            ? static_cast<std::uint32_t>(models::nemochonk::kMaxPrefixEntries)
+            : 0U;
     return options;
 }
 
@@ -150,7 +152,9 @@ NemoChonkInstance::NemoChonkInstance(std::unique_ptr<models::nemochonk::Model> s
                                   ? std::min(options.vision_max_merged_tokens, native_max)
                                   : native_max;
                    }(),
-                   .grammar_cache_bytes = options.grammar_cache_bytes}),
+                   .grammar_cache_bytes      = options.grammar_cache_bytes,
+                   .media_cache_bytes        = options.media_cache_bytes,
+                   .media_preprocess_threads = options.media_preprocess_threads}),
       capacity(options.max_context) {}
 
 NemoChonkInstance::~NemoChonkInstance() = default;
@@ -203,6 +207,7 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     program_options.design_reference = options.lossless && options.reference;
     program_options.bf16_logits      = (options.logits_dtype == LogitsDtype::BF16);
     program_options.prefill_chunk    = options.prefill_chunk;
+    program_options.decode_share     = options.decode_share;
     program_options.use_cuda_graph   = options.use_cuda_graph;
     if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
         plan.config().dflash2.has_value()) {
@@ -435,10 +440,11 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     program_options.fast_paths = fast.forward();
     instance->program = std::make_unique<models::nemochonk::Program>(instance->parameters, device, program_options);
     const auto& final_plan = instance->program->device_plan();
+    const auto phys_cap    = instance->program->physical_usage().capacity;
     KvCapacityResolution& resolution = instance->kv_capacity_resolution;
     resolution.mode = options.kv_capacity.mode;
-    resolution.main_page_groups = 1;
-    resolution.maximum_main_page_groups = 1;
+    resolution.main_page_groups = std::max<std::uint32_t>(1U, phys_cap.main_kv_pages);
+    resolution.maximum_main_page_groups = resolution.main_page_groups;
     resolution.resolved_tokens = final_plan.kv_tokens;
     resolution.minimum_runtime_reservation_bytes = final_plan.fixed_bytes();
     resolution.runtime_reservation_bytes = final_plan.fixed_bytes() + final_plan.kv_pool;

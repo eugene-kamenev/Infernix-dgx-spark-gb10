@@ -381,8 +381,14 @@ private:
                 const OwnedMedia& media = *media_parts_[*chunk.image_index];
                 const std::uint32_t first = static_cast<std::uint32_t>(out_.ids.size());
                 if (options_.inspect_media_only) {
-                    const PixtralImageGrid grid = inspect_pixtral_image_grid(
-                        media, *options_.vision, options_.vision_max_merged_tokens, options_.checkpoint);
+                    const PixtralImageGrid grid =
+                        options_.media_cache != nullptr
+                            ? options_.media_cache->inspect_or_get_grid(
+                                  media, *options_.vision, options_.vision_max_merged_tokens,
+                                  options_.checkpoint)
+                            : inspect_pixtral_image_grid(media, *options_.vision,
+                                                         options_.vision_max_merged_tokens,
+                                                         options_.checkpoint);
                     const int hm = grid.patch_height / grid.merge_size;
                     const int wm = grid.patch_width / grid.merge_size;
                     for (int r = 0; r < hm; ++r) {
@@ -390,8 +396,25 @@ private:
                         control(r + 1 < hm ? resources_.controls.image_break : resources_.controls.image_end);
                     }
                 } else {
-                    PreparedVisionImage img = process_pixtral_image(
-                        media, *options_.vision, options_.vision_max_merged_tokens, options_.checkpoint);
+                    bool hit                = false;
+                    PreparedVisionImage img = options_.media_cache != nullptr
+                                                  ? options_.media_cache->process_or_get(
+                                                        media, *options_.vision,
+                                                        options_.vision_max_merged_tokens,
+                                                        options_.checkpoint, &hit)
+                                                  : process_pixtral_image(
+                                                        media, *options_.vision,
+                                                        options_.vision_max_merged_tokens,
+                                                        options_.checkpoint);
+                    const std::size_t patch_bytes =
+                        img.patches ? img.patches->size() * sizeof(std::uint16_t) : 0U;
+                    if (hit) {
+                        ++out_.media_cache_hits;
+                        out_.reused_patch_bytes += patch_bytes;
+                    } else {
+                        if (options_.media_cache != nullptr) { ++out_.media_cache_misses; }
+                        out_.built_patch_bytes += patch_bytes;
+                    }
                     img.first_token = first;
                     const int hm    = img.merged_height();
                     const int wm    = img.merged_width();

@@ -262,20 +262,27 @@ __device__ __forceinline__ bool sampling_adjusts(const SamplingConfig& c) {
            (c.dry != nullptr && (c.dry_multi_column != 0 || c.dry[0] > 0));
 }
 
-__device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const SamplingConfig& c,
-                                                         const std::int32_t* overlay = nullptr,
-                                                         int overlay_len             = 0,
-                                                         int dry_column              = -1) {
+__device__ __forceinline__ bool sampling_token_masked(int v, const SamplingConfig& c,
+                                                      const std::int32_t* overlay = nullptr,
+                                                      int overlay_len             = 0) {
     if (c.mask.words && !(c.mask.words[overlay_len * c.mask.stride + (v >> 5)] & (1u << (v & 31)))) {
-        return -CUDART_INF_F;
+        return true;
     }
-    if (sampling_token_forbidden(v, c, overlay, overlay_len)) { return -CUDART_INF_F; }
+    if (sampling_token_forbidden(v, c, overlay, overlay_len)) { return true; }
     if (c.reasoning_close >= 0 &&
         (v == c.reasoning_ends[0] || v == c.reasoning_ends[1] || v == c.reasoning_withheld)) {
         bool closed = false;
         for (int j = 0; j < overlay_len; ++j) { closed = closed || overlay[j] == c.reasoning_close; }
-        if (!closed) { return -CUDART_INF_F; }
+        if (!closed) { return true; }
     }
+    return false;
+}
+
+__device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const SamplingConfig& c,
+                                                         const std::int32_t* overlay = nullptr,
+                                                         int overlay_len             = 0,
+                                                         int dry_column              = -1) {
+    if (sampling_token_masked(v, c, overlay, overlay_len)) { return -CUDART_INF_F; }
     float x = raw;
     if (c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f) {
         int cnt = c.token_counts != nullptr ? c.token_counts[v] : 0;
@@ -355,13 +362,13 @@ __device__ __forceinline__ int sampling_report_nonfinite(const SamplingConfig& c
 
 __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, float* cand_val,
                                                   int* cand_idx, float* prob, int* n_support,
-                                                  int n) {
+                                                  int n, bool report_nonfinite = true) {
     const int tid = threadIdx.x;
     if (tid == 0) {
         while (n > 0 && !isfinite(cand_val[n - 1])) { --n; }
         if (n == 0 || !isfinite(cand_val[0])) {
             // No finite support: a one-token support at token 0 keeps every pick in range.
-            cand_idx[0] = sampling_report_nonfinite(cfg);
+            cand_idx[0] = report_nonfinite ? sampling_report_nonfinite(cfg) : 0;
             prob[0]     = 1.0f;
             *n_support  = 1;
         } else {
@@ -613,6 +620,40 @@ __device__ inline void sampling_sort_keys64_desc(unsigned long long* keys) {
     }
 }
 
+// 64-thread CTA helper: separates genuine non-finite logits (`nonfinite`) from masked/banned
+// candidates whose raw logit >= best_legal (`compact_masked_top`), which means omitted tokens
+// outside the unmasked margin-8 compact window could belong inside the masked distribution.
+// Uses 2 slots of scratch (`warp_keys[2]`). Returns true iff `compact_masked_top` was triggered
+// without any non-finite logit.
+__device__ inline bool sampling_compact_check_masked_and_nonfinite(
+    const SamplingConfig& cfg, std::int32_t n, bool valid, float raw, bool masked, int id,
+    float best_legal, unsigned long long* warp_keys) {
+    const int tid                   = static_cast<int>(threadIdx.x);
+    const unsigned long long nf_key = (valid && !isfinite(raw)) ? 1ull : 0ull;
+    const unsigned long long any_nf = sampling_compact_max_key(nf_key, warp_keys);
+    __syncthreads();
+    const bool has_nonfinite = (n <= 0) || (any_nf != 0ull);
+    if (cfg.compact_masked_top == nullptr) {
+        if (tid == 0 && has_nonfinite) { (void)sampling_report_nonfinite(cfg); }
+        return false;
+    }
+    const unsigned long long banned_key =
+        (valid && isfinite(raw) && masked) ? sampling_sort_key(raw, id) : 0ull;
+    const unsigned long long max_banned_key = sampling_compact_max_key(banned_key, warp_keys);
+    __syncthreads();
+    const bool masked_top =
+        !has_nonfinite && (max_banned_key != 0ull) &&
+        (!isfinite(best_legal) || sampling_key_float(max_banned_key) >= best_legal);
+    if (tid == 0) {
+        if (has_nonfinite) {
+            (void)sampling_report_nonfinite(cfg);
+        } else if (masked_top) {
+            *cfg.compact_masked_top = 1;
+        }
+    }
+    return masked_top;
+}
+
 // 64-thread CTA helper: loads n <= 64 compact candidates, applies adjusted logits + overlay,
 // sorts descending via score_id_order_key, and normalizes top-k / min-p / top-p support.
 __device__ inline void sampling_compact_build_support(
@@ -621,12 +662,19 @@ __device__ inline void sampling_compact_build_support(
     float* cand_val, int* cand_idx, float* prob, int* n_support,
     const std::int32_t* overlay = nullptr, int overlay_len = 0, int dry_column = -1) {
     const int tid          = static_cast<int>(threadIdx.x);
+    bool valid             = false;
+    bool masked            = false;
+    int id                 = -1;
+    float raw              = 0.0f;
     unsigned long long key = 0ull;
     if (tid < n) {
-        const int id = compact_ids[tid];
+        id = compact_ids[tid];
         if (id >= 0 && id < token_domain) {
-            const float x =
-                sampling_adjusted_logit(compact_logits[tid], id, cfg, overlay, overlay_len, dry_column);
+            valid         = true;
+            raw           = compact_logits[tid];
+            masked        = sampling_token_masked(id, cfg, overlay, overlay_len);
+            const float x = masked ? -CUDART_INF_F
+                                   : sampling_adjusted_logit(raw, id, cfg, overlay, overlay_len, dry_column);
             key           = sampling_sort_key(x, id);
         }
     }
@@ -639,7 +687,10 @@ __device__ inline void sampling_compact_build_support(
         cand_idx[tid]              = sampling_key_index(k);
     }
     __syncthreads();
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, k_cap);
+    const float best_legal = (k_cap > 0) ? cand_val[0] : -CUDART_INF_F;
+    const bool masked_top  = sampling_compact_check_masked_and_nonfinite(
+        cfg, n, valid, raw, masked, id, best_legal, sort_keys);
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, k_cap, !masked_top);
 }
 
 } // namespace infernix::ops

@@ -61,7 +61,7 @@ int main() {
         check(!sel.selected(FastPath::Bf16GdnState), "default does not select Bf16GdnState");
         check(sel.selected(FastPath::PromptPv8), "default selects PromptPv8 on fp8-kv/indexer config");
         check(sel.selected(FastPath::QsaBlk8Pool), "default selects QsaBlk8Pool");
-        check(!sel.selected(FastPath::QsaHier64_16), "QsaHier64_16 opt-in pending qualification");
+        check(sel.selected(FastPath::QsaHier64_16), "default selects QsaHier64_16");
         check(sel.selected(FastPath::GdnConvFused), "default selects GdnConvFused");
         check(sel.selected(FastPath::QsaPrepareFused), "default selects QsaPrepareFused");
         check(sel.selected(FastPath::HcI8Residual), "default selects HcI8Residual");
@@ -74,7 +74,7 @@ int main() {
         check(ops::has_route(fwd.prefill_routes, ops::LinearRoutes::Nvfp4A4Pair), "prefill Nvfp4A4Pair");
         check(fwd.router_mma && fwd.screened_lm_head && fwd.expert_a4_prefill &&
                   fwd.batched_decode && fwd.fp16_gdn_state && !fwd.bf16_gdn_state &&
-                  fwd.fp8_kv_cache && fwd.fp8_indexer && fwd.qsa_blk8_pool && !fwd.qsa_hier64_16 &&
+                  fwd.fp8_kv_cache && fwd.fp8_indexer && fwd.qsa_blk8_pool && fwd.qsa_hier64_16 &&
                   fwd.gdn_conv_fused && fwd.qsa_prepare_fused && fwd.hc_i8_residual &&
                   fwd.batch_split_attention && fwd.idle_wide_prefill &&
                   fwd.free_cache_resume && fwd.preemption,
@@ -108,7 +108,8 @@ int main() {
                      "Fp16GdnState + Bf16GdnState conflict");
     }
 
-    // 2c. MTP generation selects SampledMtpDrafts, BlockVerification, AdaptiveMtp (on draft_tokens_auto).
+    // 2c. MTP generation selects SampledMtpDrafts, BlockVerification, AdaptiveMtp (on draft_tokens_auto),
+    //     and MtpRows (when max_concurrency > 1).
     {
         EngineOptions opts;
         opts.fast_paths                    = true;
@@ -120,18 +121,20 @@ int main() {
         check(sel.selected(FastPath::BlockVerification), "MTP selects BlockVerification");
         check(!sel.selected(FastPath::UniverTrees), "MTP does not select UniverTrees");
         check(sel.selected(FastPath::AdaptiveMtp), "MTP auto selects AdaptiveMtp");
-        check(!sel.selected(FastPath::MtpRows), "MTP c=4 keeps MtpRows opt-in");
+        check(sel.selected(FastPath::MtpRows), "MTP c>1 selects MtpRows");
         const auto fwd = sel.forward();
-        check(fwd.sampled_mtp_drafts && fwd.block_verification && fwd.adaptive_mtp && !fwd.mtp_rows,
+        check(fwd.sampled_mtp_drafts && fwd.block_verification && fwd.adaptive_mtp && fwd.mtp_rows,
               "MTP forward speculative flags set");
     }
     {
         EngineOptions opts;
         opts.fast_paths                    = true;
+        opts.max_concurrency               = 1;
         opts.speculative.backend           = SpeculativeBackend::Mtp;
         opts.speculative.draft_tokens_auto = false;
         const auto sel                     = select_fast_paths(nvfp4_screen, opts);
         check(!sel.selected(FastPath::AdaptiveMtp), "fixed draft_tokens omits AdaptiveMtp");
+        check(!sel.selected(FastPath::MtpRows), "c=1 omits MtpRows");
     }
     {
         EngineOptions opts;

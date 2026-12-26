@@ -2934,6 +2934,288 @@ int compact_sample_and_accept_suite() {
         }
     }
 
+    // 1b. ops::sample_compact compact_masked_top vs nonfinite separation:
+    //   row 0: unmasked top-1 allowed (logit 20.0 legal, 19.0 banned) -> masked_top=0, nonfinite=0
+    //   row 1: high-logit banned token (20.0 banned, 12.5/11.5 legal) -> masked_top=1, nonfinite=0
+    //   row 2: all compact candidates banned                          -> masked_top=1, nonfinite=0
+    //   row 3: true NaN in compact logits                             -> masked_top=0, nonfinite=1
+    for (const float temp : {0.0F, 1.0F}) {
+        constexpr int B      = 4;
+        const int domain     = kSmallDom;
+        const int mask_words = (domain + 31) / 32;
+        std::vector<std::uint32_t> masks(static_cast<std::size_t>(B) * mask_words, 0xFFFFFFFFU);
+        auto ban_tok = [&](int row, int tok) {
+            masks[static_cast<std::size_t>(row) * mask_words + static_cast<std::size_t>(tok >> 5)] &=
+                ~(1U << (tok & 31));
+        };
+        ban_tok(0, 1); // row 0: lower-logit token 1 banned, top-1 token 0 legal
+        ban_tok(1, 0); // row 1: top-1 token 0 (20.0) banned, tokens 1/2 (12.5/11.5) legal
+        ban_tok(2, 0);
+        ban_tok(2, 1);
+        ban_tok(2, 2); // row 2: every compact candidate banned
+
+        std::vector<std::int32_t> c_ids(static_cast<std::size_t>(cap) * B, 0);
+        std::vector<float> c_logits(static_cast<std::size_t>(cap) * B, neg_inf);
+        std::vector<std::int32_t> c_cnt(B, 3);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        // row 0
+        c_ids[0 * cap + 0] = 0; c_logits[0 * cap + 0] = 20.0F;
+        c_ids[0 * cap + 1] = 1; c_logits[0 * cap + 1] = 19.0F;
+        c_ids[0 * cap + 2] = 2; c_logits[0 * cap + 2] = 18.0F;
+        // row 1
+        c_ids[1 * cap + 0] = 0; c_logits[1 * cap + 0] = 20.0F;
+        c_ids[1 * cap + 1] = 1; c_logits[1 * cap + 1] = 12.5F;
+        c_ids[1 * cap + 2] = 2; c_logits[1 * cap + 2] = 11.5F;
+        // row 2
+        c_ids[2 * cap + 0] = 0; c_logits[2 * cap + 0] = 20.0F;
+        c_ids[2 * cap + 1] = 1; c_logits[2 * cap + 1] = 19.0F;
+        c_ids[2 * cap + 2] = 2; c_logits[2 * cap + 2] = 18.0F;
+        // row 3
+        c_ids[3 * cap + 0] = 0; c_logits[3 * cap + 0] = qnan;
+        c_ids[3 * cap + 1] = 1; c_logits[3 * cap + 1] = 10.0F;
+        c_ids[3 * cap + 2] = 2; c_logits[3 * cap + 2] = 9.0F;
+
+        DeviceBuffer d_masks = to_device(masks);
+        DeviceBuffer d_cid   = to_device(c_ids);
+        DeviceBuffer d_clog  = to_device(c_logits);
+        DeviceBuffer d_ccnt  = to_device(c_cnt);
+        DeviceBuffer d_pos   = to_device(std::vector<std::int32_t>{10, 11, 12, 13});
+        GuardedDeviceBuffer d_nf(B * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_mt(B * sizeof(std::int32_t));
+        d_nf.fill(0);
+        d_mt.fill(0);
+        GuardedDeviceBuffer d_out(B * sizeof(std::int32_t));
+        d_out.fill(0xaa);
+
+        std::vector<ops::SamplingConfig> cfgs(B);
+        for (int b = 0; b < B; ++b) {
+            cfgs[b].temperature        = temp;
+            cfgs[b].top_k              = 20;
+            cfgs[b].top_p              = 1.0F;
+            cfgs[b].min_p              = 0.005F;
+            cfgs[b].seed               = 1234ULL + static_cast<unsigned long long>(b);
+            cfgs[b].mask               = ops::SamplingMask{
+                static_cast<const std::uint32_t*>(d_masks.p) + static_cast<std::size_t>(b) * mask_words,
+                mask_words};
+            cfgs[b].nonfinite          = static_cast<std::int32_t*>(d_nf.data()) + b;
+            cfgs[b].compact_masked_top = static_cast<std::int32_t*>(d_mt.data()) + b;
+        }
+        DeviceBuffer d_cfgs = to_device(cfgs);
+        Tensor t_out(d_out.data(), DType::I32, {B});
+        ops::sample_compact(Tensor(d_cid.p, DType::I32, {cap, B}),
+                            Tensor(d_clog.p, DType::FP32, {cap, B}),
+                            Tensor(d_ccnt.p, DType::I32, {B}), t_out, domain,
+                            static_cast<const ops::SamplingConfig*>(d_cfgs.p),
+                            Tensor(d_pos.p, DType::I32, {B}), ops::kSamplePurposeDecode,
+                            context.stream);
+        context.synchronize();
+
+        const std::vector<std::int32_t> expected_mt{0, 1, 1, 0};
+        const std::vector<std::int32_t> expected_nf{0, 0, 0, 1};
+        const std::string tag = std::string("sample_compact masked_top temp=") + (temp > 0.0F ? "1" : "0");
+        failures += verify_exact((tag + " masked_top").c_str(), read<std::int32_t>(d_mt, B), expected_mt);
+        failures += verify_exact((tag + " nonfinite").c_str(), read<std::int32_t>(d_nf, B), expected_nf);
+        failures += d_out.verify_guards((tag + " guards").c_str());
+    }
+
+    // 1c. ops::speculative_accept_compact_drafts multi-column compact_masked_top & B=2 per-row
+    //     nonfinite isolation (greedy, token-wise sampled, and block_verification):
+    //   row 0: col 0 open (draft 0 = tok 0 accepted), col 1 (overlay_len=1) bans top-1 tok 0
+    //          (logit 20.0) while legal toks 1/2 sit at 12.5/11.5 -> masked_top[0]=1, nonfinite[0]=0.
+    //   row 1: col 0 open (draft 0 = tok 0 accepted), col 1 has true NaN -> masked_top[1]=0,
+    //          nonfinite[1]=1, and row 0's nonfinite[0] stays 0.
+    for (const int mode : {0, 1, 2}) { // 0=greedy, 1=sampled token-wise, 2=sampled block_verification
+        constexpr int B      = 2;
+        constexpr int K      = 2;
+        constexpr int cols   = K + 1;
+        const int domain     = kSmallDom;
+        const int mask_words = (domain + 31) / 32;
+        const float temp     = (mode == 0) ? 0.0F : 1.0F;
+        const bool block_v   = (mode == 2);
+        const float qnan     = std::numeric_limits<float>::quiet_NaN();
+
+        std::vector<std::uint32_t> masks(static_cast<std::size_t>(B) * cols * mask_words, 0xFFFFFFFFU);
+        // Row 0, column 1: ban token 0 (the unmasked top-1 candidate).
+        masks[static_cast<std::size_t>(0 * cols + 1) * mask_words + 0] &= ~(1U << 0);
+
+        std::vector<std::int32_t> c_ids(static_cast<std::size_t>(cap) * cols * B, 0);
+        std::vector<float> c_logits(static_cast<std::size_t>(cap) * cols * B, neg_inf);
+        std::vector<std::int32_t> c_counts(static_cast<std::size_t>(cols) * B, 3);
+        for (int b = 0; b < B; ++b) {
+            for (int c = 0; c < cols; ++c) {
+                const std::size_t off = static_cast<std::size_t>(b * cols + c) * cap;
+                c_ids[off + 0] = 0; c_logits[off + 0] = 20.0F;
+                c_ids[off + 1] = 1; c_logits[off + 1] = 12.5F;
+                c_ids[off + 2] = 2; c_logits[off + 2] = 11.5F;
+            }
+        }
+        // Row 1, column 1: genuine NaN logit.
+        c_logits[static_cast<std::size_t>(1 * cols + 1) * cap + 0] = qnan;
+
+        std::vector<std::int32_t> drafts(static_cast<std::size_t>(K) * B, 0);
+        std::vector<std::int32_t> extents(B, K);
+        std::vector<std::int32_t> lengths{100, 120};
+        std::vector<std::int32_t> anchors{5, 6};
+        std::vector<std::int32_t> cand_ids(static_cast<std::size_t>(ops::kSparseSpeculativeCandidates) * K * B, 0);
+        std::vector<float> prop_q(static_cast<std::size_t>(ops::kSparseSpeculativeCandidates) * K * B, 0.0F);
+        for (int b = 0; b < B; ++b) {
+            for (int c = 0; c < K; ++c) {
+                const std::size_t off =
+                    static_cast<std::size_t>(b * K + c) * ops::kSparseSpeculativeCandidates;
+                cand_ids[off + 0] = 0;
+                prop_q[off + 0]   = 1.0F;
+            }
+        }
+
+        DeviceBuffer d_masks  = to_device(masks);
+        DeviceBuffer d_cid    = to_device(c_ids);
+        DeviceBuffer d_clog   = to_device(c_logits);
+        DeviceBuffer d_ccnt   = to_device(c_counts);
+        DeviceBuffer d_drafts = to_device(drafts);
+        DeviceBuffer d_cand   = to_device(cand_ids);
+        DeviceBuffer d_q      = to_device(prop_q);
+        DeviceBuffer d_ext    = to_device(extents);
+        DeviceBuffer d_len    = to_device(lengths);
+        DeviceBuffer d_anc    = to_device(anchors);
+        GuardedDeviceBuffer d_lic(static_cast<std::size_t>(cols) * B * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_cnt(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_acc(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_nf(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_mt(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        d_lic.fill(0);
+        d_cnt.fill(0);
+        d_acc.fill(0);
+        d_nf.fill(0);
+        d_mt.fill(0);
+
+        std::vector<ops::SamplingConfig> cfgs(B);
+        for (int b = 0; b < B; ++b) {
+            cfgs[b].temperature        = temp;
+            cfgs[b].top_k              = 20;
+            cfgs[b].top_p              = 1.0F;
+            cfgs[b].min_p              = 0.005F;
+            cfgs[b].seed               = 7777ULL + static_cast<unsigned long long>(b);
+            cfgs[b].mask               = ops::SamplingMask{
+                static_cast<const std::uint32_t*>(d_masks.p) +
+                    static_cast<std::size_t>(b * cols) * mask_words,
+                mask_words};
+            cfgs[b].nonfinite          = static_cast<std::int32_t*>(d_nf.data()) + b;
+            cfgs[b].compact_masked_top = static_cast<std::int32_t*>(d_mt.data()) + b;
+        }
+        DeviceBuffer d_cfgs = to_device(cfgs);
+        Tensor t_lic(d_lic.data(), DType::I32, {cols, B});
+        Tensor t_cnt(d_cnt.data(), DType::I32, {B});
+        Tensor t_acc(d_acc.data(), DType::I32, {B});
+        Tensor t_ext(d_ext.p, DType::I32, {B});
+        Tensor t_len(d_len.p, DType::I32, {B});
+        Tensor t_anc(d_anc.p, DType::I32, {B});
+        const ops::SpeculativeAcceptExecutionEnvelope env{
+            .all_rows_greedy_without_penalties = false,
+            .block_verification                = block_v,
+            .update_token_counts               = false};
+        ops::speculative_accept_compact_drafts(
+            Tensor(d_cid.p, DType::I32, {cap, cols, B}),
+            Tensor(d_clog.p, DType::FP32, {cap, cols, B}),
+            Tensor(d_ccnt.p, DType::I32, {cols, B}), Tensor(d_drafts.p, DType::I32, {K, B}), t_ext,
+            t_len, t_anc, t_lic, t_cnt, t_acc, domain,
+            static_cast<const ops::SamplingConfig*>(d_cfgs.p), context.stream, env,
+            Tensor(d_cand.p, DType::I32, {ops::kSparseSpeculativeCandidates, K, B}),
+            Tensor(d_q.p, DType::FP32, {ops::kSparseSpeculativeCandidates, K, B}));
+        context.synchronize();
+
+        const std::vector<std::int32_t> expected_mt{1, 0};
+        const std::vector<std::int32_t> expected_nf{0, 1};
+        const std::string tag = "speculative_accept_compact masked_top mode=" + std::to_string(mode);
+        failures += verify_exact((tag + " masked_top").c_str(), read<std::int32_t>(d_mt, B), expected_mt);
+        failures += verify_exact((tag + " nonfinite").c_str(), read<std::int32_t>(d_nf, B), expected_nf);
+        failures += d_lic.verify_guards((tag + " lic guards").c_str());
+    }
+
+    // 1d. ops::speculative_accept_compact_drafts reasoning-ban lift across speculative columns:
+    //   row 0: draft[0] = 5 == reasoning_close -> col 1 unbans token 7 (logit 20.0) -> masked_top=0.
+    //   row 1: draft[0] = 0 != reasoning_close -> col 1 keeps token 7 (logit 20.0) banned -> masked_top=1.
+    {
+        constexpr int B    = 2;
+        constexpr int K    = 1;
+        constexpr int cols = K + 1;
+        const int domain   = kSmallDom;
+        std::vector<std::int32_t> c_ids(static_cast<std::size_t>(cap) * cols * B, 0);
+        std::vector<float> c_logits(static_cast<std::size_t>(cap) * cols * B, neg_inf);
+        std::vector<std::int32_t> c_counts(static_cast<std::size_t>(cols) * B, 2);
+        for (int b = 0; b < B; ++b) {
+            const std::size_t off0 = static_cast<std::size_t>(b * cols + 0) * cap;
+            c_ids[off0 + 0] = (b == 0) ? 5 : 0; c_logits[off0 + 0] = 20.0F;
+            c_ids[off0 + 1] = 1;                c_logits[off0 + 1] = 10.0F;
+            const std::size_t off1 = static_cast<std::size_t>(b * cols + 1) * cap;
+            c_ids[off1 + 0] = 7; c_logits[off1 + 0] = 20.0F;
+            c_ids[off1 + 1] = 2; c_logits[off1 + 1] = 12.0F;
+        }
+        std::vector<std::int32_t> drafts{5, 0};
+        std::vector<std::int32_t> extents(B, K);
+        std::vector<std::int32_t> lengths{50, 60};
+        std::vector<std::int32_t> anchors{1, 2};
+        std::vector<std::int32_t> cand_ids(static_cast<std::size_t>(ops::kSparseSpeculativeCandidates) * K * B, 0);
+        std::vector<float> prop_q(static_cast<std::size_t>(ops::kSparseSpeculativeCandidates) * K * B, 0.0F);
+        cand_ids[0] = 5; prop_q[0] = 1.0F;
+        cand_ids[ops::kSparseSpeculativeCandidates] = 0; prop_q[ops::kSparseSpeculativeCandidates] = 1.0F;
+
+        DeviceBuffer d_cid    = to_device(c_ids);
+        DeviceBuffer d_clog   = to_device(c_logits);
+        DeviceBuffer d_ccnt   = to_device(c_counts);
+        DeviceBuffer d_drafts = to_device(drafts);
+        DeviceBuffer d_cand   = to_device(cand_ids);
+        DeviceBuffer d_q      = to_device(prop_q);
+        DeviceBuffer d_ext    = to_device(extents);
+        DeviceBuffer d_len    = to_device(lengths);
+        DeviceBuffer d_anc    = to_device(anchors);
+        GuardedDeviceBuffer d_lic(static_cast<std::size_t>(cols) * B * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_cnt(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_acc(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_nf(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_mt(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        d_lic.fill(0); d_cnt.fill(0); d_acc.fill(0); d_nf.fill(0); d_mt.fill(0);
+
+        std::vector<ops::SamplingConfig> cfgs(B);
+        for (int b = 0; b < B; ++b) {
+            cfgs[b].temperature        = 1.0F;
+            cfgs[b].top_k              = 20;
+            cfgs[b].top_p              = 1.0F;
+            cfgs[b].min_p              = 0.005F;
+            cfgs[b].seed               = 8888ULL + static_cast<unsigned long long>(b);
+            cfgs[b].reasoning_close    = 5;
+            cfgs[b].reasoning_ends[0]  = 7;
+            cfgs[b].nonfinite          = static_cast<std::int32_t*>(d_nf.data()) + b;
+            cfgs[b].compact_masked_top = static_cast<std::int32_t*>(d_mt.data()) + b;
+        }
+        DeviceBuffer d_cfgs = to_device(cfgs);
+        Tensor t_lic(d_lic.data(), DType::I32, {cols, B});
+        Tensor t_cnt(d_cnt.data(), DType::I32, {B});
+        Tensor t_acc(d_acc.data(), DType::I32, {B});
+        Tensor t_ext(d_ext.p, DType::I32, {B});
+        Tensor t_len(d_len.p, DType::I32, {B});
+        Tensor t_anc(d_anc.p, DType::I32, {B});
+        const ops::SpeculativeAcceptExecutionEnvelope env{
+            .all_rows_greedy_without_penalties = false,
+            .block_verification                = true,
+            .update_token_counts               = false};
+        ops::speculative_accept_compact_drafts(
+            Tensor(d_cid.p, DType::I32, {cap, cols, B}),
+            Tensor(d_clog.p, DType::FP32, {cap, cols, B}),
+            Tensor(d_ccnt.p, DType::I32, {cols, B}), Tensor(d_drafts.p, DType::I32, {K, B}), t_ext,
+            t_len, t_anc, t_lic, t_cnt, t_acc, domain,
+            static_cast<const ops::SamplingConfig*>(d_cfgs.p), context.stream, env,
+            Tensor(d_cand.p, DType::I32, {ops::kSparseSpeculativeCandidates, K, B}),
+            Tensor(d_q.p, DType::FP32, {ops::kSparseSpeculativeCandidates, K, B}));
+        context.synchronize();
+
+        const std::vector<std::int32_t> expected_mt{0, 1};
+        const std::vector<std::int32_t> expected_nf{0, 0};
+        failures += verify_exact("speculative_accept_compact reasoning_ban lift masked_top",
+                                 read<std::int32_t>(d_mt, B), expected_mt);
+        failures += verify_exact("speculative_accept_compact reasoning_ban lift nonfinite",
+                                 read<std::int32_t>(d_nf, B), expected_nf);
+    }
+
     // 2. ops::speculative_accept_compact_drafts bit-exact parity against full greedy & sparse accept.
     for (const int k : {1, 4, 8, 15}) {
         for (const int batch : {1, 4}) {
