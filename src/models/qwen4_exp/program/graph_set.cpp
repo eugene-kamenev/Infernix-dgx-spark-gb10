@@ -94,8 +94,6 @@ void ProgramImpl::capture_graph_set() {
     std::vector<std::pair<std::int32_t, std::int32_t>> verified;
     if (max_width_ > 1) {
         verified.emplace_back(1, max_width_);
-        const std::int32_t pair_max   = dflash2_ ? kDFlashPairMaxDrafts : kPairMaxDrafts;
-        const std::int32_t pair_width = 1 + std::min(pair_max, neural_k());
         if (options_.pair_speculation) {
             for (std::int32_t rows = 2; rows <= lanes; ++rows) {
                 const std::int32_t ngram_max =
@@ -106,7 +104,9 @@ void ProgramImpl::capture_graph_set() {
                         : 0;
                 if (rows == 2 ? (mtp_ || dflash2_) : (dflash2_ && rows <= dflash2_rows_)) {
                     const std::int32_t neural_width =
-                        dflash2_ ? pair_width : (rows == 2 ? pair_width : 1 + std::min(kMultiRowMaxDrafts, neural_k()));
+                        1 + (dflash2_ ? dflash2_batch_max_drafts(rows, kDFlashPairMaxDrafts,
+                                                                 kMultiRowMaxDrafts, neural_k())
+                                      : std::min(kPairMaxDrafts, neural_k()));
                     const std::int32_t width = std::max(neural_width, 1 + ngram_max);
                     if (width > 1) { verified.emplace_back(rows, width); }
                 } else if (mtp_ && rows >= 3 && kMultiRowDrafts > 0.5) {

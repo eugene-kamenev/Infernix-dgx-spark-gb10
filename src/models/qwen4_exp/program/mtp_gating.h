@@ -975,6 +975,62 @@ template <class CostFn>
     return best;
 }
 
+// Maximum DFlash2 drafts per row for a round: batch == 1 uses neural_k, batch == 2 uses
+// pair_max_drafts, while batch >= 3 caps at multirow_max_drafts (bounded by pair_max_drafts so
+// lowering the pair cap never widens larger batches).
+[[nodiscard]] inline std::int32_t dflash2_batch_max_drafts(std::int32_t batch,
+                                                           std::int32_t pair_max_drafts,
+                                                           std::int32_t multirow_max_drafts,
+                                                           std::int32_t neural_k) noexcept {
+    if (batch <= 0) { return 0; }
+    if (batch == 1) { return std::max(0, neural_k); }
+    const std::int32_t cap =
+        batch == 2 ? pair_max_drafts : std::min(pair_max_drafts, multirow_max_drafts);
+    return std::max(0, std::min(cap, neural_k));
+}
+
+// Relative verification round cost for a multi-row DFlash2 round of `batch >= 2` rows at shared
+// draft width `verify_drafts` (including any n-gram copy floor), plus `proposal_cost`. Uses the
+// MoE coupon-collector model unless `fixed_override` is set (frozen cost or explicit env override).
+[[nodiscard]] inline double dflash2_round_verify_cost(std::int32_t batch,
+                                                      std::int32_t verify_drafts,
+                                                      std::int32_t experts, std::int32_t top_k,
+                                                      double dense_equiv, double proposal_cost,
+                                                      bool fixed_override, double slope) noexcept {
+    if (verify_drafts <= 0) { return 1.0 + proposal_cost; }
+    const double tile_cost = std::min(slope, 0.10);
+    double verify_cost     = 0.0;
+    if (fixed_override) {
+        const double extra = verify_drafts <= 3
+                                 ? tile_cost * static_cast<double>(verify_drafts)
+                                 : tile_cost * 3.0 + slope * static_cast<double>(verify_drafts - 3);
+        verify_cost        = 1.0 + extra;
+    } else {
+        verify_cost = moe_round_cost(batch, verify_drafts, experts, top_k, dense_equiv, 0.0);
+    }
+    return verify_cost + proposal_cost;
+}
+
+// Post-proposal competition between an n-gram copy proposal and an already-proposed DFlash2 chain:
+// for batch >= 3 without a frozen/overridden width cost, both candidates pay the same MoE
+// verification cost (the DFlash2 proposal is already sunk), avoiding asymmetric fixed slopes.
+[[nodiscard]] inline bool copy_beats_dflash2(std::int32_t batch, std::int32_t copies,
+                                             double copy_accept, std::int32_t dflash_ext,
+                                             double dflash_expected_tokens, std::int32_t experts,
+                                             std::int32_t top_k, double dense_equiv,
+                                             bool use_moe_cost, double copy_width_cost,
+                                             double dflash_width_cost) noexcept {
+    if (copies <= 0 || copies <= dflash_ext) { return false; }
+    const double copy_cost =
+        use_moe_cost ? moe_round_cost(batch, copies, experts, top_k, dense_equiv, 0.0)
+                     : (1.0 + copy_width_cost * static_cast<double>(copies));
+    const double dflash_cost =
+        use_moe_cost ? moe_round_cost(batch, dflash_ext, experts, top_k, dense_equiv, 0.0)
+                     : (1.0 + dflash_width_cost * static_cast<double>(dflash_ext));
+    return expected_copy_tokens(copies, copy_accept) / copy_cost >
+           dflash_expected_tokens / dflash_cost;
+}
+
 // Selects between an in-request suffix match and a cross-request suffix match: in-request takes
 // precedence unless empty or strictly outmatched in matched prefix length (or continuation
 // length on ties).
