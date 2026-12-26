@@ -3020,9 +3020,9 @@ public:
                                 (batch == 2 ? (mtp_ || dflash2_) : (dflash2_ && batch > 2 && batch <= dflash2_rows_));
         std::int32_t pair_k = 0;
         if (pair_round) {
-            pair_k = dflash2_ ? std::min(kDFlashPairMaxDrafts, neural_k())
-                              : (batch == 2 ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
-                                            : std::min(kMultiRowMaxDrafts, neural_k()));
+            pair_k = dflash2_ ? dflash2_batch_max_drafts(batch, kDFlashPairMaxDrafts,
+                                                         kMultiRowMaxDrafts, neural_k())
+                              : choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]]);
         } else if (mtp_ && batch >= 3 && options_.pair_speculation && kMultiRowDrafts > 0.5) {
             pair_k = choose_multirow_draft_length(lanes, batch);
         }
@@ -3323,11 +3323,6 @@ public:
                     if (max_copies > extents[b]) {
                         const Lane& lane      = lanes_[lanes[b]];
                         const double copy_acc = lane.ngram_accept[static_cast<std::size_t>(ngram_proposal_bucket_[b])];
-                        const double copy_score =
-                            expected_copy_tokens(max_copies, copy_acc) /
-                            (1.0 + static_cast<double>(kNgramWidthCost) * static_cast<double>(max_copies));
-                        const double cost =
-                            batch == 1 ? kDFlashDraftCost : (batch == 2 ? kDFlashPairDraftCost : kMultiRowWidthCost);
                         const double dflash_tokens =
                             extents[b] > 0
                                 ? runtime::speculative::expected_draft_tokens(
@@ -3336,9 +3331,21 @@ public:
                                                              static_cast<std::size_t>(extents[b])),
                                       extents[b])
                                 : 1.0;
-                        const double dflash_score =
-                            dflash_tokens / (1.0 + cost * static_cast<double>(extents[b]));
-                        if (copy_score > dflash_score) {
+                        const bool use_moe_cost = batch >= 3 && !frozen_round_cost() &&
+                                                  !kHasNgramWidthCostOverride &&
+                                                  !kHasMultiRowWidthCostOverride;
+                        const double dflash_cost =
+                            batch == 1 ? kDFlashDraftCost
+                                       : (batch == 2 ? kDFlashPairDraftCost : kMultiRowWidthCost);
+                        const double copy_cost = (batch >= 3 && !kHasNgramWidthCostOverride)
+                                                     ? kMultiRowWidthCost
+                                                     : kNgramWidthCost;
+                        const double dense_equiv =
+                            use_moe_cost ? dense_equiv_experts(lane.state_tokens) : 0.0;
+                        if (copy_beats_dflash2(batch, max_copies, copy_acc, extents[b],
+                                               dflash_tokens, dim(c_.moe.experts),
+                                               dim(c_.moe.top_k), dense_equiv, use_moe_cost,
+                                               copy_cost, dflash_cost)) {
                             ngram_proposal_[b].resize(static_cast<std::size_t>(max_copies));
                             drafts_[b]                   = std::move(ngram_proposal_[b]);
                             from_ngram_[b]               = true;
@@ -9750,17 +9757,12 @@ private:
         const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
         const bool fixed_override =
             batch == 2 ? (frozen_round_cost() || kHasPairWidthCostOverride)
-                       : (frozen_round_cost() || kHasMultiRowWidthCostOverride || options_.device_experts);
-        const double slope     = batch >= 3 ? kMultiRowWidthCost : kDFlashPairDraftCost;
-        const double tile_cost = std::min(slope, 0.10);
-        const auto cost_fn     = [&](std::int32_t w) noexcept {
-            const std::int32_t vw = std::max(max_ngram_ext, w);
-            if (vw <= 0) { return 1.0 + kDFlashPairProposalCost; }
-            const double verify_cost =
-                fixed_override
-                    ? (1.0 + (vw <= 3 ? tile_cost * vw : tile_cost * 3 + slope * (vw - 3)))
-                    : moe_round_cost(batch, vw, experts, top_k, dense_equiv, 0.0);
-            return verify_cost + kDFlashPairProposalCost;
+                       : (frozen_round_cost() || kHasMultiRowWidthCostOverride);
+        const double slope = batch >= 3 ? kMultiRowWidthCost : kDFlashPairDraftCost;
+        const auto cost_fn = [&](std::int32_t w) noexcept {
+            return dflash2_round_verify_cost(batch, std::max(max_ngram_ext, w), experts, top_k,
+                                             dense_equiv, kDFlashPairProposalCost, fixed_override,
+                                             slope);
         };
         std::int32_t best = choose_dcut_batch_cap(
             batch, std::span<const std::int32_t>(dcut_extents.data(), static_cast<std::size_t>(batch)),

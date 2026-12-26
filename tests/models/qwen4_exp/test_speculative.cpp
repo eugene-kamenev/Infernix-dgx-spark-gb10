@@ -838,6 +838,86 @@ void check_dcut_batch_pruning() {
     }
 }
 
+void check_dflash2_multirow_policy() {
+    using infernix::models::qwen4_exp::choose_dcut_batch_cap;
+    using infernix::models::qwen4_exp::copy_beats_dflash2;
+    using infernix::models::qwen4_exp::dflash2_batch_max_drafts;
+    using infernix::models::qwen4_exp::dflash2_round_verify_cost;
+
+    // 1. Multi-row DFlash2 draft cap honors kMultiRowMaxDrafts at batch >= 3 while keeping
+    // neural_k at batch == 1 and kDFlashPairMaxDrafts at batch == 2, never widening past pair cap.
+    require(dflash2_batch_max_drafts(0, 8, 5, 7) == 0,
+            "DFlash2 batch=0 returns 0");
+    require(dflash2_batch_max_drafts(1, 2, 5, 7) == 7,
+            "DFlash2 batch=1 uses neural_k without pair/multirow capping");
+    require(dflash2_batch_max_drafts(2, 8, 5, 7) == 7,
+            "DFlash2 batch=2 uses pair_max_drafts bounded by neural_k");
+    require(dflash2_batch_max_drafts(3, 8, 5, 7) == 5,
+            "DFlash2 batch=3 caps at multirow_max_drafts");
+    require(dflash2_batch_max_drafts(4, 8, 5, 7) == 5,
+            "DFlash2 batch=4 caps at multirow_max_drafts");
+    require(dflash2_batch_max_drafts(4, 8, 5, 3) == 3,
+            "DFlash2 batch=4 stays bounded by neural_k when smaller than multirow_max_drafts");
+    require(dflash2_batch_max_drafts(4, 8, 0, 7) == 0,
+            "DFlash2 batch=4 disables drafts when multirow_max_drafts is 0");
+    require(dflash2_batch_max_drafts(4, 2, 5, 7) == 2,
+            "DFlash2 batch=4 respects a lowered pair_max_drafts override");
+    require(dflash2_batch_max_drafts(4, 0, 5, 7) == 0,
+            "DFlash2 batch=4 disables drafts when pair_max_drafts is 0");
+
+    // 2. Multi-row DFlash2 verification cost uses moe_round_cost when fixed_override is false,
+    // pruning lukewarm trailing steps tighter at batch=4 than the 0.05/col fixed fallback.
+    constexpr std::int32_t kExperts = 512, kTopK = 10;
+    constexpr double kDenseEquiv = 60.0, kPropCost = 0.08, kFixedSlope = 0.05;
+    const auto moe_cost = [&](std::int32_t w) noexcept {
+        return dflash2_round_verify_cost(4, w, kExperts, kTopK, kDenseEquiv, kPropCost, false,
+                                         kFixedSlope);
+    };
+    const auto fixed_cost = [&](std::int32_t w) noexcept {
+        return dflash2_round_verify_cost(4, w, kExperts, kTopK, kDenseEquiv, kPropCost, true,
+                                         kFixedSlope);
+    };
+    require(moe_cost(0) == 1.0 + kPropCost,
+            "DFlash2 verify cost at width 0 equals plain round plus proposal");
+    require(moe_cost(4) > fixed_cost(4),
+            "MoE coupon-collector verify cost at batch=4 exceeds 0.05/col fixed fallback");
+    const double kink_w3 =
+        dflash2_round_verify_cost(2, 3, kExperts, kTopK, kDenseEquiv, kPropCost, true, 0.12);
+    const double kink_w4 =
+        dflash2_round_verify_cost(2, 4, kExperts, kTopK, kDenseEquiv, kPropCost, true, 0.12);
+    require(std::abs(kink_w3 - (1.30 + kPropCost)) < 1e-12 &&
+                std::abs(kink_w4 - (1.42 + kPropCost)) < 1e-12,
+            "fixed_override piecewise kink caps tile cost at 0.10 through w=3 then adds slope");
+
+    const std::array<std::int32_t, 4> ext{5, 5, 5, 5};
+    const std::array<double, 8> lukewarm{0.80, 0.55, 0.35, 0.25, 0.20, 0.0, 0.0, 0.0};
+    const std::array<std::array<double, 8>, 4> rates{lukewarm, lukewarm, lukewarm, lukewarm};
+    const std::int32_t cap_moe   = choose_dcut_batch_cap(4, ext, rates, moe_cost);
+    const std::int32_t cap_fixed = choose_dcut_batch_cap(4, ext, rates, fixed_cost);
+    require(cap_moe < cap_fixed,
+            "MoE round cost prunes lukewarm batch=4 DFlash2 tail tighter than 0.05/col fixed cost");
+
+    // 3. Post-DFlash2 n-gram competition at batch >= 3 prices both candidates on the same MoE
+    // verification curve (proposal already sunk), and symmetric fixed costs avoid 0.08/0.05 bias.
+    require(copy_beats_dflash2(4, 5, 0.90, 2, 2.50, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
+            "high-acceptance n-gram copy beats DFlash2 under shared batch=4 MoE cost");
+    require(
+        !copy_beats_dflash2(4, 4, 0.70, 2, 2.35, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
+        "lukewarm longer n-gram copy loses to DFlash2 under shared batch=4 MoE cost");
+    require(
+        copy_beats_dflash2(4, 4, 0.70, 2, 2.35, kExperts, kTopK, kDenseEquiv, false, 0.05, 0.05),
+        "symmetric fixed cost admits copy that asymmetric 0.08/0.05 cost rejects");
+    require(
+        !copy_beats_dflash2(4, 4, 0.70, 2, 2.35, kExperts, kTopK, kDenseEquiv, false, 0.08, 0.05),
+        "explicit asymmetric width-cost overrides are honored when requested");
+    require(
+        !copy_beats_dflash2(4, 2, 1.00, 2, 2.00, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
+        "n-gram copy never replaces DFlash2 when copies <= dflash_ext");
+    require(
+        copy_beats_dflash2(4, 3, 0.95, 0, 1.00, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
+        "strong n-gram copy beats empty DFlash2 chain under MoE cost");
+}
+
 void check_cross_request_suffix_proposal() {
     using infernix::models::qwen3_5::NgramMatch;
     using infernix::models::qwen3_5::detail::NgramProposer;
@@ -1157,6 +1237,7 @@ int main() {
         check_root_fork_trees();
         check_concurrent_staged_width_bucketing();
         check_dcut_batch_pruning();
+        check_dflash2_multirow_policy();
         check_cross_request_suffix_proposal();
         check_dual_chain_trees_and_r1_cost_gate();
         check_gated_chain_and_root_fork_profitability();
