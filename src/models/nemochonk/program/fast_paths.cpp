@@ -34,7 +34,8 @@ FastPathConfiguration fast_path_configuration(const execution::Parameters& param
     }
     cfg.has_screened_head =
         parameters.output_head_screen.has_value() ||
-        (parameters.output_head_tiered.has_value() && parameters.output_head_tiered->valid() &&
+        (parameters.tiered_head_for_target && parameters.output_head_tiered.has_value() &&
+         parameters.output_head_tiered->valid() &&
          parameters.output_head_tiered->hot_rows > 0);
     cfg.fp8_kv_config      = text.indexer.fp8_kv_cache;
     cfg.fp8_indexer_config = text.indexer.fp8_indexer;
