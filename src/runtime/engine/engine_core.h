@@ -2705,6 +2705,14 @@ private:
             for (const auto& request : pending) { complete_error(request, error); }
             pending.clear();
         }
+        if (!shutdown && error != nullptr) {
+            std::string what = "unknown error";
+            try {
+                std::rethrow_exception(error);
+            } catch (const std::exception& e) { what = e.what(); } catch (...) {}
+            publish_diagnostic(diagnostics_, DiagnosticLevel::Error, "worker crash: %s",
+                               what.c_str());
+        }
         // An orderly stop also saves an attached prefix cache file.
         if (shutdown) {
             instance_.program->shutdown_cleanup();

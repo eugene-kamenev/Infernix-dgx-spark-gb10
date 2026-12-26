@@ -12,6 +12,8 @@
 
 namespace infernix::models::nemochonk::execution {
 
+class NemoChonkExpertCache;
+
 // Optional sink to capture each layer's hidden state at a single column (for ScoreOptions::prompt_hidden_states).
 struct PromptHiddenStatesSink {
     std::vector<std::vector<float>> layers;
@@ -29,7 +31,8 @@ struct PromptHiddenStatesSink {
 void lossless_trunk_forward(const Parameters& p, const Tensor& token_ids, SequenceState* state,
                             const Tensor& final_hidden, DeviceArena& arena, cudaStream_t stream,
                             bool design_reference = false, PromptHiddenStatesSink* hidden_sink = nullptr,
-                            std::int32_t sink_column = -1);
+                            std::int32_t sink_column = -1,
+                            NemoChonkExpertCache* expert_cache = nullptr);
 
 // Exact lossless LM head: hidden BF16 [H, T] -> logits FP32 or BF16 [vocab, T].
 void lossless_lm_head(const Parameters& p, const Tensor& hidden, Tensor& logits,

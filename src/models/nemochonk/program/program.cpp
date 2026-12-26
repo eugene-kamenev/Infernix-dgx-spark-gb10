@@ -5,6 +5,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "core/nvtx.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/column_gather.h"
@@ -19,6 +20,7 @@
 #include "infernix/ops/top_logprobs.h"
 #include "models/nemochonk/execution/decode.h"
 #include "models/nemochonk/execution/dflash2.h"
+#include "models/nemochonk/execution/expert_cache.h"
 #include "models/nemochonk/execution/forward.h"
 #include "models/nemochonk/execution/lossless.h"
 #include "models/nemochonk/execution/vision_tower.h"
@@ -322,6 +324,12 @@ class ProgramImpl {
 public:
     ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions o)
         : params(parameters), config(parameters.config()), text(params.config().text), options(std::move(o)) {
+        if (params.has_offloaded_experts) {
+            options.use_cuda_graph = false;
+            if (options.expert_cache_frames < text.moe.experts) {
+                throw std::invalid_argument("nemochonk program: insufficient VRAM expert cache frames");
+            }
+        }
         stream    = device.stream;
         execution = device.execution_view();
         vocab     = static_cast<std::int32_t>(text.vocab_size);
@@ -340,7 +348,12 @@ public:
         max_cached_tokens     = options.fast_paths.free_cache_resume
                                     ? max_context
                                     : std::min<std::uint32_t>(max_context, fp8_kv ? 65536U : 32768U);
-        prefix_cache_budget_bytes_ = parse_prefix_cache_budget_bytes(options.context_cache_enabled);
+        prefix_cache_budget_bytes_ =
+            options.context_cache_enabled
+                ? (options.prefix_cache_budget_bytes > 0U
+                       ? options.prefix_cache_budget_bytes
+                       : parse_prefix_cache_budget_bytes(true))
+                : 0U;
         mtp_draft_tokens = params.mtp.has_value() ? std::min<std::uint32_t>(options.mtp_draft_tokens, 7U) : 0U;
         dflash2_draft_tokens =
             (params.dflash2.has_value() && config.dflash2.has_value() && options.dflash2_draft_tokens > 0U)
@@ -617,6 +630,33 @@ public:
             plan.io += dflash_io_bytes;
         }
         check_cuda(cudaMemsetAsync(io, 0, base_io_bytes, stream), "the io zero");
+        if (params.has_offloaded_experts) {
+            expert_cache = std::make_unique<execution::NemoChonkExpertCache>(
+                params, config, options.expert_cache_frames);
+        }
+        if (prefix_cache_budget_bytes_ > 0U) {
+            std::size_t free_now  = 0;
+            std::size_t total_now = 0;
+            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
+                // Unified memory (DGX Spark GB10): cudaMemGetInfo reports only uncached free pages
+                // while model loading fills reclaimable OS file cache; include reclaimable bytes so
+                // UMA keeps its full 8 GiB prefix-cache budget (matching vram_budget.cpp).
+                const std::uint64_t reclaimable =
+                    device.props.integrated ? reclaimable_pool_bytes() : 0ULL;
+                const std::uint64_t avail_now =
+                    (device.props.integrated && total_now != 0U)
+                        ? std::min<std::uint64_t>(static_cast<std::uint64_t>(free_now) + reclaimable,
+                                                  static_cast<std::uint64_t>(total_now))
+                        : (static_cast<std::uint64_t>(free_now) + reclaimable);
+                constexpr std::uint64_t kMinVramSlack = 512ULL << 20;
+                const std::uint64_t safe_cap =
+                    avail_now > kMinVramSlack ? (avail_now - kMinVramSlack) : 0ULL;
+                prefix_cache_budget_bytes_ = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(prefix_cache_budget_bytes_, safe_cap));
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
     }
 
     ~ProgramImpl() {
@@ -633,6 +673,7 @@ public:
             }
         }
         dflash2_drafter.reset();
+        expert_cache.reset();
         dflash_work.reset();
         for (int i = 0; i < 2; ++i) {
             if (dflash_ctx_upload_done[i] != nullptr) cudaEventDestroy(dflash_ctx_upload_done[i]);
@@ -1232,7 +1273,8 @@ public:
 
     std::uint32_t allocate_kv_block_slot(std::uint32_t lane_index, std::uint32_t block_index,
                                          std::uint64_t key_hash, std::uint64_t prev_hash,
-                                         const TokenId* block_toks) {
+                                         const TokenId* block_toks,
+                                         const PrefixSnapshot* keep = nullptr) {
         std::uint32_t slot = UINT32_MAX;
         for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
             if (!kv_blocks[i].valid && kv_blocks[i].ref_count == 0U &&
@@ -1248,7 +1290,9 @@ public:
         auto& b                       = kv_blocks[slot];
         const std::uint32_t start_col = block_index * kPrefixBlockToks;
         const std::size_t need        = kv_range_bytes(start_col, kPrefixBlockToks);
-        check_cuda(cudaMalloc(&b.device_buf, need), "prefix kv block alloc");
+        void* raw_buf                 = nullptr;
+        if (!try_prefix_cuda_malloc(&raw_buf, need, keep)) { return UINT32_MAX; }
+        b.device_buf = static_cast<std::uint8_t*>(raw_buf);
         b.device_cap = need;
         prefix_cache_bytes_ += need;
         copy_kv_range(lane_index, b.device_buf, start_col, kPrefixBlockToks, /*to_state=*/false);
@@ -1261,6 +1305,65 @@ public:
         b.tokens.assign(block_toks, block_toks + kPrefixBlockToks);
         prefix_stats_.blocks_inserted += 1;
         return slot;
+    }
+
+    bool try_prefix_cuda_malloc(void** ptr, std::size_t bytes, const PrefixSnapshot* keep = nullptr) {
+        if (bytes == 0) {
+            *ptr = nullptr;
+            return true;
+        }
+        if (cudaMalloc(ptr, bytes) == cudaSuccess) { return true; }
+        (void)cudaGetLastError();
+        bool synced = false;
+        const auto sync_once = [&]() {
+            if (!synced) {
+                (void)cudaStreamSynchronize(stream);
+                synced = true;
+            }
+        };
+        const auto free_unreferenced_blocks = [&]() {
+            for (auto& blk : kv_blocks) {
+                if (blk.ref_count == 0U && blk.device_buf != nullptr) {
+                    sync_once();
+                    const bool was_valid = blk.valid;
+                    free_block_buffer(blk);
+                    if (was_valid) { prefix_stats_.evicted_blocks += 1; }
+                }
+            }
+        };
+        free_unreferenced_blocks();
+        if (cudaMalloc(ptr, bytes) == cudaSuccess) { return true; }
+        (void)cudaGetLastError();
+        while (true) {
+            std::size_t oldest_idx    = prefix_cache.size();
+            std::uint64_t oldest_tick = UINT64_MAX;
+            for (std::size_t i = 0; i < prefix_cache.size(); ++i) {
+                if (&prefix_cache[i] == keep) continue;
+                const bool has_mem = !prefix_cache[i].tokens.empty() ||
+                                     prefix_cache[i].gdp_buf != nullptr ||
+                                     prefix_cache[i].tail_kv_buf != nullptr ||
+                                     prefix_cache[i].dflash_sliding_buf != nullptr ||
+                                     prefix_cache[i].last_hidden_buf != nullptr;
+                if (has_mem && prefix_cache[i].lru_tick < oldest_tick) {
+                    oldest_tick = prefix_cache[i].lru_tick;
+                    oldest_idx  = i;
+                }
+            }
+            if (oldest_idx == prefix_cache.size()) { break; }
+            sync_once();
+            auto& victim = prefix_cache[oldest_idx];
+            release_snapshot_blocks(victim);
+            free_snapshot_buffers(victim);
+            victim.tokens.clear();
+            victim.image_tags.clear();
+            victim.is_endpoint = false;
+            victim.lru_tick    = 0;
+            ++prefix_cache_epoch_;
+            free_unreferenced_blocks();
+            if (cudaMalloc(ptr, bytes) == cudaSuccess) { return true; }
+            (void)cudaGetLastError();
+        }
+        return false;
     }
 
     void save_prefix_snapshot(std::uint32_t lane_index, const std::vector<TokenId>& toks,
@@ -1372,7 +1475,26 @@ public:
         }
 
         std::vector<std::uint32_t> new_blocks;
+        std::vector<std::uint32_t> newly_allocated_blocks;
         new_blocks.reserve(num_blocks);
+        newly_allocated_blocks.reserve(num_blocks);
+        const auto rollback_failed_snapshot = [&]() {
+            if (!newly_allocated_blocks.empty()) { (void)cudaStreamSynchronize(stream); }
+            unpin_hits();
+            for (std::uint32_t bid : newly_allocated_blocks) {
+                if (bid < kv_blocks.size()) {
+                    kv_blocks[bid].ref_count = 0U;
+                    free_block_buffer(kv_blocks[bid]);
+                }
+            }
+            free_snapshot_buffers(target);
+            target.tokens.clear();
+            target.image_tags.clear();
+            target.is_endpoint = false;
+            target.lru_tick    = 0;
+            if (!is_endpoint) { prefix_stats_.taps_skipped += 1; }
+        };
+
         for (std::uint32_t b = 0; b < num_blocks; ++b) {
             const auto& bp = block_plans[b];
             if (bp.existing != UINT32_MAX) {
@@ -1381,31 +1503,37 @@ public:
                 new_blocks.push_back(bp.existing);
             } else {
                 const std::uint32_t bid = allocate_kv_block_slot(
-                    lane_index, b, bp.key_hash, bp.prev_h, toks.data() + b * kPrefixBlockToks);
+                    lane_index, b, bp.key_hash, bp.prev_h, toks.data() + b * kPrefixBlockToks,
+                    &target);
+                if (bid == UINT32_MAX) {
+                    rollback_failed_snapshot();
+                    return;
+                }
                 new_blocks.push_back(bid);
+                newly_allocated_blocks.push_back(bid);
             }
         }
-        // Ownership of pinned hits transferred to new_blocks.
-        pinned_hits.clear();
 
-        if (gb > 0U) {
-            check_cuda(cudaMalloc(&target.gdp_buf, gb), "prefix gdp alloc");
-            target.gdp_cap = gb;
-            prefix_cache_bytes_ += gb;
+        const auto alloc_snap_buf = [&](std::uint8_t*& dst, std::size_t& cap,
+                                        std::size_t bytes) -> bool {
+            if (bytes == 0U) { return true; }
+            void* raw = nullptr;
+            if (!try_prefix_cuda_malloc(&raw, bytes, &target)) { return false; }
+            dst = static_cast<std::uint8_t*>(raw);
+            cap = bytes;
+            prefix_cache_bytes_ += bytes;
+            return true;
+        };
+
+        if (!alloc_snap_buf(target.gdp_buf, target.gdp_cap, gb) ||
+            !alloc_snap_buf(target.tail_kv_buf, target.tail_kv_cap, tb) ||
+            !alloc_snap_buf(target.dflash_sliding_buf, target.dflash_sliding_cap, sb) ||
+            !alloc_snap_buf(target.last_hidden_buf, target.last_hidden_cap, hb)) {
+            rollback_failed_snapshot();
+            return;
         }
-        if (tb > 0U) {
-            check_cuda(cudaMalloc(&target.tail_kv_buf, tb), "prefix tail kv alloc");
-            target.tail_kv_cap = tb;
-            prefix_cache_bytes_ += tb;
-        }
-        if (sb > 0U) {
-            check_cuda(cudaMalloc(&target.dflash_sliding_buf, sb), "prefix dflash sliding alloc");
-            target.dflash_sliding_cap = sb;
-            prefix_cache_bytes_ += sb;
-        }
-        check_cuda(cudaMalloc(&target.last_hidden_buf, hb), "prefix hidden alloc");
-        target.last_hidden_cap = hb;
-        prefix_cache_bytes_ += hb;
+        // Ownership of pinned hits transferred to target.block_ids.
+        pinned_hits.clear();
 
         target.tokens             = toks;
         target.image_tags         = prefix_tags;
@@ -1670,6 +1798,7 @@ public:
     std::vector<CyclicKVCacheLayerView> dflash_kv_views;
     std::unique_ptr<DeviceArena> dflash_work;
     std::unique_ptr<execution::DFlash2> dflash2_drafter;
+    std::unique_ptr<execution::NemoChonkExpertCache> expert_cache;
     std::uint16_t* dflash_features = nullptr;
     std::int32_t dflash_feat_rows  = 0;
     std::uint32_t dflash_feat_cols = 0;
@@ -2288,12 +2417,13 @@ public:
                        "the lossless decode token copy");
             execution::lossless_trunk_forward(params, ids_dev, &state_for(lane_index),
                                               hidden_tensor, *arena, stream,
-                                              options.design_reference);
+                                              options.design_reference, nullptr, -1,
+                                              expert_cache.get());
             execution::lossless_lm_head(params, hidden_tensor, logits_out, *arena, stream);
         } else {
             execution::decode_forward(params, config, static_cast<std::int32_t>(lane.last), hidden_tensor,
                                       &logits_out, *arena, execution, state_for(lane_index),
-                                      decode_graphs[lane_index].get());
+                                      decode_graphs[lane_index].get(), expert_cache.get());
         }
         lane.pos = state_for(lane_index).position;
         if (last_hiddens != nullptr) {
@@ -2357,7 +2487,8 @@ public:
             Tensor next_token(argmax_base + d + 1, DType::I32, {1});
             if (use_screened_draft) {
                 execution::mtp_step(params, config, token,
-                                    d == 0 ? cur_h : nxt_h, nxt_h, nullptr, *arena, execution, st);
+                                    d == 0 ? cur_h : nxt_h, nxt_h, nullptr, *arena, execution, st,
+                                    options.fast_paths, expert_cache.get());
                 if (use_tiered_greedy) {
                     ops::tiered_lm_head_argmax(nxt_h, Tensor{}, params.output_head.weight,
                                                *params.output_head_tiered, next_token, *arena,
@@ -2370,7 +2501,8 @@ public:
                 }
             } else {
                 execution::mtp_step(params, config, token,
-                                    d == 0 ? cur_h : nxt_h, nxt_h, &lg, *arena, execution, st);
+                                    d == 0 ? cur_h : nxt_h, nxt_h, &lg, *arena, execution, st,
+                                    options.fast_paths, expert_cache.get());
                 ops::argmax(lg, next_token, vocab, stream);
             }
         }
@@ -2391,7 +2523,7 @@ public:
             Tensor hid_t = arena->alloc(DType::BF16, {H, T});
             Tensor lg_t  = arena->alloc(logit_dtype(), {vocab, T});
             execution::verify_forward(params, config, ids_t, hid_t, &lg_t, *arena, execution, st,
-                                      replay);
+                                      replay, options.fast_paths, nullptr, expert_cache.get());
             Tensor target_ids(verify_base, DType::I32, {T});
             ops::argmax(lg_t, target_ids, vocab, stream);
             std::array<TokenId, 16> both{};
@@ -2871,7 +3003,11 @@ public:
                 lane.vision_emb_buf = nullptr;
                 lane.vision_emb_cap = 0;
             }
-            check_cuda(cudaMalloc(&lane.vision_emb_buf, need), "the vision embeddings alloc");
+            void* ptr = nullptr;
+            if (!try_prefix_cuda_malloc(&ptr, need)) {
+                throw std::runtime_error("nemochonk program: the vision embeddings alloc: out of memory");
+            }
+            lane.vision_emb_buf = static_cast<std::uint8_t*>(ptr);
             lane.vision_emb_cap = need;
         }
     }
@@ -3068,11 +3204,13 @@ public:
             const auto vision_ov = build_chunk_vision_overlay(lane, begin, count, *arena);
             if (options.lossless) {
                 execution::lossless_trunk_forward(params, ids_part, &st, hidden_part, *arena,
-                                                  stream, options.design_reference);
+                                                  stream, options.design_reference, nullptr, -1,
+                                                  expert_cache.get());
             } else {
                 execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
                                            execution, &st, &moe_side, options.fast_paths,
-                                           vision_ov ? &(*vision_ov) : nullptr, dflash_sink_ptr());
+                                           vision_ov ? &(*vision_ov) : nullptr, dflash_sink_ptr(),
+                                           expert_cache.get());
             }
             if (dflash2_draft_tokens > 0U) {
                 materialize_dflash2_single(idx, static_cast<std::int32_t>(begin),
@@ -3696,7 +3834,7 @@ public:
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
                                                    &moe_side, bg, options.fast_paths,
                                                    dflash_sink_ptr(), &compact_out, &tree_rows_t,
-                                                   &tree_masks_t, lead_mask);
+                                                   &tree_masks_t, lead_mask, expert_cache.get());
 
                     Tensor lengths_t(d_spec_lengths, DType::I32, {B});
                     Tensor anchors_t(d_spec_anchors, DType::I32, {B});
@@ -4203,7 +4341,7 @@ public:
                                                rep_ptrs.data(), allow_draft_prune, base_mask,
                                                &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr,
-                                               lead_mask);
+                                               lead_mask, expert_cache.get());
             } else {
                 Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_tot});
                 execution::BatchDecodeGraph* bg =
@@ -4218,7 +4356,7 @@ public:
                                                rep_ptrs.data(), allow_draft_prune, base_mask,
                                                &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr,
-                                               lead_mask);
+                                               lead_mask, expert_cache.get());
                 ops::argmax(lg_t, argmax_t, vocab, stream);
             }
             // Overlap CPU grammar mask generation with GPU target verification when drafts are on host.
@@ -4357,7 +4495,7 @@ public:
                                                rep_ptrs.data(), allow_draft_prune, base_mask,
                                                &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), &compact_out, nullptr, nullptr,
-                                               lead_mask);
+                                               lead_mask, expert_cache.get());
             } else {
                 lg_t = Tensor(d_verify_logits, logit_dtype(), {vocab, T_tot});
                 execution::BatchDecodeGraph* bg =
@@ -4372,7 +4510,7 @@ public:
                                                rep_ptrs.data(), allow_draft_prune, base_mask,
                                                &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr,
-                                               lead_mask);
+                                               lead_mask, expert_cache.get());
             }
 
             std::array<std::uint64_t, kMaximumConcurrency> dead_bits{};
@@ -4850,7 +4988,7 @@ public:
                                               st_ptrs.data(), &moe_side, mg, options.fast_paths,
                                               want_top0 ? &top_rows_t : nullptr,
                                               want_top0 ? &top_lps_t : nullptr, conf_arg,
-                                              intra_reuse_win);
+                                              intra_reuse_win, nullptr, expert_cache.get());
                     if (want_top0) {
                         check_cuda(cudaMemcpyAsync(tok_out.data, d_top_rows, sizeof(std::int32_t),
                                                    cudaMemcpyDeviceToDevice, stream),
@@ -4860,7 +4998,9 @@ public:
                     Tensor lg_b(logits, logit_dtype(), {vocab, B});
                     execution::mtp_step_batch(params, config, B, tok_in, prev_t, next_t, &lg_b,
                                               nullptr, *arena, execution, st_ptrs.data(), &moe_side,
-                                              nullptr, options.fast_paths);
+                                              nullptr, options.fast_paths, nullptr, nullptr,
+                                              nullptr, intra_reuse_win, nullptr,
+                                              expert_cache.get());
                     ops::argmax(lg_b, tok_out, vocab, stream);
                 }
             } else {
@@ -4893,13 +5033,14 @@ public:
                     execution::mtp_step_batch(params, config, B, tok_in, prev_t, next_t, nullptr,
                                               nullptr, *arena, execution, st_ptrs.data(), &moe_side,
                                               mg, options.fast_paths, &top_rows_t, &top_lps_t,
-                                              nullptr, intra_reuse_win, &s_args);
+                                              nullptr, intra_reuse_win, &s_args,
+                                              expert_cache.get());
                 } else {
                     Tensor lg_b(logits, logit_dtype(), {vocab, B});
                     execution::mtp_step_batch(params, config, B, tok_in, prev_t, next_t, &lg_b,
                                               nullptr, *arena, execution, st_ptrs.data(), &moe_side,
                                               nullptr, options.fast_paths, nullptr, nullptr, nullptr,
-                                              intra_reuse_win);
+                                              intra_reuse_win, nullptr, expert_cache.get());
                     ops::top_logprobs(lg_b, vocab, top_rows_t, top_lps_t, stream);
                     ops::speculative_sample_sparse_drafts(
                         top_rows_t, top_lps_t, nullptr,
@@ -5034,7 +5175,8 @@ public:
                                                &argmax_t, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), allow_draft_prune, base_mask,
                                                &moe_side, bg, options.fast_paths, nullptr, nullptr,
-                                               &tree_rows_t, &tree_masks_t, lead_mask);
+                                               &tree_rows_t, &tree_masks_t, lead_mask,
+                                               expert_cache.get());
                 check_cuda(cudaMemcpyAsync(hio.h_inputs, d_batch_ids,
                                            static_cast<std::size_t>(W_tree) * sizeof(TokenId),
                                            cudaMemcpyDeviceToHost, stream),
@@ -5095,7 +5237,7 @@ public:
                                                rep_ptrs.data(), allow_draft_prune, base_mask,
                                                &moe_side, bg, options.fast_paths, nullptr,
                                                &compact_out, &tree_rows_t, &tree_masks_t,
-                                               lead_mask);
+                                               lead_mask, expert_cache.get());
                 const std::int32_t h_ext = K_tree;
                 const std::int32_t h_len = start_pos[0] + 1;
                 const std::int32_t h_anc = lanes[lane_ids[0]].last;
@@ -5260,7 +5402,8 @@ public:
                                                    &argmax_t, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
                                                    &moe_side, bg, options.fast_paths, nullptr,
-                                                   nullptr, nullptr, nullptr, lead_mask);
+                                                   nullptr, nullptr, nullptr, lead_mask,
+                                                   expert_cache.get());
                 } else {
                     Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_tot});
                     execution::BatchDecodeGraph* bg =
@@ -5274,7 +5417,8 @@ public:
                                                    nullptr, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
                                                    &moe_side, bg, options.fast_paths, nullptr,
-                                                   nullptr, nullptr, nullptr, lead_mask);
+                                                   nullptr, nullptr, nullptr, lead_mask,
+                                                   expert_cache.get());
                     ops::argmax(lg_t, argmax_t, vocab, stream);
                 }
             }
@@ -5379,7 +5523,8 @@ public:
                                                    nullptr, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
                                                    &moe_side, bg, options.fast_paths, nullptr,
-                                                   &compact_out, nullptr, nullptr, lead_mask);
+                                                   &compact_out, nullptr, nullptr, lead_mask,
+                                                   expert_cache.get());
                 } else {
                     lg_t = Tensor(d_verify_logits, logit_dtype(), {vocab, T_tot});
                     execution::BatchDecodeGraph* bg =
@@ -5393,7 +5538,8 @@ public:
                                                    nullptr, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
                                                    &moe_side, bg, options.fast_paths, nullptr,
-                                                   nullptr, nullptr, nullptr, lead_mask);
+                                                   nullptr, nullptr, nullptr, lead_mask,
+                                                   expert_cache.get());
                 }
             }
             if (any_constrained) {
@@ -5668,7 +5814,8 @@ public:
                                                &argmax_t, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                0xFFFFU, &moe_side, bg, options.fast_paths,
-                                               dflash_sink_ptr());
+                                               dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
+                                               expert_cache.get());
             } else {
                 Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_grid});
                 execution::BatchDecodeGraph* bg =
@@ -5681,7 +5828,8 @@ public:
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                0xFFFFU, &moe_side, bg, options.fast_paths,
-                                               dflash_sink_ptr());
+                                               dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
+                                               expert_cache.get());
                 ops::argmax(lg_t, argmax_t, vocab, stream);
             }
             std::array<TokenId, 16> h_targets{};
@@ -5744,7 +5892,8 @@ public:
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                0xFFFFULL, &moe_side, bg, options.fast_paths,
-                                               dflash_sink_ptr(), &compact_out);
+                                               dflash_sink_ptr(), &compact_out, nullptr, nullptr,
+                                               0ULL, expert_cache.get());
             } else {
                 lg_t = Tensor(d_verify_logits, logit_dtype(), {vocab, T_grid});
                 execution::BatchDecodeGraph* bg =
@@ -5757,7 +5906,8 @@ public:
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                0xFFFFULL, &moe_side, bg, options.fast_paths,
-                                               dflash_sink_ptr());
+                                               dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
+                                               expert_cache.get());
             }
             std::uint64_t dead_bits = 0ULL;
             if (row_constrained) {
@@ -5980,7 +6130,8 @@ public:
             execution::batch_trunk_forward(params, config, B, 1, ids_t, hid_t, nullptr, &argmax_t,
                                            *arena, execution, st_ptrs.data(), nullptr, false,
                                            0xFFU, &moe_side, bg, options.fast_paths,
-                                           dflash_sink_ptr());
+                                           dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
+                                           expert_cache.get());
             if (dflash2_draft_tokens > 0U) {
                 std::array<std::int32_t, kMaximumConcurrency> ones{};
                 ones.fill(1);
@@ -6040,7 +6191,8 @@ public:
                 execution::batch_trunk_forward(params, config, B, 1, ids_t, hid_t, nullptr,
                                                nullptr, *arena, execution, st_ptrs.data(), nullptr,
                                                false, 0xFFULL, &moe_side, bg, options.fast_paths,
-                                               dflash_sink_ptr(), &compact_out);
+                                               dflash_sink_ptr(), &compact_out, nullptr, nullptr,
+                                               0ULL, expert_cache.get());
                 if (dflash2_draft_tokens > 0U) {
                     std::array<std::int32_t, kMaximumConcurrency> ones{};
                     ones.fill(1);
@@ -6124,7 +6276,8 @@ public:
                 execution::batch_trunk_forward(params, config, B, 1, ids_t, hid_t, &batch_logits,
                                                nullptr, *arena, execution, st_ptrs.data(), nullptr,
                                                false, 0xFFULL, &moe_side, bg, options.fast_paths,
-                                               dflash_sink_ptr());
+                                               dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
+                                               expert_cache.get());
                 if (dflash2_draft_tokens > 0U) {
                     std::array<std::int32_t, kMaximumConcurrency> ones{};
                     ones.fill(1);
@@ -6257,7 +6410,7 @@ public:
                            "the forced feed ids copy");
                 execution::prefill_forward(params, config, ids_t, hid_t, nullptr, *arena, execution,
                                            &st, &moe_side, options.fast_paths, nullptr,
-                                           dflash_sink_ptr());
+                                           dflash_sink_ptr(), expert_cache.get());
                 if (dflash2_draft_tokens > 0U) {
                     materialize_dflash2_single(idx, p0, cnt);
                 }
@@ -6648,11 +6801,13 @@ public:
             const auto vision_ov = build_chunk_vision_overlay(lane, begin, count, *arena);
             if (options.lossless) {
                 execution::lossless_trunk_forward(params, ids_part, &st, hidden_part, *arena,
-                                                  stream, options.design_reference);
+                                                  stream, options.design_reference, nullptr, -1,
+                                                  expert_cache.get());
             } else {
                 execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
                                            execution, &st, &moe_side, options.fast_paths,
-                                           vision_ov ? &(*vision_ov) : nullptr, dflash_sink_ptr());
+                                           vision_ov ? &(*vision_ov) : nullptr, dflash_sink_ptr(),
+                                           expert_cache.get());
             }
             if (dflash2_draft_tokens > 0U) {
                 materialize_dflash2_single(idx, static_cast<std::int32_t>(begin),
@@ -6768,7 +6923,8 @@ public:
             execution::PromptHiddenStatesSink* sink_ptr = score_opts.prompt_hidden_states ? &sink : nullptr;
             execution::lossless_trunk_forward(params, ids_dev, nullptr, all_hidden, *arena, stream,
                                               options.design_reference, sink_ptr,
-                                              static_cast<std::int32_t>(scored_begin));
+                                              static_cast<std::int32_t>(scored_begin),
+                                              expert_cache.get());
             CUDA_CHECK(cudaMemcpyAsync(
                 scored_hidden.data,
                 static_cast<const std::uint8_t*>(all_hidden.data) + static_cast<std::size_t>(scored_begin) * col_bytes,
@@ -6810,7 +6966,8 @@ public:
                                            cudaMemcpyHostToDevice, stream));
                 Tensor chunk_hidden = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(chunk)});
                 execution::prefill_forward(params, config, ids_dev, chunk_hidden, nullptr, *arena,
-                                           execution, &states[0], nullptr, options.fast_paths);
+                                           execution, &states[0], nullptr, options.fast_paths,
+                                           nullptr, nullptr, expert_cache.get());
                 const std::uint32_t ov_begin = std::max(off, scored_begin);
                 const std::uint32_t ov_end = std::min(off + chunk, m);
                 if (ov_begin < ov_end) {
@@ -7093,6 +7250,10 @@ void Program::fail_all_cleanup() noexcept { impl_->release_all(); }
 bool Program::recover_after_failure() noexcept { return impl_->recover(); }
 void Program::shutdown_cleanup() noexcept { impl_->release_all(); }
 void Program::set_maintenance_waker(std::function<void()> waker) { impl_->set_waker(std::move(waker)); }
+std::optional<ExpertCacheTotals> Program::expert_cache_totals() const noexcept {
+    if (impl_->expert_cache != nullptr) { return impl_->expert_cache->totals(); }
+    return std::nullopt;
+}
 HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->prefix_stats(); }
 PhysicalUsageSnapshot Program::physical_usage() const noexcept { return impl_->physical_usage(); }
 bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) { return impl_->reclaim(shortage); }

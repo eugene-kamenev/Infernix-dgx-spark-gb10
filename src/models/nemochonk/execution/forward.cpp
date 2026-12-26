@@ -3,6 +3,7 @@
 // dual-stream shortcut MXFP4 MoE, screened FP8 head, and segmented CUDA Graphs.
 
 #include "models/nemochonk/execution/forward.h"
+#include "models/nemochonk/execution/expert_cache.h"
 
 #include "models/nemochonk/execution/decode.h"
 
@@ -569,11 +570,15 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
                      bool allow_draft_prune = false, std::uint64_t base_token_mask = ~0ULL,
                      const ForwardFastPaths& fast = {}, bool causal_decay = true,
                      std::int32_t batch_lanes = 1, std::uint64_t lead_token_mask = 0ULL,
-                     std::int32_t out_topk_override = 0, float mass_cap_override = -1.0F) {
-    const auto& t              = c.text;
-    const std::int32_t tokens  = shortcut.ne[1];
-    const std::int32_t inter   = static_cast<std::int32_t>(t.moe.intermediate);
-    const std::int32_t latent  = static_cast<std::int32_t>(t.moe.latent);
+                     std::int32_t out_topk_override = 0, float mass_cap_override = -1.0F,
+                     NemoChonkExpertCache* expert_cache = nullptr) {
+    if (m.offloaded && expert_cache == nullptr) {
+        throw std::invalid_argument("nemochonk forward: offloaded experts require an expert cache");
+    }
+    const auto& t             = c.text;
+    const std::int32_t tokens = shortcut.ne[1];
+    const std::int32_t inter  = static_cast<std::int32_t>(t.moe.intermediate);
+    const std::int32_t latent = static_cast<std::int32_t>(t.moe.latent);
     const std::int32_t experts = static_cast<std::int32_t>(t.moe.experts);
     const std::int32_t top_k   = static_cast<std::int32_t>(t.moe.top_k);
     const std::int32_t eff_k =
@@ -586,6 +591,9 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
     ops::sigmoid_router(shortcut, m.gate, m.router_biases, idx, wt, experts, top_k,
                         t.moe.routed_scale, arena, stream, fast.router_mma, mass_cap_override,
                         eff_k);
+    if (expert_cache != nullptr && m.offloaded) {
+        expert_cache->prepare_layer_experts(m, idx, tokens, stream);
+    }
     Tensor routed_in = project(m.routed_down_proj, shortcut, tokens, arena, stream, fast);
     if (routed_in.ne[0] != latent) {
         throw std::invalid_argument("nemochonk forward: routed_down_proj width differs from the latent size");
@@ -642,14 +650,15 @@ void moe_fork_side(const Config& c, const MoeParameters& m, const Tensor& shortc
                    bool allow_draft_prune, std::uint64_t base_token_mask,
                    const ForwardFastPaths& fast = {}, bool causal_decay = true,
                    std::int32_t batch_lanes = 1, std::uint64_t lead_token_mask = 0ULL,
-                   std::int32_t out_topk_override = 0, float mass_cap_override = -1.0F) {
+                   std::int32_t out_topk_override = 0, float mass_cap_override = -1.0F,
+                   NemoChonkExpertCache* expert_cache = nullptr) {
     if (cudaEventRecord(side.ev_shortcut_ready, main_stream) != cudaSuccess ||
         cudaStreamWaitEvent(side.stream, side.ev_shortcut_ready, 0) != cudaSuccess) {
         throw std::runtime_error("nemochonk: MoE side-stream fork failed");
     }
     moe_routed_into(c, m, shortcut, routed_out, *side.arena, side.stream, allow_draft_prune,
                     base_token_mask, fast, causal_decay, batch_lanes, lead_token_mask,
-                    out_topk_override, mass_cap_override);
+                    out_topk_override, mass_cap_override, expert_cache);
     if (cudaEventRecord(side.ev_moe_done, side.stream) != cudaSuccess) {
         throw std::runtime_error("nemochonk: MoE side-stream done record failed");
     }
@@ -664,22 +673,24 @@ void moe_join_side(cudaStream_t main_stream, MoeSideStream& side) {
 void moe_ffn_params(const Config& c, const MoeParameters& m, const Tensor& shortcut,
                     const Tensor& ffn_in, Tensor& update, WorkspaceArena& arena,
                     DeviceExecutionView execution, bool allow_draft_prune = false,
-                    std::uint64_t base_token_mask = ~0ULL, const ForwardFastPaths& fast = {}) {
+                    std::uint64_t base_token_mask = ~0ULL, const ForwardFastPaths& fast = {},
+                    NemoChonkExpertCache* expert_cache = nullptr) {
     const cudaStream_t stream = execution.stream;
     const std::int32_t tokens = ffn_in.ne[1];
     const std::int32_t hidden = static_cast<std::int32_t>(c.text.hidden_size);
     auto scope                = arena.scope();
     Tensor routed_out         = alloc_bf16(arena, hidden, tokens);
     moe_routed_into(c, m, shortcut, routed_out, arena, stream, allow_draft_prune, base_token_mask,
-                    fast);
+                    fast, true, 1, 0ULL, 0, -1.0F, expert_cache);
     moe_shared_into(c, m, ffn_in, update, arena, stream, fast);
     ops::residual_add(routed_out, update, stream);
 }
 
 void moe_ffn(const Config& c, const LayerParameters& lp, const Tensor& shortcut, const Tensor& ffn_in,
              Tensor& update, WorkspaceArena& arena, DeviceExecutionView execution,
-             const ForwardFastPaths& fast = {}) {
-    moe_ffn_params(c, lp.moe, shortcut, ffn_in, update, arena, execution, false, 0xFFU, fast);
+             const ForwardFastPaths& fast = {}, NemoChonkExpertCache* expert_cache = nullptr) {
+    moe_ffn_params(c, lp.moe, shortcut, ffn_in, update, arena, execution, false, 0xFFU, fast,
+                   expert_cache);
 }
 
 void capture_dflash_tap(const DFlashFeatureSink* sink, std::int32_t layer, const Tensor& src,
@@ -705,7 +716,11 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
                        SequenceState* state, std::int32_t start_position,
                        GdpReplayRecord* replay = nullptr, MoeSideStream* moe_side = nullptr,
                        const ForwardFastPaths& fast = {}, const VisionOverlay* vision = nullptr,
-                       const DFlashFeatureSink* features = nullptr) {
+                       const DFlashFeatureSink* features = nullptr,
+                       NemoChonkExpertCache* expert_cache = nullptr) {
+    if (p.has_offloaded_experts && expert_cache == nullptr) {
+        throw std::invalid_argument("nemochonk forward: offloaded experts require an expert cache");
+    }
     const auto& t = c.text;
     const cudaStream_t stream = execution.stream;
     const std::int32_t tokens = ids.ne[0];
@@ -769,7 +784,8 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
         Tensor routed_out;
         if (lp.is_moe && use_side && lp.has_ffn) {
             routed_out = alloc_bf16(arena, hidden_size, tokens);
-            moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU, fast);
+            moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU, fast,
+                          true, 1, 0ULL, 0, -1.0F, expert_cache);
         }
         LayerDecodeState* layer_state = state != nullptr ? &state->layers[static_cast<std::size_t>(layer)] : nullptr;
         if (lp.is_gdp) {
@@ -798,7 +814,7 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
                     moe_join_side(stream, *moe_side);
                     ops::residual_add(routed_out, update, stream);
                 } else {
-                    moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution, fast);
+                    moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution, fast, expert_cache);
                 }
             } else {
                 dense_ffn(c, lp, ffn_in, update, arena, stream, fast);
@@ -1589,24 +1605,25 @@ void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t cap
 void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                      SequenceState* state, MoeSideStream* moe_side, const ForwardFastPaths& fast,
-                     const VisionOverlay* vision, const DFlashFeatureSink* features) {
+                     const VisionOverlay* vision, const DFlashFeatureSink* features,
+                     NemoChonkExpertCache* expert_cache) {
     const std::int32_t start_position = state != nullptr ? state->position : 0;
     if (state != nullptr && (start_position < 0 || start_position + ids.ne[0] > state->capacity)) {
         throw std::invalid_argument("nemochonk prefill: sequence exceeds state capacity");
     }
     run_trunk_forward(p, c, ids, hidden, logits, arena, execution, state, start_position, nullptr,
-                      moe_side, fast, vision, features);
+                      moe_side, fast, vision, features, expert_cache);
 }
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState& state, GdpReplayRecord* replay, const ForwardFastPaths& fast,
-                    const DFlashFeatureSink* features) {
+                    const DFlashFeatureSink* features, NemoChonkExpertCache* expert_cache) {
     if (state.position < 0 || state.position + ids.ne[0] > state.capacity) {
         throw std::invalid_argument("nemochonk verify: sequence exceeds state capacity");
     }
     run_trunk_forward(p, c, ids, hidden, logits, arena, execution, &state, state.position, replay,
-                      nullptr, fast, nullptr, features);
+                      nullptr, fast, nullptr, features, expert_cache);
 }
 
 BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
@@ -1718,7 +1735,11 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                          BatchDecodeGraph* graph, const ForwardFastPaths& fast,
                          const DFlashFeatureSink* features, CompactHeadOutput* compact_out,
                          const Tensor* tree_rows, const Tensor* tree_masks,
-                         std::uint64_t lead_token_mask) {
+                         std::uint64_t lead_token_mask, NemoChonkExpertCache* expert_cache) {
+    if (p.has_offloaded_experts && expert_cache == nullptr) {
+        throw std::invalid_argument("nemochonk batch_trunk_forward: offloaded experts require an expert cache");
+    }
+    if (p.has_offloaded_experts) { graph = nullptr; }
     const auto& t                    = c.text;
     const cudaStream_t stream        = execution.stream;
     const std::int32_t tokens        = lanes * tokens_per_lane;
@@ -2260,7 +2281,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             if (lp.has_ffn && use_side) {
                 moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
                               allow_draft_prune, base_token_mask, fast, tree_rows == nullptr,
-                              lanes, lead_token_mask);
+                              lanes, lead_token_mask, 0, -1.0F, expert_cache);
                 side_forked = true;
             }
         }
@@ -2329,7 +2350,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                 } else {
                     moe_routed_into(c, lp.moe, shortcut, routed_out, arena, stream,
                                     allow_draft_prune, base_token_mask, fast, tree_rows == nullptr,
-                                    lanes, lead_token_mask);
+                                    lanes, lead_token_mask, 0, -1.0F, expert_cache);
                     moe_shared_into(c, lp.moe, ffn_in, update, arena, stream, fast);
                     ops::residual_add(routed_out, update, stream);
                 }
@@ -2519,7 +2540,12 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                     SequenceState* const* states, MoeSideStream* moe_side, MtpStepGraph* graph,
                     const ForwardFastPaths& fast, Tensor* screened_top_rows,
                     Tensor* screened_top_logprobs, Tensor* screened_conf,
-                    std::int32_t intra_round_reuse_win, MtpSampledDraftArgs* sampled_draft) {
+                    std::int32_t intra_round_reuse_win, MtpSampledDraftArgs* sampled_draft,
+                    NemoChonkExpertCache* expert_cache) {
+    if (p.has_offloaded_experts && expert_cache == nullptr) {
+        throw std::invalid_argument("nemochonk mtp: offloaded experts require an expert cache");
+    }
+    if (p.has_offloaded_experts) { graph = nullptr; }
     if (!p.mtp.has_value() || p.mtp->layers.empty()) {
         throw std::invalid_argument("nemochonk mtp: MTP parameters are not loaded");
     }
@@ -2847,7 +2873,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     Tensor routed_out = alloc_bf16(arena, h, lanes);
     if (use_side) {
         moe_fork_side(c, ml.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU, fast, true,
-                      lanes, 0ULL, mtp_eff_topk, mtp_eff_mass_cap);
+                      lanes, 0ULL, mtp_eff_topk, mtp_eff_mass_cap, expert_cache);
     }
 
     Tensor q = alloc_bf16(arena, ml.attention.wq.weight.n, lanes);
@@ -2900,7 +2926,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         ops::residual_add(routed_out, ffn_out, stream);
     } else {
         moe_routed_into(c, ml.moe, shortcut, routed_out, arena, stream, false, 0xFFU, fast, true,
-                        lanes, 0ULL, mtp_eff_topk, mtp_eff_mass_cap);
+                        lanes, 0ULL, mtp_eff_topk, mtp_eff_mass_cap, expert_cache);
         moe_shared_into(c, ml.moe, ffn_in, ffn_out, arena, stream, fast);
         ops::residual_add(routed_out, ffn_out, stream);
     }
@@ -2941,10 +2967,12 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
 
 void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const Tensor& prev_hidden,
               Tensor& out_hidden, Tensor* logits, WorkspaceArena& arena,
-              DeviceExecutionView execution, SequenceState& state, const ForwardFastPaths& fast) {
+              DeviceExecutionView execution, SequenceState& state, const ForwardFastPaths& fast,
+              NemoChonkExpertCache* expert_cache) {
     SequenceState* st_ptr = &state;
     mtp_step_batch(p, c, 1, token, prev_hidden, out_hidden, logits, nullptr, arena, execution,
-                   &st_ptr, nullptr, nullptr, fast);
+                   &st_ptr, nullptr, nullptr, fast, nullptr, nullptr, nullptr, 0, nullptr,
+                   expert_cache);
 }
 
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
@@ -3134,7 +3162,7 @@ void mtp_append_history_batch(const Parameters& p, const Config& c, std::int32_t
 
 void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                    SequenceState& state, DecodeGraph* graph) {
+                    SequenceState& state, DecodeGraph* graph, NemoChonkExpertCache* expert_cache) {
     const auto& t                    = c.text;
     const cudaStream_t stream        = execution.stream;
     const std::int32_t hidden_size   = static_cast<std::int32_t>(t.hidden_size);
@@ -3150,6 +3178,7 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
         !hidden.is_contiguous()) {
         throw std::invalid_argument("nemochonk decode: hidden must be contiguous BF16 [H, 1]");
     }
+    if (p.has_offloaded_experts) { graph = nullptr; }
     if (graph != nullptr) {
         void* state_key  = state_key_of(state);
         void* logits_ptr = logits != nullptr ? logits->data : nullptr;
@@ -3331,7 +3360,8 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
     if (cudaMemcpyAsync(ids.data, &host_token, 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         throw std::runtime_error("nemochonk decode: the token upload failed");
     }
-    run_trunk_forward(p, c, ids, hidden, logits, arena, execution, &state, state.position, nullptr);
+    run_trunk_forward(p, c, ids, hidden, logits, arena, execution, &state, state.position, nullptr,
+                      nullptr, ForwardFastPaths{}, nullptr, nullptr, expert_cache);
 }
 
 } // namespace infernix::models::nemochonk::execution

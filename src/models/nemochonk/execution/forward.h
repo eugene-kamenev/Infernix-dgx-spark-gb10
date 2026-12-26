@@ -18,6 +18,7 @@ struct SequenceState;
 struct MoeSideStream;
 struct BatchDecodeGraph;
 struct MtpStepGraph;
+class NemoChonkExpertCache;
 
 // Optional DFlash2 target-feature capture sink (block_readout taps): captures each tapped block's
 // completed normed readout (`attn_in` for layers < N-1, `hidden` for layer N-1) into contiguous
@@ -72,13 +73,15 @@ void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Te
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                      SequenceState* state = nullptr, MoeSideStream* moe_side = nullptr,
                      const ForwardFastPaths& fast = {}, const VisionOverlay* vision = nullptr,
-                     const DFlashFeatureSink* features = nullptr);
+                     const DFlashFeatureSink* features = nullptr,
+                     NemoChonkExpertCache* expert_cache = nullptr);
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState& state, GdpReplayRecord* replay = nullptr,
                     const ForwardFastPaths& fast = {},
-                    const DFlashFeatureSink* features = nullptr);
+                    const DFlashFeatureSink* features = nullptr,
+                    NemoChonkExpertCache* expert_cache = nullptr);
 
 // Batched multi-lane decode/verify forward across `lanes` sequences (each `tokens_per_lane`
 // contiguous tokens, `lanes * tokens_per_lane <= 64`): shares all 40 layers' dense & MoE weights,
@@ -108,7 +111,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                          CompactHeadOutput* compact_out = nullptr,
                          const Tensor* tree_rows = nullptr,
                          const Tensor* tree_masks = nullptr,
-                         std::uint64_t lead_token_mask = 0ULL);
+                         std::uint64_t lead_token_mask = 0ULL,
+                         NemoChonkExpertCache* expert_cache = nullptr);
 
 // Commit `kept` verified tokens from `*replay` onto all GDP layers' live states in one batch.
 void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStream_t stream);
@@ -133,7 +137,7 @@ void compact_dsa_tree_kv(const Config& c, SequenceState& state, std::int32_t sta
 void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const Tensor& prev_hidden,
               Tensor& out_hidden, Tensor* logits, WorkspaceArena& arena,
               DeviceExecutionView execution, SequenceState& state,
-              const ForwardFastPaths& fast = {});
+              const ForwardFastPaths& fast = {}, NemoChonkExpertCache* expert_cache = nullptr);
 
 // Batched multi-lane MTP draft step across `lanes` sequences (`lanes <= 8`), sharing MTP weights,
 // supporting dual-stream MoE, screened-head argmax or screened top-n logprobs, and 2-segment
@@ -157,7 +161,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                     MtpStepGraph* graph = nullptr, const ForwardFastPaths& fast = {},
                     Tensor* screened_top_rows = nullptr, Tensor* screened_top_logprobs = nullptr,
                     Tensor* screened_conf = nullptr, std::int32_t intra_round_reuse_win = 0,
-                    MtpSampledDraftArgs* sampled_draft = nullptr);
+                    MtpSampledDraftArgs* sampled_draft = nullptr,
+                    NemoChonkExpertCache* expert_cache = nullptr);
 
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
                         const Tensor& prev_hiddens, WorkspaceArena& arena,

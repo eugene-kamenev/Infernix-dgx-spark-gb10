@@ -19,8 +19,8 @@ public:
     void rejected();
     void failed(bool cancelled);
     void response_failed();
-    // A Chat Completions request's tool-call turns sent without reasoning, and those restored
-    // (--restore-tool-reasoning).
+    // An OpenAI Chat Completions or Responses request's tool-call turns sent without reasoning, and
+    // those restored (--restore-tool-reasoning).
     void reasoning(std::size_t missing, std::size_t restored);
     [[nodiscard]] std::string render(const RuntimeStats& runtime, bool ready) const;
 

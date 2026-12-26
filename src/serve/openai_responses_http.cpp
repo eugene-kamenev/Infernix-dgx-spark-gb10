@@ -209,6 +209,35 @@ void commit_stored_response(OpenAIResponsesStore& store, PendingResponseStorage 
     store.put(std::move(stored));
 }
 
+struct RememberedReasoning {
+    std::vector<std::string> call_ids;
+    std::string reasoning;
+};
+
+std::vector<RememberedReasoning>
+extract_output_reasoning(std::span<const ChatTurn> output_history) {
+    std::vector<RememberedReasoning> entries;
+    for (const ChatTurn& turn : output_history) {
+        if (turn.role != ChatRole::Assistant || turn.tool_calls.empty() ||
+            turn.reasoning_content.empty()) {
+            continue;
+        }
+        RememberedReasoning entry;
+        entry.call_ids.reserve(turn.tool_calls.size());
+        for (const ToolCall& call : turn.tool_calls) { entry.call_ids.push_back(call.id); }
+        entry.reasoning = turn.reasoning_content;
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+void remember_output_reasoning(ReasoningStore& store,
+                               std::span<const RememberedReasoning> entries) {
+    for (const RememberedReasoning& entry : entries) {
+        store.remember(entry.call_ids, entry.reasoning);
+    }
+}
+
 OpenAIResponsesRuntimeValues runtime_values(const PreparedRequest& prepared,
                                             const GenerationOutcome* outcome = nullptr) {
     OpenAIResponsesRuntimeValues runtime;
@@ -392,6 +421,21 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         write_openai_error(res, internal_error(exception));
         return;
     }
+    // Tool-call turns sent back without their reasoning: counted, and with --restore-tool-reasoning
+    // given the reasoning this server generated for them.
+    const ReasoningRestore reasoning =
+        options_.restore_tool_reasoning
+            ? reasoning_store_.restore(resolved.generation.messages)
+            : ReasoningRestore{.missing = count_missing_reasoning(resolved.generation.messages)};
+    metrics_.reasoning(reasoning.missing, reasoning.restored);
+    if (options_.restore_tool_reasoning && request.store) {
+        (void)reasoning_store_.restore(request.prompt.input_turns);
+    }
+    const auto remember_reasoning = [this](std::span<const RememberedReasoning> entries) {
+        if (options_.restore_tool_reasoning) {
+            remember_output_reasoning(reasoning_store_, entries);
+        }
+    };
 
     const std::uint64_t req_id = ++request_seq_;
     const RequestLogMetadata metadata{
@@ -496,6 +540,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             return;
         }
 
+        const std::vector<RememberedReasoning> remembered =
+            options_.restore_tool_reasoning
+                ? extract_output_reasoning(response->output_history)
+                : std::vector<RememberedReasoning>{};
         PendingResponseStorage storage;
         storage.input_turns      = std::move(request.prompt.input_turns);
         storage.input_items      = std::move(request.prompt.input_items);
@@ -520,6 +568,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         try {
             set_ngram_generation_header(res, rounds.final_outcome.ngram_archive);
             set_owned_json_content(res, response->body.dump(), prepared.lifetime);
+            remember_reasoning(remembered);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(make_internal_request_failure(
                 RequestFailurePhase::ResponseRender, exception.what()));
@@ -561,8 +610,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, stream, id, lifecycle, search_request,
-             continuation_preparer](std::size_t, httplib::DataSink& sink) -> bool {
+            [this, stream, id, lifecycle, search_request, continuation_preparer,
+             remember_reasoning](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
@@ -665,6 +714,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     return send_failed(error);
                 }
 
+                const std::vector<RememberedReasoning> remembered =
+                    options_.restore_tool_reasoning
+                        ? extract_output_reasoning(finished->response.output_history)
+                        : std::vector<RememberedReasoning>{};
                 try {
                     commit_stored_response(openai_responses_store_, std::move(stream->storage), id,
                                            finished->response.body,
@@ -700,8 +753,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     transport.write(finished->events_before_terminal);
                     transport.write(terminal);
                     sink.done();
+                    remember_reasoning(remembered);
                     return true;
                 } catch (const ClientDisconnected&) {
+                    remember_reasoning(remembered);
                     lifecycle->response_failure(
                         make_client_disconnected_failure(RequestFailurePhase::Transport));
                     return false;
@@ -730,6 +785,9 @@ void HttpServer::handle_response_input_tokens(const httplib::Request& req, httpl
         request.model = resolve_openai_model(request.model, public_model_id_, options_.any_model_name);
         OpenAIResponsesResolvedPrompt resolved =
             resolve_openai_responses_prompt(request, openai_responses_store_);
+        if (options_.restore_tool_reasoning) {
+            (void)reasoning_store_.restore(resolved.generation.messages);
+        }
         const int tokens = service_->count_prompt_tokens(
             resolved.generation, [&req] { return client_disconnected(req); });
         res.set_content(make_openai_response_input_tokens_body(tokens), "application/json");
