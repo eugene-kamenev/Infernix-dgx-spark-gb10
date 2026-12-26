@@ -185,7 +185,7 @@ int run_attention(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         failures += run_shape("muse attention A16", ActivationCompute::A16, make_nvfp4_mul_weight,
                               {n, k, seed, Comparison::Sampled, true, calls, pattern});
     }
-    constexpr int kWidest = 130;
+    constexpr int kWidest = 258;
     Problem p(n, k, seed + 3);
     const auto bits = activations(k, kWidest, seed + 4);
     DeviceBuffer input(bits.size() * sizeof(bits[0])), output(static_cast<std::size_t>(n) * kWidest * 2);
@@ -194,7 +194,7 @@ int run_attention(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     const auto policy = ops::LinearPolicy::A16ColumnInvariant;
     const auto widest = run(p.weight, input, output, arena, policy, 0, kWidest);
     return failures + check_widths("muse attention [" + std::to_string(n) + "," + std::to_string(k) + "] invariant",
-                                   p.weight, input, output, arena, policy, {1, 2, 5, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128},
+                                   p.weight, input, output, arena, policy, {1, 2, 5, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 256},
                                    widest);
 }
 

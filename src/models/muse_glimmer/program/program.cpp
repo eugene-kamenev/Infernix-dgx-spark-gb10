@@ -194,18 +194,17 @@ void Program::stage_startup_call(std::uint32_t batch, std::uint32_t width, bool 
 }
 
 void Program::measure_rounds() {
-    bool awake      = false;
     const auto time = [&](auto&& launch) {
         double best = 0;
-        for (int run = 0; run < (awake ? 1 : 2); ++run) { // the first of all also wakes the clocks
+        // Run 1 warmup launch to settle clocks/caches, then take the minimum of 2 timed runs.
+        for (int run = 0; run < 3; ++run) {
             device_.synchronize();
             const auto began = std::chrono::steady_clock::now();
             launch();
             device_.synchronize();
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
-            best            = run == 0 ? ms : std::min(best, ms);
+            if (run == 1 || (run == 2 && ms < best)) { best = ms; }
         }
-        awake = true;
         return best;
     };
     std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};

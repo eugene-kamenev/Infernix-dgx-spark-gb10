@@ -96,13 +96,11 @@ struct MuseGlimmerNvfp4Shape {
         if (tokens <= 24)
             return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<24, 8, 1>>(x, w, y,
                                                                                           stream);
-        if (tokens <= 32) {
-            if constexpr (N == 6656 && K == 4096) {
+        if constexpr (N == 6656 && K == 4096) {
+            if (tokens <= 32) {
                 return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 8, 2, 2>>(
                     x, w, y, stream);
             }
-            return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<32, 8, 1>>(x, w, y,
-                                                                                          stream);
         }
         nvfp4_linear_invariant_ring<Geometry, 8>(x, w, y, stream);
     }

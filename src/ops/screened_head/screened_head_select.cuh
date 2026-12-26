@@ -59,6 +59,36 @@ __device__ __forceinline__ void list_insert(float (&best)[kListLength], int (&be
     }
 }
 
+// Strided shared-memory counterpart of list_insert: thread c accesses [j * stride + c] with zero
+// bank conflicts when stride is a multiple of 32.
+__device__ __forceinline__ void list_insert_strided(float* best, int* best_row, int stride, float v,
+                                                    int row) {
+    if (!ranks_above(v, row, best[(kListLength - 1) * stride],
+                     best_row[(kListLength - 1) * stride])) {
+        return;
+    }
+    bool placed = false;
+#pragma unroll
+    for (int i = kListLength - 1; i > 0; --i) {
+        if (!placed) {
+            const float prev   = best[(i - 1) * stride];
+            const int prev_row = best_row[(i - 1) * stride];
+            if (ranks_above(v, row, prev, prev_row)) {
+                best[i * stride]     = prev;
+                best_row[i * stride] = prev_row;
+            } else {
+                best[i * stride]     = v;
+                best_row[i * stride] = row;
+                placed               = true;
+            }
+        }
+    }
+    if (!placed) {
+        best[0]     = v;
+        best_row[0] = row;
+    }
+}
+
 // ---- Selection (one CTA of kSelectThreads per column)
 
 struct SelectShared {

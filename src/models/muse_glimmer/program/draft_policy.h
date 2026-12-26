@@ -118,6 +118,7 @@ inline constexpr std::size_t kContextBuckets = 4;
 // A call's time: a startup measurement until a round's own.
 struct CallTime {
     double ms     = 0; // 0: not measured
+    double seeded = 0; // startup estimate, retained to keep unmeasured wider trees monotonic
     bool measured = false;
     void observe(double now) noexcept {
         // One stalled round may not put a call out of reach: nothing measures again what is never chosen.
@@ -157,10 +158,16 @@ public:
 
     // A startup time: the estimate until a round's own.
     void seed(Call call, double ms) noexcept {
-        for (std::size_t b = 0; b < kContextBuckets; ++b) { time(b, call) = {ms, false}; }
+        for (std::size_t b = 0; b < kContextBuckets; ++b) { time(b, call) = {ms, ms, false}; }
     }
     // A round's time; `position`: its longest lane's.
-    void observe(Call call, std::uint32_t position, double ms) noexcept { time(context_bucket(position), call).observe(ms); }
+    void observe(Call call, std::uint32_t position, double ms) noexcept {
+        const std::size_t b = context_bucket(position);
+        time(b, call).observe(ms);
+        if (call.kind == Call::Kind::Tree || call.kind == Call::Kind::Plain) {
+            lift_unmeasured_trees(b);
+        }
+    }
     [[nodiscard]] double milliseconds(Call call, std::uint32_t position) const noexcept {
         const double ms = const_cast<DraftPolicy*>(this)->time(context_bucket(position), call).ms;
         if (ms > 0) { return ms; }
@@ -301,6 +308,29 @@ private:
     }
     [[nodiscard]] static bool waited(const Lane& lane, std::uint32_t part) noexcept {
         return !lane.copies && lane.history->skipped != 0 && part * lane.history->skipped >= lane.history->wait;
+    }
+    // Keep unmeasured wider trees in bucket `b` from appearing cheaper than narrower measured
+    // plain/tree calls in the same bucket (which include real context KV and draw() overhead).
+    void lift_unmeasured_trees(std::size_t b) noexcept {
+        for (std::size_t s = 0; s < rows_.size(); ++s) {
+            CallTime& target = time(b, tree(s));
+            if (target.measured || target.seeded <= 0) { continue; }
+            double floor = target.seeded;
+            for (std::size_t s0 = 0; s0 < s; ++s0) {
+                const CallTime& narrower = time(b, tree(s0));
+                if (narrower.measured && narrower.seeded > 0) {
+                    floor = std::max(floor, narrower.ms + std::max(0.0, target.seeded - narrower.seeded));
+                }
+            }
+            const std::uint32_t cols = rows_[s] * kRowColumns;
+            for (std::size_t lanes = 1; lanes <= lanes_ && lanes <= cols; ++lanes) {
+                const CallTime& narrower = time(b, plain(lanes));
+                if (narrower.measured && narrower.seeded > 0) {
+                    floor = std::max(floor, narrower.ms + std::max(0.0, target.seeded - narrower.seeded));
+                }
+            }
+            target.ms = floor;
+        }
     }
     [[nodiscard]] CallTime& time(std::size_t bucket, Call call) noexcept {
         const std::size_t stride = calls_.size() / kContextBuckets;

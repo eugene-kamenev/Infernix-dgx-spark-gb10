@@ -422,6 +422,21 @@ void times() {
     const DraftPolicy empty({2, 4}, 2);
     require(empty.milliseconds(DraftPolicy::tree(1), 0) > empty.milliseconds(DraftPolicy::plain(1), 0) && empty.milliseconds(DraftPolicy::proposal(1, 0), 0) > 0,
             "unmeasured times are not ordered");
+    // Observing a slower tree(1) in bucket 1 (16K context) must lift unmeasured wider trees in that
+    // bucket without inverting them or leaking into other context buckets / proposals / plain calls.
+    DraftPolicy mono = policy(2, 0.1);
+    const double b1_tree2_seed = mono.milliseconds(DraftPolicy::tree(2), 16384);
+    const double b2_tree2_seed = mono.milliseconds(DraftPolicy::tree(2), 40000);
+    mono.observe(DraftPolicy::tree(1), 16384, 20.0);
+    const double b1_tree1 = mono.milliseconds(DraftPolicy::tree(1), 16384);
+    const double b1_tree2 = mono.milliseconds(DraftPolicy::tree(2), 16384);
+    const double b1_tree3 = mono.milliseconds(DraftPolicy::tree(3), 16384);
+    require(b1_tree2 > b1_tree1 && b1_tree3 > b1_tree2 && b1_tree2 > b1_tree2_seed,
+            "unmeasured wider trees inverted below a slower measured tree in the same bucket");
+    require(mono.milliseconds(DraftPolicy::tree(2), 40000) == b2_tree2_seed &&
+                mono.milliseconds(DraftPolicy::proposal(8, 2), 16384) == 2 &&
+                mono.milliseconds(DraftPolicy::plain(8), 16384) == 10.8,
+            "bucket monotonicity leaked to another bucket or call kind");
 }
 // The host's part of a round of eight lanes, which the GPU waits for: printed, as it depends on the machine.
 void host_time() {
