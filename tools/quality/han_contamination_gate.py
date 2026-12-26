@@ -204,6 +204,7 @@ def probe_thinking_off(
     """Probe supported thinking-disabled request parameter forms against the target server."""
     candidates: tuple[tuple[str, dict[str, Any]], ...] = (
         ("chat_template_kwargs.enable_thinking=false", {"chat_template_kwargs": {"enable_thinking": False}}),
+        ("reasoning_effort=none", {"reasoning_effort": "none"}),
         ("reasoning_effort=off", {"reasoning_effort": "off"}),
         (
             "chat_template_kwargs(enable_thinking=false,reasoning_effort=off)",
@@ -243,13 +244,14 @@ def run_cjk_controls(
     max_tokens: int = 128,
 ) -> list[dict[str, Any]]:
     """Verify Chinese and CJK translation prompts still produce valid Han ideographs."""
-    extra = dict(off_extra) if off_extra is not None else {"chat_template_kwargs": {"enable_thinking": False}}
+    extra = dict(off_extra) if off_extra else {"chat_template_kwargs": {"enable_thinking": False}}
+    eff_max_tokens = max_tokens if off_extra else max(max_tokens, 1024)
     results: list[dict[str, Any]] = []
     for label, prompt in CJK_CONTROL_PROMPTS:
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
+            "max_tokens": eff_max_tokens,
             "temperature": 0.0,
             "stream": False,
             **extra,

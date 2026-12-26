@@ -378,6 +378,77 @@ int main() {
                 }
             }
         }
+        // Unhandled Tekken special tokens (e.g. [INST], <SPECIAL_...>) are dropped in normal
+        // output but preserved when preserve_special_tokens is true.
+        {
+            OutputSession session(settings_for());
+            std::vector<TokenId> tokens = encode_text(tokenizer, "ok");
+            tokens.push_back(ids.begin_inst);
+            append(tokens, encode_text(tokenizer, "!"));
+            tokens.push_back(ids.eos);
+            const runtime::OutputDecision dec =
+                session.preview_model(tokens, 1000, FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::StopToken,
+                  "special token filter test did not finish");
+            const PublishedOutput out = session.commit_preview();
+            check(channel_text(out, OutputChannel::Content) == "ok!",
+                  "unhandled special token leaked into content");
+        }
+        {
+            auto settings = settings_for();
+            settings.output.preserve_special_tokens = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens = encode_text(tokenizer, "ok");
+            tokens.push_back(ids.begin_inst);
+            tokens.push_back(ids.eos);
+            (void)session.preview_model(tokens, 1000, FinishReason::OutputLimit);
+            const PublishedOutput out = session.commit_preview();
+            check(channel_text(out, OutputChannel::Content) == "ok[INST]",
+                  "preserve_special_tokens dropped [INST]");
+        }
+        // Reasoning-loop guard: Conclude injects [/THINK] on periodic tail; Stop terminates.
+        {
+            const std::vector<TokenId> rep = encode_text(tokenizer, "looping-forever ");
+            auto make_loop_tokens = [&]() {
+                std::vector<TokenId> out{ids.begin_think};
+                while (out.size() < 900) { append(out, rep); }
+                return out;
+            };
+            {
+                auto settings = settings_for();
+                settings.thinking.loop = ReasoningLoopAction::Conclude;
+                OutputSession session(std::move(settings));
+                const std::vector<TokenId> toks = make_loop_tokens();
+                const runtime::OutputDecision dec =
+                    session.preview_model(toks, 10000, FinishReason::OutputLimit);
+                check(dec.continuation == runtime::ContinuationAction::ApplyTargetControl &&
+                          dec.finish_reason == FinishReason::None,
+                      "reasoning-loop Conclude did not request thinking control");
+                (void)session.commit_preview();
+                check(session.thinking_stats().loop_detected,
+                      "reasoning-loop Conclude did not record loop_detected");
+                const std::span<const TokenId> ctrl = session.pending_control_tokens();
+                check(ctrl.size() == 1 && ctrl.front() == ids.end_think,
+                      "reasoning-loop Conclude pending control is not [/THINK]");
+                (void)session.preview_control(ctrl, 9000);
+                (void)session.commit_preview();
+                check(session.reasoning_ban().active(),
+                      "reasoning-loop Conclude did not ban reopening [THINK]");
+            }
+            {
+                auto settings = settings_for();
+                settings.thinking.loop = ReasoningLoopAction::Stop;
+                OutputSession session(std::move(settings));
+                const std::vector<TokenId> toks = make_loop_tokens();
+                const runtime::OutputDecision dec =
+                    session.preview_model(toks, 10000, FinishReason::OutputLimit);
+                check(dec.finish_reason == FinishReason::OutputLimit,
+                      "reasoning-loop Stop did not finish the turn");
+                (void)session.commit_preview();
+                check(session.thinking_stats().loop_detected,
+                      "reasoning-loop Stop did not record loop_detected");
+            }
+        }
         std::cout << (failures == 0 ? "nemochonk output session: ok\n" : "nemochonk output session: FAIL\n");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

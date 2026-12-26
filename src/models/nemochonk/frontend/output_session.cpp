@@ -5,6 +5,7 @@
 #include "models/nemochonk/frontend/output_session.h"
 
 #include "models/output_text.h"
+#include "models/qwen3_5/frontend/reasoning_loop.h"
 #include "runtime/contract/execution.h"
 #include "text/grammar.h"
 
@@ -167,6 +168,12 @@ public:
         std::size_t published_content = 0;
         std::vector<GeneratedToolCall> calls;
         ToolCallParseDiagnostics diagnostics;
+        // The reasoning-loop guard (models/qwen3_5/frontend/reasoning_loop.h), over the turn's thinking tokens.
+        std::string loop_partial;
+        std::string loop_tail;
+        std::uint32_t loop_next_check = qwen3_5::kLoopCheckTokens;
+        std::uint32_t loop_tokens     = 0;
+        float loop_coverage           = 0.0F;
     };
 
     Settings s;
@@ -177,11 +184,41 @@ public:
     TokenId tool_calls = -1;
     State committed;
     State preview;
+    std::vector<std::uint64_t> committed_loop_words;
+    std::vector<std::uint64_t> preview_loop_words;
     PublishedOutput preview_output;
     bool preview_ready = false;
     FinishReason preview_finish = FinishReason::None;
     std::optional<std::string> preview_stop_string;
     std::optional<std::string> last_matched_stop;
+
+    bool guarded(const State& state) const noexcept {
+        return !s.output.raw && s.thinking.loop != ReasoningLoopAction::Off && state.loop_tokens == 0;
+    }
+
+    bool looping(State& state) const {
+        if (state.loop_tokens != 0) { return true; }
+        if (!guarded(state) || state.model_thinking_tokens < state.loop_next_check) { return false; }
+        state.loop_next_check =
+            (state.model_thinking_tokens / qwen3_5::kLoopCheckTokens + 1U) *
+            qwen3_5::kLoopCheckTokens;
+        double coverage = 1.0;
+        if (!qwen3_5::periodic_tail(state.loop_tail)) {
+            const std::size_t keep =
+                qwen3_5::kLoopHistoryWords -
+                std::min(qwen3_5::kLoopHistoryWords, preview_loop_words.size());
+            std::vector<std::uint64_t> words(
+                committed_loop_words.end() -
+                    static_cast<std::ptrdiff_t>(std::min(keep, committed_loop_words.size())),
+                committed_loop_words.end());
+            words.insert(words.end(), preview_loop_words.begin(), preview_loop_words.end());
+            coverage = qwen3_5::repeated_passage_coverage(words);
+        }
+        if (coverage < qwen3_5::kLoopCoverage) { return false; }
+        state.loop_tokens   = state.model_thinking_tokens;
+        state.loop_coverage = static_cast<float>(coverage);
+        return true;
+    }
 
     std::string raw_bytes(TokenId token) const {
         return std::string(tokenizer->decode_token_bytes(static_cast<int>(token), false));
@@ -310,6 +347,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     }
     m.preview = m.committed;
     Impl::State& state = m.preview;
+    m.preview_loop_words.clear();
     m.preview_output.clear();
     m.preview_stop_string.reset();
     m.last_matched_stop.reset();
@@ -387,13 +425,24 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             state.opened_call     = true;
             state.calls_text      = m.raw_bytes(token);
             state.diagnostics.marker_seen = true;
+        } else if (!m.s.output.raw && !m.s.output.preserve_special_tokens &&
+                   (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content) &&
+                   m.tokenizer->is_special_token(static_cast<int>(token))) {
+            // Drop unhandled Tekken control tokens (<SPECIAL_...>, [INST], <unk>, etc.) from
+            // visible reasoning/content streams instead of leaking raw control text.
+            continue;
         } else if (state.phase == Impl::Phase::Reasoning) {
             ++state.reasoning_tokens;
             ++state.model_thinking_tokens;
             if (budget && !state.applied && !state.spent && state.model_thinking_tokens > *budget) {
                 throw std::logic_error("model output exceeded the licensed thinking budget");
             }
-            m.feed_channel_utf8(state, OutputChannel::Reasoning, m.raw_bytes(token));
+            const std::string bytes = m.raw_bytes(token);
+            if (m.guarded(state)) {
+                qwen3_5::append_words(bytes, state.loop_partial, m.preview_loop_words);
+                qwen3_5::append_tail(bytes, state.loop_tail);
+            }
+            m.feed_channel_utf8(state, OutputChannel::Reasoning, bytes);
         } else if (state.phase == Impl::Phase::Content) {
             state.opened_content = true;
             m.feed_channel_utf8(state, OutputChannel::Content, m.raw_bytes(token));
@@ -432,11 +481,16 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         m.terminalize(state);
         return complete(count, limit_reason);
     }
-    if (budget && !state.applied && !state.spent && state.phase == Impl::Phase::Reasoning &&
-        state.model_thinking_tokens == *budget) {
+    const bool budget_hit = budget && !state.applied && !state.spent &&
+                            state.phase == Impl::Phase::Reasoning &&
+                            state.model_thinking_tokens == *budget;
+    const bool loop_hit = !budget_hit && !state.applied &&
+                          state.phase == Impl::Phase::Reasoning && m.looping(state);
+    if (budget_hit || loop_hit) {
         const std::uint64_t remaining = total_budget_remaining - count;
         const std::size_t control = m.s.thinking_control ? m.s.thinking_control->size() : 0;
-        if (remaining < control + 1U) {
+        if (remaining < control + 1U ||
+            (loop_hit && m.s.thinking.loop == ReasoningLoopAction::Stop)) {
             m.flush_pending_utf8(state);
             m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
             m.publish(state, m.preview_output, OutputChannel::Content, state.content.size());
@@ -480,6 +534,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     }
     m.preview = m.committed;
     Impl::State& state = m.preview;
+    m.preview_loop_words.clear();
     m.preview_output.clear();
     m.preview_stop_string.reset();
     m.accept_grammar(tokens);
@@ -543,6 +598,18 @@ PublishedOutput OutputSession::commit_preview() {
     Impl& m = *impl_;
     std::swap(m.committed, m.preview);
     m.preview_ready = false;
+    if (!m.guarded(m.committed) || m.committed.terminal) {
+        m.committed_loop_words.clear();
+    } else if (!m.preview_loop_words.empty()) {
+        m.committed_loop_words.insert(m.committed_loop_words.end(), m.preview_loop_words.begin(),
+                                      m.preview_loop_words.end());
+        if (m.committed_loop_words.size() > 2 * qwen3_5::kLoopHistoryWords) {
+            m.committed_loop_words.erase(
+                m.committed_loop_words.begin(),
+                m.committed_loop_words.end() - static_cast<std::ptrdiff_t>(qwen3_5::kLoopHistoryWords));
+        }
+    }
+    m.preview_loop_words.clear();
     PublishedOutput output = std::move(m.preview_output);
     m.preview_output.clear();
     if (m.s.grammar) { m.s.grammar->confirm(); }
@@ -553,6 +620,7 @@ void OutputSession::discard_preview() {
     if (impl_ == nullptr) return;
     if (impl_->s.grammar) { impl_->s.grammar->discard(); }
     impl_->preview_ready = false;
+    impl_->preview_loop_words.clear();
     impl_->preview_output.clear();
     impl_->preview_stop_string.reset();
 }
@@ -596,8 +664,8 @@ std::exception_ptr OutputSession::constraint_failure() const noexcept {
 runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     if (impl_ == nullptr || impl_->committed.terminal) return {};
     const Impl::State& state = impl_->committed;
-    if (impl_->s.thinking.budget && (state.applied || state.spent) &&
-        state.phase != Impl::Phase::Reasoning) {
+    if ((impl_->s.thinking.budget || impl_->s.thinking.loop != ReasoningLoopAction::Off) &&
+        (state.applied || state.spent) && state.phase != Impl::Phase::Reasoning) {
         return {.close = impl_->thinking_start, .ends = {impl_->thinking_start, -1}, .withheld = -1};
     }
     return {};
@@ -625,10 +693,13 @@ std::uint32_t OutputSession::reasoning_tokens() const noexcept {
 ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
     ThinkingBudgetStats stats;
     if (impl_ == nullptr) return stats;
-    stats.configured_budget = impl_->s.thinking.budget;
+    stats.configured_budget     = impl_->s.thinking.budget;
     stats.model_thinking_tokens = impl_->committed.model_thinking_tokens;
-    stats.injected_tokens = impl_->committed.injected_tokens;
-    stats.applied = impl_->committed.applied;
+    stats.injected_tokens       = impl_->committed.injected_tokens;
+    stats.applied               = impl_->committed.applied;
+    stats.loop_detected         = impl_->committed.loop_tokens != 0;
+    stats.loop_thinking_tokens  = impl_->committed.loop_tokens;
+    stats.loop_coverage         = impl_->committed.loop_coverage;
     return stats;
 }
 

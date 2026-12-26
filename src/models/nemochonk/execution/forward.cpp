@@ -1815,8 +1815,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
     const bool use_tiered_target =
-        p.output_head_tiered.has_value() && p.output_head_tiered->valid() &&
-        p.output_head_tiered->hot_rows > 0 &&
+        p.tiered_head_for_target && p.output_head_tiered.has_value() &&
+        p.output_head_tiered->valid() && p.output_head_tiered->hot_rows > 0 &&
         p.output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
     const bool do_screen =
         (screened_out != nullptr && (p.output_head_screen.has_value() || use_tiered_target));

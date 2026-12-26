@@ -442,7 +442,8 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.allow_prefix_reuse      = allow_prefix_reuse;
     options.execution.readout_tokens          = request.readout_tokens;
     options.execution.constraint              = request.token_constraint;
-    if (semantics.enable_thinking != false) {
+    const bool nemochonk_always_thinks = (architecture == "NemoChonkForCausalLM");
+    if (semantics.enable_thinking != false || nemochonk_always_thinks) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
         if (!options.execution.thinking.budget && request.token_constraint.empty() &&
