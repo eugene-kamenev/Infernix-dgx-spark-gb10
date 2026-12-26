@@ -658,19 +658,31 @@ __launch_bounds__(64) __global__
     __shared__ int n_support;
 
     if (!(cfg.temperature > 0.0f)) {
+        bool valid             = false;
+        bool masked            = false;
+        int id                 = -1;
+        float raw              = 0.0f;
         unsigned long long key = 0ull;
         if (tid < n) {
-            const int id = compact_ids[base + tid];
+            id = compact_ids[base + tid];
             if (id >= 0 && id < token_domain) {
-                const float x = sampling_adjusted_logit(compact_logits[base + tid], id, cfg);
+                valid         = true;
+                raw           = compact_logits[base + tid];
+                masked        = sampling_token_masked(id, cfg);
+                const float x = masked ? -CUDART_INF_F : sampling_adjusted_logit(raw, id, cfg);
                 key           = sampling_sort_key(x, id);
             }
         }
         const unsigned long long best = sampling_compact_max_key(key, warp_keys);
+        __syncthreads();
+        const bool finite      = (best != 0ull) && isfinite(sampling_key_float(best));
+        const float best_legal = finite ? sampling_key_float(best) : -CUDART_INF_F;
+        const bool masked_top  = sampling_compact_check_masked_and_nonfinite(
+            cfg, n, valid, raw, masked, id, best_legal, warp_keys);
         if (tid == 0) {
-            const bool finite = (best != 0ull) && isfinite(sampling_key_float(best));
-            const int picked  = finite ? sampling_key_index(best) : sampling_report_nonfinite(cfg);
-            out[row]          = picked;
+            const int picked = finite ? sampling_key_index(best)
+                                      : (masked_top ? 0 : sampling_report_nonfinite(cfg));
+            out[row]         = picked;
             if (cfg.token_counts != nullptr) { atomicAdd(&cfg.token_counts[picked], 1); }
         }
         return;

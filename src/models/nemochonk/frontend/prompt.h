@@ -32,6 +32,10 @@ struct EncodedPrompt {
     std::vector<PreparedVisionImage> images;
     std::vector<std::uint32_t> tap_frontiers;
     double media_preprocess_seconds = 0.0;
+    std::size_t media_cache_hits    = 0;
+    std::size_t media_cache_misses  = 0;
+    std::size_t built_patch_bytes   = 0;
+    std::size_t reused_patch_bytes  = 0;
 };
 
 struct PromptEncodingOptions {
@@ -50,6 +54,8 @@ struct PromptEncodingOptions {
     std::uint32_t vision_max_merged_tokens = 3025;
     // When true (count_tokens), inspect image geometry without pixel decode/resize/patchify.
     bool inspect_media_only = false;
+    // Optional shared content-addressed cache of preprocessed Pixtral BF16 patch payloads.
+    PixtralMediaCache* media_cache = nullptr;
     std::function<void()> checkpoint;
 };
 

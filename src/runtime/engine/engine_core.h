@@ -1170,9 +1170,11 @@ private:
         scheduler_.capacity_released();
     }
 
-    [[nodiscard]] bool has_tail_prefill_ready() const noexcept {
+    [[nodiscard]] bool
+    has_tail_prefill_ready(std::uint32_t exclude_lane_mask = 0U) const noexcept {
         if (scheduler_.decode_share().share > 0.0) { return false; }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if ((exclude_lane_mask & (1U << lane)) != 0U) { continue; }
             const auto& slot = slots_[lane];
             if (!slot ||
                 slot->cancelled.load(std::memory_order_acquire) ||
@@ -1184,7 +1186,8 @@ private:
             const BeginSummary& begin = *slot->admitted_begin;
             const std::uint32_t total_to_compute =
                 begin.prompt_tokens - begin.reused_prompt_tokens;
-            if (total_to_compute > slot->computed_prompt_tokens) {
+            if (total_to_compute > slot->computed_prompt_tokens ||
+                (total_to_compute == 0U && slot->computed_prompt_tokens == 0U)) {
                 return true;
             }
         }
@@ -1583,6 +1586,12 @@ private:
             }
         }
 
+        std::uint32_t completing_lane_mask = 0U;
+        if (!decode_round) {
+            for (std::size_t row = 0; row < row_count; ++row) {
+                completing_lane_mask |= (1U << lane_indices[row]);
+            }
+        }
         try {
             for (std::size_t row = 0; row < row_count; ++row) {
                 const std::uint32_t lane     = lane_indices[row];
@@ -1633,7 +1642,8 @@ private:
                 update_recovery(request, cancelled[row]);
                 const bool defer_first_output =
                     !decode_round && !decisions[row].terminal && !cancelled[row] &&
-                    continuations[row] == ContinuationAction::Decode && has_tail_prefill_ready();
+                    continuations[row] == ContinuationAction::Decode &&
+                    has_tail_prefill_ready(completing_lane_mask);
                 if (defer_first_output) {
                     deferred_first_tokens_[lane] = accepted;
                 } else {

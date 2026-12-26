@@ -99,6 +99,7 @@ int main() {
         fopt.max_context              = 256;
         fopt.vision                   = vc;
         fopt.vision_max_merged_tokens = 3025;
+        fopt.media_cache_bytes        = 64ULL << 20;
         Frontend frontend(model->resources(), fopt);
 
         const VisionImageBudget budget = frontend.vision_image_budget();
@@ -130,6 +131,72 @@ int main() {
         if (img0.content_hash == img1.content_hash) {
             std::fprintf(stderr, "FAIL: distinct images produced identical content_hash\n");
             return 1;
+        }
+        // Verify PixtralMediaCache hit, zero-copy patch sharing, and MediaCacheSummary counters.
+        const PreparedPrompt p0_hit = frontend.prepare(image_prompt(raw0, "Describe again."));
+        if (p0_hit.preparation_stats().media_cache_hits != 1 ||
+            p0_hit.preparation_stats().media_cache_misses != 0 ||
+            p0_hit.data().images.size() != 1 ||
+            p0_hit.data().images[0].patches.get() != img0.patches.get()) {
+            std::fprintf(stderr, "FAIL: PixtralMediaCache did not hit or share patches\n");
+            return 1;
+        }
+        const MediaCacheSummary mcs = frontend.media_cache_summary();
+        if (mcs.hits != 1 || mcs.misses != 2 || mcs.entries != 2 || mcs.retained_bytes == 0 ||
+            mcs.preprocess_threads != 0) {
+            std::fprintf(stderr,
+                         "FAIL: unexpected MediaCacheSummary (hits=%llu misses=%llu entries=%zu retained=%zu threads=%u)\n",
+                         static_cast<unsigned long long>(mcs.hits),
+                         static_cast<unsigned long long>(mcs.misses), mcs.entries,
+                         mcs.retained_bytes, mcs.preprocess_threads);
+            return 1;
+        }
+        // Verify count_tokens() uses inspect_or_get_grid() and matches prepared prompt length.
+        const std::uint32_t counted0 = frontend.count_tokens(image_prompt(raw0, "Describe this."));
+        if (counted0 != static_cast<std::uint32_t>(p0.token_ids().size())) {
+            std::fprintf(stderr, "FAIL: count_tokens mismatch (%u vs %zu)\n", counted0,
+                         p0.token_ids().size());
+            return 1;
+        }
+        // Verify LRU eviction, oversize bypass, and disabled-cache zero-miss accounting.
+        {
+            const std::size_t one_img_bytes = img0.patches->size() * sizeof(std::uint16_t);
+            FrontendOptions small_opt       = fopt;
+            small_opt.media_cache_bytes     = one_img_bytes;
+            small_opt.media_preprocess_threads = 4;
+            Frontend small_fe(model->resources(), small_opt);
+            (void)small_fe.prepare(image_prompt(raw0, "A."));
+            (void)small_fe.prepare(image_prompt(raw1, "B."));
+            const MediaCacheSummary sm = small_fe.media_cache_summary();
+            if (sm.entries != 1 || sm.evictions != 1 || sm.preprocess_threads != 0) {
+                std::fprintf(stderr,
+                             "FAIL: LRU eviction check failed (entries=%zu evictions=%llu threads=%u)\n",
+                             sm.entries, static_cast<unsigned long long>(sm.evictions),
+                             sm.preprocess_threads);
+                return 1;
+            }
+            FrontendOptions tiny_opt   = fopt;
+            tiny_opt.media_cache_bytes = one_img_bytes > 1U ? (one_img_bytes - 1U) : 1U;
+            Frontend tiny_fe(model->resources(), tiny_opt);
+            (void)tiny_fe.prepare(image_prompt(raw0, "Oversize."));
+            const MediaCacheSummary tm = tiny_fe.media_cache_summary();
+            if (tm.entries != 0 || tm.oversize_bypasses != 1) {
+                std::fprintf(stderr,
+                             "FAIL: oversize bypass check failed (entries=%zu bypasses=%llu)\n",
+                             tm.entries, static_cast<unsigned long long>(tm.oversize_bypasses));
+                return 1;
+            }
+            FrontendOptions nocache_opt   = fopt;
+            nocache_opt.media_cache_bytes = 0U;
+            Frontend nocache_fe(model->resources(), nocache_opt);
+            const PreparedPrompt nc = nocache_fe.prepare(image_prompt(raw0, "Disabled."));
+            if (nc.preparation_stats().media_cache_hits != 0 ||
+                nc.preparation_stats().media_cache_misses != 0) {
+                std::fprintf(stderr, "FAIL: disabled cache reported hits=%llu misses=%llu\n",
+                             static_cast<unsigned long long>(nc.preparation_stats().media_cache_hits),
+                             static_cast<unsigned long long>(nc.preparation_stats().media_cache_misses));
+                return 1;
+            }
         }
         // Verify exact Mistral V15 control token pattern: [IMG, IMG, IMG, IMG_BREAK, IMG, IMG, IMG, IMG_END].
         const auto ids = p0.token_ids();

@@ -37,14 +37,18 @@ struct SequenceState {
     LayerDecodeState mtp;                 // the MTP layer's DSA caches
     std::int32_t mtp_position = 0;
 
-    void invalidate_indexer_cache() noexcept {
+    void invalidate_cached_idx() noexcept {
         for (auto& ls : layers) {
-            ls.cached_idx_pos  = -1;
-            ls.cached_idx_k    = 0;
-            ls.ik_coarse_count = 0;
+            ls.cached_idx_pos = -1;
+            ls.cached_idx_k   = 0;
         }
-        mtp.cached_idx_pos  = -1;
-        mtp.cached_idx_k    = 0;
+        mtp.cached_idx_pos = -1;
+        mtp.cached_idx_k   = 0;
+    }
+
+    void invalidate_indexer_cache() noexcept {
+        invalidate_cached_idx();
+        for (auto& ls : layers) { ls.ik_coarse_count = 0; }
         mtp.ik_coarse_count = 0;
     }
 };
@@ -214,6 +218,8 @@ struct MtpStepGraph {
     void* sampled_tok_out      = nullptr;
     void* sampled_cand         = nullptr;
     void* sampled_q            = nullptr;
+    void* sampled_conf         = nullptr;
+    void* sampled_prior        = nullptr;
     std::uint32_t sampled_draw = 0;
 
     std::unique_ptr<DeviceArena> graph_arena;

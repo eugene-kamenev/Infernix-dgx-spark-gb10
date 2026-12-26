@@ -442,16 +442,38 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
     constexpr std::int32_t kCoarseTopK     = 1024;
     const bool cached_all                  = (state != nullptr && state->k_cache.data != nullptr);
     const bool fp8_ik_all                  = cached_all && (state->ik_cache.dtype == DType::FP8_E4M3FN);
+    constexpr std::int32_t kPrefillHierMinN = 49152;
+    constexpr std::int32_t kCoarseWarmMinN  = 32768;
     Tensor ik_coarse;
-    if (need_indexer && fast.qsa_blk8_pool && fast.qsa_hier64_16 && n_total >= 16384 &&
+    if (need_indexer && fast.qsa_blk8_pool && fast.qsa_hier64_16 && n_total >= kCoarseWarmMinN &&
         static_cast<std::int32_t>(ix.top_k) > 16) {
         const std::int32_t n_coarse_all = n_total / kCoarseGroup;
         if (n_coarse_all > kCoarseTopK) {
-            Tensor ik_all  = cached_all ? state->ik_cache.slice(1, 0, n_total) : ik.slice(1, 0, n_total);
-            Tensor iks_all = fp8_ik_all ? state->ik_scales.slice(0, 0, n_total) : Tensor{};
-            ik_coarse      = alloc_bf16(arena, id, n_coarse_all);
-            ops::indexer_pool_k_coarse(ik_all, ik_coarse, kCoarseGroup, stream,
-                                       fp8_ik_all ? &iks_all : nullptr);
+            if (cached_all && state->ik_coarse.data != nullptr &&
+                n_coarse_all <= state->ik_coarse.ne[1]) {
+                if (state->ik_coarse_count > position / kCoarseGroup) {
+                    state->ik_coarse_count = 0;
+                }
+                if (state->ik_coarse_count < n_coarse_all) {
+                    const std::int32_t delta   = n_coarse_all - state->ik_coarse_count;
+                    const std::int32_t src_off = state->ik_coarse_count * kCoarseGroup;
+                    Tensor ik_sub              = state->ik_cache.slice(1, src_off, delta * kCoarseGroup);
+                    Tensor iks_sub             = fp8_ik_all
+                                                     ? state->ik_scales.slice(0, src_off, delta * kCoarseGroup)
+                                                     : Tensor{};
+                    Tensor dst_sub             = state->ik_coarse.slice(1, state->ik_coarse_count, delta);
+                    ops::indexer_pool_k_coarse(ik_sub, dst_sub, kCoarseGroup, stream,
+                                               fp8_ik_all ? &iks_sub : nullptr);
+                    state->ik_coarse_count = n_coarse_all;
+                }
+                ik_coarse = state->ik_coarse.slice(1, 0, n_coarse_all);
+            } else {
+                Tensor ik_all  = cached_all ? state->ik_cache.slice(1, 0, n_total) : ik.slice(1, 0, n_total);
+                Tensor iks_all = fp8_ik_all ? state->ik_scales.slice(0, 0, n_total) : Tensor{};
+                ik_coarse      = alloc_bf16(arena, id, n_coarse_all);
+                ops::indexer_pool_k_coarse(ik_all, ik_coarse, kCoarseGroup, stream,
+                                           fp8_ik_all ? &iks_all : nullptr);
+            }
         }
     }
     for (std::int32_t begin = 0; begin < tokens; ) {
@@ -499,7 +521,7 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
                 Tensor idx_blk = arena.alloc(DType::I32, {k_pool, n_blk});
                 Tensor idx     = arena.alloc(DType::I32, {top_k, len});
                 const bool use_hier = fast.qsa_hier64_16 && (ik_coarse.data != nullptr) &&
-                                      (n >= 16384) && ((position + begin) >= kCoarseTopK * kCoarseGroup);
+                                      (n >= kPrefillHierMinN) && ((position + begin) >= kCoarseTopK * kCoarseGroup);
                 if (use_hier) {
                     const std::int32_t n_coarse = n / kCoarseGroup;
                     const std::int32_t n_cand   = kCoarseTopK * kCoarseGroup + kCoarseGroup;
@@ -862,7 +884,7 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
     }
     if (state != nullptr) {
         state->position = start_position + tokens;
-        state->invalidate_indexer_cache();
+        state->invalidate_cached_idx();
     }
 }
 
@@ -912,6 +934,24 @@ std::int32_t dsa_decode_index_reuse_window(bool is_mtp) noexcept {
         return std::clamp(std::atoi(env), 0, 64);
     }();
     return trunk_window;
+}
+
+std::int32_t dsa_decode_hier_min_n() noexcept {
+    static const std::int32_t v = []() -> std::int32_t {
+        const char* env = std::getenv("INFERNIX_DSA_DECODE_HIER_MIN_N");
+        if (env == nullptr || env[0] == '\0') { return 32768; }
+        return std::max(4096, std::atoi(env));
+    }();
+    return v;
+}
+
+std::int32_t dsa_decode_hier_topk() noexcept {
+    static const std::int32_t v = []() -> std::int32_t {
+        const char* env = std::getenv("INFERNIX_DSA_DECODE_HIER_TOPK");
+        if (env == nullptr || env[0] == '\0') { return 1024; }
+        return std::clamp(std::atoi(env), 256, 4096);
+    }();
+    return v;
 }
 
 // Position-dependent middle of a batched DSA layer (works for lanes=1..8, tokens_per_lane=1..8,
@@ -964,16 +1004,8 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
     }
 
     constexpr std::int32_t kCoarseGroup = 8;
-    static const std::int32_t kHierMinN = []() -> std::int32_t {
-        const char* env = std::getenv("INFERNIX_DSA_DECODE_HIER_MIN_N");
-        if (env == nullptr || env[0] == '\0') { return 16384; }
-        return std::max(4096, std::atoi(env));
-    }();
-    static const std::int32_t kTrunkCoarseTopK = []() -> std::int32_t {
-        const char* env = std::getenv("INFERNIX_DSA_DECODE_HIER_TOPK");
-        if (env == nullptr || env[0] == '\0') { return 1024; }
-        return std::clamp(std::atoi(env), 256, 4096);
-    }();
+    const std::int32_t kHierMinN        = dsa_decode_hier_min_n();
+    const std::int32_t kTrunkCoarseTopK = dsa_decode_hier_topk();
     static const std::int32_t kMtpCoarseTopK = []() -> std::int32_t {
         const char* env = std::getenv("INFERNIX_MTP_HIER_COARSE_TOPK");
         if (env == nullptr || env[0] == '\0') { return 512; }
@@ -1678,8 +1710,8 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
     if (!has_tree_masks && fast.qsa_hier64_16 && tokens_per_lane <= 8 && top_k > 16 &&
         (tokens_per_lane == 1 || fast.qsa_blk8_pool)) {
         constexpr std::int32_t kCoarseGroup = 8;
-        constexpr std::int32_t kHierMinN    = 16384;
-        constexpr std::int32_t kCoarseTopK  = 1024;
+        const std::int32_t kHierMinN        = dsa_decode_hier_min_n();
+        const std::int32_t kCoarseTopK      = dsa_decode_hier_topk();
         std::int32_t first_dsa = -1;
         for (std::uint32_t l = 0; l < t.num_hidden_layers; ++l) {
             if (t.layer_types[l] == MixerKind::Dsa) {
@@ -2634,6 +2666,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         void* s_tok_ptr           = sampled_draft != nullptr ? sampled_draft->tok_out.data : nullptr;
         void* s_cand_ptr          = sampled_draft != nullptr ? sampled_draft->cand_out.data : nullptr;
         void* s_q_ptr             = sampled_draft != nullptr ? sampled_draft->q_out.data : nullptr;
+        void* s_conf_ptr          = sampled_draft != nullptr ? sampled_draft->conf_out.data : nullptr;
+        void* s_prior_ptr         = sampled_draft != nullptr ? sampled_draft->prior_drafts.data : nullptr;
         const std::uint32_t s_drw = sampled_draft != nullptr ? sampled_draft->draw : 0U;
         bool match = graph->seg_pre != nullptr && graph->seg_post != nullptr &&
                      graph->params == &p && graph->lanes == lanes &&
@@ -2646,7 +2680,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                      graph->screened_top_lps == top_lps_ptr &&
                      graph->sampled_cfgs == s_cfgs_ptr && graph->sampled_pos == s_pos_ptr &&
                      graph->sampled_tok_out == s_tok_ptr && graph->sampled_cand == s_cand_ptr &&
-                     graph->sampled_q == s_q_ptr && graph->sampled_draw == s_drw;
+                     graph->sampled_q == s_q_ptr && graph->sampled_conf == s_conf_ptr &&
+                     graph->sampled_prior == s_prior_ptr && graph->sampled_draw == s_drw;
         if (match) {
             replay_mtp(*graph);
             return;
@@ -2670,6 +2705,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         graph->sampled_tok_out   = s_tok_ptr;
         graph->sampled_cand      = s_cand_ptr;
         graph->sampled_q         = s_q_ptr;
+        graph->sampled_conf      = s_conf_ptr;
+        graph->sampled_prior     = s_prior_ptr;
         graph->sampled_draw      = s_drw;
 
         WorkspaceArena& ga = *graph->graph_arena;

@@ -16,6 +16,7 @@ struct Frontend::Impl {
     FrontendResources resources;
     FrontendOptions options;
     std::vector<TokenId> default_stop_ids;
+    std::shared_ptr<frontend::PixtralMediaCache> media_cache;
     mutable std::once_flag grammar_once;
     mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
@@ -51,6 +52,11 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
         out.media_preprocess_seconds = data_->media_preprocess_seconds;
         out.media_preprocess_work_seconds = data_->media_preprocess_seconds;
         out.media_items = data_->images.size();
+        out.media_cache_hits = data_->media_cache_hits;
+        out.media_cache_misses = data_->media_cache_misses;
+        out.built_patch_bytes = data_->built_patch_bytes;
+        out.reused_patch_bytes = data_->reused_patch_bytes;
+        out.patch_bytes = data_->built_patch_bytes + data_->reused_patch_bytes;
     }
     return out;
 }
@@ -258,6 +264,11 @@ Frontend::Frontend(const FrontendResources& resources, FrontendOptions options) 
     impl->resources        = resources;
     impl->options          = options;
     impl->default_stop_ids = resources.tokenizer->default_stop_token_ids();
+    if (options.vision.has_value() && options.media_cache_bytes > 0U) {
+        // Preprocessing runs synchronously on the caller thread; report 0 background workers.
+        impl->media_cache = std::make_shared<frontend::PixtralMediaCache>(
+            options.media_cache_bytes, /*preprocess_threads=*/0U);
+    }
     stop_policy_.include_model_defaults = true;
     stop_policy_.token_ids = impl->default_stop_ids;
     impl_                  = std::move(impl);
@@ -269,7 +280,8 @@ Frontend::Frontend(const FrontendResources& resources, FrontendOptions options) 
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
     const auto start = std::chrono::steady_clock::now();
-    const frontend::PromptEncodingOptions options = encoding_options(input, impl_->options, control, false);
+    frontend::PromptEncodingOptions options = encoding_options(input, impl_->options, control, false);
+    options.media_cache                     = impl_->media_cache.get();
     auto tools = parse_tool_names(input.options);
     frontend::EncodedPrompt encoded = frontend::encode_prompt(input, impl_->resources, options);
     auto data = std::make_unique<PreparedPromptData>();
@@ -284,15 +296,25 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->continue_final_assistant = options.continue_final_assistant;
     data->reusable = true;
     data->media_preprocess_seconds = encoded.media_preprocess_seconds;
+    data->media_cache_hits         = encoded.media_cache_hits;
+    data->media_cache_misses       = encoded.media_cache_misses;
+    data->built_patch_bytes        = encoded.built_patch_bytes;
+    data->reused_patch_bytes       = encoded.reused_patch_bytes;
     data->tokenize_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return PreparedPrompt(std::move(data));
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    const frontend::PromptEncodingOptions options = encoding_options(input, impl_->options, control, true);
+    frontend::PromptEncodingOptions options = encoding_options(input, impl_->options, control, true);
+    options.media_cache                     = impl_->media_cache.get();
     frontend::EncodedPrompt encoded = frontend::encode_prompt(input, impl_->resources, options);
     return static_cast<std::uint32_t>(encoded.ids.size());
+}
+
+MediaCacheSummary Frontend::media_cache_summary() const noexcept {
+    if (!impl_ || !impl_->media_cache) { return {}; }
+    return impl_->media_cache->summary();
 }
 
 VisionImageBudget Frontend::vision_image_budget() const noexcept {
