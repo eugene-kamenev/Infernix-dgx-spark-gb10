@@ -26,7 +26,7 @@ void launch_vec_toks(const Tensor& x, const Tensor& gate, const Tensor& scores, 
     const std::uint32_t expert_blocks = static_cast<std::uint32_t>((experts + kWarps - 1) / kWarps);
     const std::uint32_t tok_tiles     = static_cast<std::uint32_t>((tokens + kToks - 1) / kToks);
     const pdl::LaunchConfig scores_cfg{dim3(expert_blocks, tok_tiles), dim3(kThreads), 0, stream};
-    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, scores_cfg,
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic, scores_cfg,
                                 sigmoid_router_scores_vec_kernel<kWarps, kToks>,
                                 static_cast<const __nv_bfloat16*>(x.data),
                                 static_cast<const __nv_bfloat16*>(gate.data),
@@ -38,7 +38,7 @@ void launch_vec_toks(const Tensor& x, const Tensor& gate, const Tensor& scores, 
 void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bias, const Tensor& scores,
                            Tensor& idx, Tensor& wt, std::int32_t k, std::int32_t experts,
                            std::int32_t topk, float route_scale, cudaStream_t stream,
-                           bool allow_mma) {
+                           bool allow_mma, float mass_cap_override, std::int32_t out_topk) {
     const std::int32_t tokens = x.ne[1];
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) &&
                            (reinterpret_cast<std::uintptr_t>(gate.data) % 16 == 0);
@@ -82,8 +82,10 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
 
     static const float s_prefill_cap = parse_env_cap("INFERNIX_PREFILL_MOE_MASS_CAP");
     static const float s_decode_cap  = parse_env_cap("INFERNIX_DECODE_MOE_MASS_CAP");
-    const float mass_cap   = (tokens > 64) ? s_prefill_cap : s_decode_cap;
-    const bool renorm_kept = (tokens <= 64);
+    const float mass_cap =
+        (mass_cap_override >= 0.0F) ? mass_cap_override : ((tokens > 64) ? s_prefill_cap : s_decode_cap);
+    const bool renorm_kept          = (tokens <= 64) || (mass_cap_override >= 0.0F);
+    const std::int32_t eff_out_topk = (out_topk > 0 && out_topk <= topk) ? out_topk : topk;
 
     if (experts <= 512 && topk <= 10) {
         const pdl::LaunchConfig select_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(128), 0, stream};
@@ -93,7 +95,7 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
                                     static_cast<const float*>(bias.data),
                                     static_cast<std::int32_t*>(idx.data),
                                     static_cast<float*>(wt.data), experts, topk, route_scale,
-                                    mass_cap, renorm_kept));
+                                    mass_cap, renorm_kept, eff_out_topk));
     } else {
         const pdl::LaunchConfig select_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(256),
                                            static_cast<std::size_t>(experts) * sizeof(float), stream};
@@ -103,7 +105,7 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
                                     static_cast<const float*>(bias.data),
                                     static_cast<std::int32_t*>(idx.data),
                                     static_cast<float*>(wt.data), experts, topk, route_scale,
-                                    mass_cap, renorm_kept));
+                                    mass_cap, renorm_kept, eff_out_topk));
     }
 }
 

@@ -83,7 +83,11 @@ void gdp_conv_prepare_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes
                                     const Tensor& beta_logits, const Tensor& a_log,
                                     const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
                                     Tensor& vc, Tensor& decay, Tensor& beta, cudaStream_t stream,
-                                    const Tensor* tree_rows) {
+                                    const Tensor* tree_rows,
+                                    const std::uint64_t* vout_rec_ptrs,
+                                    const std::uint64_t* knorm_rec_ptrs,
+                                    const std::uint64_t* decay_rec_ptrs,
+                                    const std::uint64_t* beta_rec_ptrs) {
     if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
         cfg.householder > 4 || lanes <= 0 || tokens_per_lane <= 0) {
         throw std::invalid_argument("gdp_conv_prepare_batched_lanes: invalid arguments");
@@ -98,7 +102,8 @@ void gdp_conv_prepare_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes
                                                   q_conv_w, k_conv_w, v_conv_w, qc_ptrs, kc_ptrs,
                                                   vc_ptrs, qrec_ptrs, krec_ptrs, vrec_ptrs, a,
                                                   beta_logits, a_log, dt_bias, q_norm, k_norm, vc,
-                                                  decay, beta, stream, tree_rows);
+                                                  decay, beta, stream, tree_rows, vout_rec_ptrs,
+                                                  knorm_rec_ptrs, decay_rec_ptrs, beta_rec_ptrs);
 }
 
 void gdp_scan_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,

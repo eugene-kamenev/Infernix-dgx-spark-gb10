@@ -3,6 +3,7 @@
 #include "core/nvtx.h"
 #include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/candidate_selector.h"
+#include "infernix/ops/dsa_attention.h"
 #include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/dynamic_grouped_conv.h"
 #include "infernix/ops/embedding.h"
@@ -452,6 +453,10 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
         ops::validate_speculative_tree_shape(call.tree_shape);
         Tensor lattice_ids = work_.alloc(DType::I32, {kCandidates, K * B});
         head_candidates(hidden, lattice_ids, scores);
+        if (call.ngram_hints.data != nullptr && call.ngram_match_lens.data != nullptr) {
+            ops::dflash2_apply_ngram_hints(lattice_ids, scores, call.ngram_hints,
+                                           call.ngram_match_lens, K, B, /*is_tree=*/true, s);
+        }
         ops::linear(hidden, p_.selector_hidden.weight, projected, ops::LinearPolicy::A16Only, work_,
                     s);
         Tensor tree_rows  = call.tree_rows;
@@ -466,6 +471,10 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
     } else {
         Tensor ids_flat = candidates.view({kCandidates, K * B});
         head_candidates(hidden, ids_flat, scores);
+        if (call.ngram_hints.data != nullptr && call.ngram_match_lens.data != nullptr) {
+            ops::dflash2_apply_ngram_hints(ids_flat, scores, call.ngram_hints,
+                                           call.ngram_match_lens, K, B, /*is_tree=*/false, s);
+        }
         ops::linear(hidden, p_.selector_hidden.weight, projected, ops::LinearPolicy::A16Only, work_,
                     s);
         Tensor confidence = call.confidence;

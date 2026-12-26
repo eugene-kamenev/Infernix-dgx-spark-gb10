@@ -79,7 +79,11 @@ void gdp_conv_prepare_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes
                                     const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
                                     Tensor& vc, Tensor& decay, Tensor& beta,
                                     cudaStream_t stream = nullptr,
-                                    const Tensor* tree_rows = nullptr);
+                                    const Tensor* tree_rows = nullptr,
+                                    const std::uint64_t* vout_rec_ptrs = nullptr,
+                                    const std::uint64_t* knorm_rec_ptrs = nullptr,
+                                    const std::uint64_t* decay_rec_ptrs = nullptr,
+                                    const std::uint64_t* beta_rec_ptrs = nullptr);
 
 // Batched multi-lane GDP recurrence over `lanes` independent sequences, each of `tokens_per_lane`
 // contiguous tokens packed along the token axis (`T_total = lanes * tokens_per_lane`).

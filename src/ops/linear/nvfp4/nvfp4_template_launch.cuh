@@ -42,9 +42,10 @@ void launch_nvfp4_a16_simt(const Nvfp4A16Operands& p, Output output, Epilogue ep
     static_assert(Schedule::kStaticK > 0 && Schedule::kTokenCapacity > 0);
     const int capacity = Schedule::kTokenCapacity;
     const int blocks   = p.rows / Schedule::kBlockRows * div_up(capacity, Schedule::kBlockTokens);
-    nvfp4_a16_simt_kernel<Schedule><<<blocks, Schedule::kThreads, 0, stream>>>(
-        p.x, p.codes, p.scales, p.alpha, output, epilogue, rows, p.rows, p.tokens);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(blocks), dim3(Schedule::kThreads), 0, stream},
+        nvfp4_a16_simt_kernel<Schedule, Output, Epilogue, Rows>, p.x, p.codes, p.scales, p.alpha,
+        output, epilogue, rows, p.rows, p.tokens));
 }
 
 template <class Schedule, class Output, class Epilogue, class Rows = Nvfp4IdentityRows>

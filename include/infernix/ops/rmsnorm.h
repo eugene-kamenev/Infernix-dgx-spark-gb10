@@ -23,4 +23,24 @@ namespace infernix::ops {
 void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, Tensor& out,
              cudaStream_t stream);
 
+/**
+ * Fused dual-output plain RMSNorm over a shared BF16 input `x [H, T]`: computes `inv_rms` once
+ * and writes `out1 = rmsnorm(x, w1, eps)` and `out2 = rmsnorm(x, w2, eps)` in one launch.
+ * Requires contiguous 16B-aligned BF16 tensors with `H % 8 == 0` and `H <= 4096`.
+ */
+void rmsnorm_dual(const Tensor& x, const Tensor& w1, const Tensor& w2, float eps, Tensor& out1,
+                  Tensor& out2, cudaStream_t stream);
+
+/**
+ * Fused MTP input preparation: gathers BF16 `embedding_table[tokens[t], :]`, applies plain
+ * RMSNorm with `emb_norm_weight` into `cat_out[0..H-1, t]`, and applies plain RMSNorm to
+ * `prev_hiddens[:, t]` with `hid_norm_weight` into `cat_out[H..2*H-1, t]` in one launch.
+ * Requires dense BF16 `embedding_table` (`[H, V]`), contiguous 16B-aligned BF16 `prev_hiddens [H, T]`,
+ * `emb_norm_weight [H]`, `hid_norm_weight [H]`, `cat_out [2*H, T]`, `H % 8 == 0`, `H <= 4096`.
+ */
+void mtp_embed_dual_rmsnorm_concat(const Tensor& tokens, const Tensor& embedding_table,
+                                   const Tensor& prev_hiddens, const Tensor& emb_norm_weight,
+                                   const Tensor& hid_norm_weight, float eps, Tensor& cat_out,
+                                   cudaStream_t stream);
+
 } // namespace infernix::ops

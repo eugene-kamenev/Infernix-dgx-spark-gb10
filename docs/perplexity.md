@@ -36,7 +36,7 @@ configuration's declared lossy steps applied exactly (the activation quantizatio
 FP4-Local's 4-bit experts with `--expert-a4-activations`, and the `--kv-dtype` codec: `bf16` stores V as
 FP16, every other format its production codes, read exactly); it implies `--lossless`, and `report.json` records it as
 `execution.reference` ([definition](maintainer/lossless-route.md#3b-the-design-reference---reference)).
-`--lossless` (Qwen3.5/3.6/3.8 and Qwen3.8-Flash-Next) runs the lossless route, the quality
+`--lossless` (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, and NemoChonk) runs the lossless route, the quality
 reference's: every operation of the model's Hugging Face forward pass correctly rounded, so a score
 depends on the window's tokens alone; one pass per window (give `--prefill-chunk` the context), BF16
 KV, no fast path, FP32 logits ([definition](maintainer/lossless-route.md)). Saved with

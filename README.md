@@ -85,10 +85,12 @@ ninja -C build-native infernix-serve
 # Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token KV pool, on port 8000
 PORT=8000 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh
 
-# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4) + DFlash2 drafter: 8 lanes at 262K context (512K shared prefix KV pool)
+# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4): 8 lanes at 262K context (2M shared VMM KV pool)
 ./tools/download_models.sh --nemochonk-nano
 hf download eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix --local-dir models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix
 HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
+# Or native adaptive MTP (no companion drafter required):
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-mtp.sh
 ```
 
 The presets resolve artifacts from `<repo>/models` by default. To serve from a shared model

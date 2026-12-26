@@ -5,6 +5,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "infernix/ops/dsa_attention.h"
 #include "models/nemochonk/execution/parameters.h"
 
 #include <array>
@@ -20,6 +21,8 @@ struct LayerDecodeState {
     Tensor k_scales, v_scales;        // DSA layers (FP8 KV only): [capacity] FP32
     Tensor ik_cache;                  // DSA layers: [128, capacity] BF16 or FP8_E4M3FN
     Tensor ik_scales;                 // DSA layers (FP8 indexer only): [capacity] FP32
+    Tensor ik_coarse;                 // DSA layers: [128, max(1, capacity / 8)] BF16 coarse block means
+    std::int32_t ik_coarse_count = 0; // valid coarse blocks [0 .. ik_coarse_count - 1]
     Tensor cached_idx;                // DSA layers: [top_k] I32 (cached historical indices)
     std::int32_t cached_idx_pos = -1; // history boundary when cached_idx was populated (<0 = invalid)
     std::int32_t cached_idx_k   = 0;  // valid historical count in cached_idx[0..k-1]
@@ -36,11 +39,13 @@ struct SequenceState {
 
     void invalidate_indexer_cache() noexcept {
         for (auto& ls : layers) {
-            ls.cached_idx_pos = -1;
-            ls.cached_idx_k   = 0;
+            ls.cached_idx_pos  = -1;
+            ls.cached_idx_k    = 0;
+            ls.ik_coarse_count = 0;
         }
-        mtp.cached_idx_pos = -1;
-        mtp.cached_idx_k   = 0;
+        mtp.cached_idx_pos  = -1;
+        mtp.cached_idx_k    = 0;
+        mtp.ik_coarse_count = 0;
     }
 };
 
@@ -76,6 +81,8 @@ struct DecodeGraph {
     struct DsaRecord {
         std::int32_t layer = 0;
         Tensor q, k, v, iq, ik, iw, attn;
+        Tensor ik_norm_w, ik_norm_b;
+        float ik_norm_eps = 1.0e-6F;
     };
 
     const void* params = nullptr;
@@ -101,14 +108,19 @@ struct DecodeGraph {
 struct BatchGraphSharedScratch {
     std::unique_ptr<DeviceArena> graph_arena;
     std::unique_ptr<DeviceArena> dsa_arena;
-    std::uint64_t* d_gdp_ptrs = nullptr; // [7 * gdp_layers * kMaxLanes] U64
+    std::uint64_t* h_gdp_ptrs = nullptr; // pinned host [11 * gdp_layers * kMaxLanes] U64
+    std::uint64_t* d_gdp_ptrs = nullptr; // [11 * gdp_layers * kMaxLanes] U64
     std::int32_t gdp_layers   = 0;
+    ops::DsaGraphLayerDesc* h_dsa_descs = nullptr; // pinned host [dsa_layers]
+    ops::DsaGraphLayerDesc* d_dsa_descs = nullptr; // device [dsa_layers]
+    std::int32_t dsa_layers             = 0;
     float* d_scores           = nullptr; // [capacity * lanes * tokens_per_lane] FP32
     std::int32_t scores_cap   = 0;
     std::int32_t* d_lens      = nullptr; // [max(16, lanes * tokens_per_lane)] I32
     std::int32_t lens_cap     = 0;
     std::int32_t* d_idx       = nullptr; // [top_k * lanes * tokens_per_lane] I32
     std::int32_t idx_cap      = 0;
+    std::uint64_t scratch_epoch = 1;
 
     BatchGraphSharedScratch() = default;
     ~BatchGraphSharedScratch() noexcept;
@@ -125,6 +137,8 @@ struct BatchDecodeGraph {
     struct DsaRecord {
         std::int32_t layer = 0;
         Tensor q, k, v, iq, ik, iw, attn;
+        Tensor ik_norm_w, ik_norm_b;
+        float ik_norm_eps = 1.0e-6F;
     };
 
     const void* params            = nullptr;
@@ -147,19 +161,26 @@ struct BatchDecodeGraph {
     std::vector<std::uint32_t> feature_layers;
     const void* tree_rows_ptr     = nullptr;
     const void* tree_masks_ptr    = nullptr;
-    std::array<void*, kMaxLanes> replay_keys{};
+    std::int32_t dsa_graph_mode   = 0; // 0 = 9-seg, 1 = dense, 2 = hier, 3 = blk8/T1, 4 = unpooled/tree
+    std::int32_t dsa_graph_param  = 0; // splits (mode 1), bucket_coarse (mode 2), bucket_n (modes 3/4)
+    std::uint64_t captured_scratch_epoch = 0;
 
     BatchGraphSharedScratch* shared = nullptr;
     std::unique_ptr<DeviceArena> graph_arena;
     std::unique_ptr<DeviceArena> dsa_arena;
-    std::uint64_t* d_gdp_ptrs = nullptr; // [7 * gdp_layers * kMaxLanes] U64
+    std::uint64_t* h_gdp_ptrs = nullptr; // pinned host [11 * gdp_layers * kMaxLanes] U64
+    std::uint64_t* d_gdp_ptrs = nullptr; // [11 * gdp_layers * kMaxLanes] U64
     std::int32_t gdp_layers   = 0;
+    ops::DsaGraphLayerDesc* h_dsa_descs = nullptr; // pinned host [dsa_layers]
+    ops::DsaGraphLayerDesc* d_dsa_descs = nullptr; // device [dsa_layers]
+    std::int32_t dsa_layers             = 0;
     float* d_scores           = nullptr; // [capacity * lanes * tokens_per_lane] FP32
     std::int32_t scores_cap   = 0;
     std::int32_t* d_lens      = nullptr; // [max(16, lanes * tokens_per_lane)] I32
     std::int32_t lens_cap     = 0;
     std::int32_t* d_idx       = nullptr; // [top_k * lanes * tokens_per_lane] I32
     std::int32_t idx_cap      = 0;
+    std::uint64_t scratch_epoch = 1;
     std::uint64_t lru_tick    = 0;
 
     std::vector<cudaGraphExec_t> segments;
@@ -188,6 +209,12 @@ struct MtpStepGraph {
     void* screened_conf_ptr    = nullptr;
     void* screened_top_rows    = nullptr;
     void* screened_top_lps     = nullptr;
+    const void* sampled_cfgs   = nullptr;
+    void* sampled_pos          = nullptr;
+    void* sampled_tok_out      = nullptr;
+    void* sampled_cand         = nullptr;
+    void* sampled_q            = nullptr;
+    std::uint32_t sampled_draw = 0;
 
     std::unique_ptr<DeviceArena> graph_arena;
     std::unique_ptr<DeviceArena> dsa_arena;

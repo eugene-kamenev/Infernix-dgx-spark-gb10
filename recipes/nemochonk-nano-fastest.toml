@@ -4,14 +4,16 @@
 # default 8192 MiB), 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
 # Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
 # (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), 5-layer NVFP4+Q8 DFlash2 drafter + SuffixAutomaton n-gram.
-# Measured 2026-12-22 on GB10 (presets/nemochonk-nano-fast.sh, INFERNIX_DRAFT_EXPERT_BUDGET="",
-# INFERNIX_DRAFT_LEAD_EXPERTS=4, INFERNIX_DRAFT_EXPERT_PRUNE=0.15, mc=0.20, A4_TERMS=1, draft-tree-nodes="auto"):
-#   llama-benchy pp2048 tg128 @ d0 / d8192 / d16354:
-#     c=1: 93.8 / 94.8 / 91.2 tg t/s (4,550 / 5,663 / 6,237 pp t/s)
-#     c=2: 157.4 / 140.6 / 132.1 tg t/s (4,133 / 5,550 / 6,158 pp t/s)
-#     c=4: 224.1 / 187.9 / 183.9 tg t/s (4,243 / 5,566 / 6,153 pp t/s)
-#   llama-benchy pp512 tg128 @ d0: c=1 110.5 / c=2 157.3 / c=4 234.0 tg t/s
-#   tool-eval-bench --short: 100/100 Quality (15/15), 62–106 ms prefix-cached Turn-1 TTFT.
+# Measured 2026-12-25 on GB10 (presets/nemochonk-nano-fast.sh, Modes 1–4 monolithic BatchDecodeGraph
+# across d0..d64k+, W2-T05 INFERNIX_DFLASH_NGRAM_HINTS=1, INFERNIX_DRAFT_LEAD_EXPERTS=4,
+# INFERNIX_DRAFT_EXPERT_PRUNE=0.15, mc=0.20, A4_TERMS=1, draft-tree-nodes="auto"):
+#   llama-benchy pp2048 tg128 @ d0 / d8192 / d16384 (--no-cache --runs 3):
+#     c=1: 113.11 / 106.08 /  98.27 tg t/s (3,967 / 6,137 / 6,542 pp t/s)
+#     c=2: 170.75 / 151.33 / 157.99 tg t/s (4,133 / 6,161 / 6,558 pp t/s)
+#     c=4: 236.67 / 217.36 / 208.47 tg t/s (4,117 / 6,187 / 6,595 pp t/s)
+#   llama-benchy pp512 tg128 @ d0: c=1 120.94 / c=2 184.67 / c=4 267.83 tg t/s (peak 287.67)
+#   NIAH 64k: 32/32 PASS & 256/256 PASS (0 dup, 0 wrong; --default-thinking-budget 7000 for 256-needle
+#     under niah_gate.py's 10,240-tok budget since no-thinking-answer-room=true); tool-eval-bench --short: 100/100 (15/15).
 reasoning-effort = "high"
 reasoning-loop = "off"
 restore-tool-reasoning = true

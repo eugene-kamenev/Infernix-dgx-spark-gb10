@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace infernix::ops {
 
@@ -359,5 +360,22 @@ void linear_gated_rmsnorm(const Tensor& x, const Tensor& z, const Tensor& norm_w
                           std::int32_t head_dim, RmsGate gate, float eps, const Weight& w,
                           Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
                           cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
+
+/**
+ * Shared-input dual skinny BF16 projection for decode widths (1 <= T <= 8, K % 8 == 0,
+ * N0 + N1 <= 256, 16-byte aligned). Falls back to two `linear()` calls outside that domain.
+ */
+void linear_pair_bf16(const Tensor& x, const Weight& w0, Tensor& out0, const Weight& w1,
+                      Tensor& out1, cudaStream_t stream);
+
+/**
+ * Zero-repack shared-input multi-projection NVFP4 A16 linear for decode/verify widths (1 <= T <= 16,
+ * 2..4 weights, K == 3072, N_m % 256 == 0, BlockScaleK16M128x4). Falls back to individual
+ * `linear()` calls outside that domain.
+ */
+void linear_multi_nvfp4(const Tensor& x, std::span<const Weight* const> weights,
+                        std::span<Tensor* const> outs, LinearPolicy policy,
+                        WorkspaceArena& workspace, cudaStream_t stream,
+                        LinearRoutes routes = LinearRoutes::Exact);
 
 } // namespace infernix::ops

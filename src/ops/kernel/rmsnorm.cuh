@@ -594,4 +594,153 @@ __launch_bounds__(256) __global__
     }
 }
 
+// Fused dual-output plain RMSNorm over shared BF16 x [H, T] (H % 8 == 0, H <= 4096, 16B-aligned).
+// Reads x once into registers (<= 2 uint4/thread), computes inv_rms once, writes out1 and out2.
+static __global__ __launch_bounds__(256) void rmsnorm_dual_bf16_vec8_kernel(
+    const uint4* __restrict__ x, const uint4* __restrict__ w1, const uint4* __restrict__ w2,
+    uint4* __restrict__ out1, uint4* __restrict__ out2, std::int32_t h, float eps) {
+    pdl::enter();
+    __shared__ float s_warp[8];
+    const std::int32_t tok   = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp  = tid >> 5;
+    const std::int32_t lane  = tid & 31;
+    const std::int32_t vec_h = h >> 3;
+    const std::int64_t base  = static_cast<std::int64_t>(tok) * vec_h;
+
+    uint4 xv[2];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const std::int32_t vi = tid + k * 256;
+        if (vi < vec_h) {
+            xv[k] = x[base + vi];
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv[k]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(p[j]);
+                sum = fmaf(f.x, f.x, sum);
+                sum = fmaf(f.y, f.y, sum);
+            }
+        }
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) { s_warp[warp] = sum; }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { tot += s_warp[w]; }
+        s_warp[0] = rsqrtf(tot / static_cast<float>(h) + eps);
+    }
+    __syncthreads();
+    const float inv = s_warp[0];
+    pdl::trigger_dependents();
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const std::int32_t vi = tid + k * 256;
+        if (vi < vec_h) {
+            const uint4 w1v = w1[vi];
+            const uint4 w2v = w2[vi];
+            const __nv_bfloat162* xp  = reinterpret_cast<const __nv_bfloat162*>(&xv[k]);
+            const __nv_bfloat162* w1p = reinterpret_cast<const __nv_bfloat162*>(&w1v);
+            const __nv_bfloat162* w2p = reinterpret_cast<const __nv_bfloat162*>(&w2v);
+            uint4 o1v, o2v;
+            __nv_bfloat162* o1p = reinterpret_cast<__nv_bfloat162*>(&o1v);
+            __nv_bfloat162* o2p = reinterpret_cast<__nv_bfloat162*>(&o2v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xf  = __bfloat1622float2(xp[j]);
+                const float2 w1f = __bfloat1622float2(w1p[j]);
+                const float2 w2f = __bfloat1622float2(w2p[j]);
+                o1p[j] = __floats2bfloat162_rn(xf.x * inv * w1f.x, xf.y * inv * w1f.y);
+                o2p[j] = __floats2bfloat162_rn(xf.x * inv * w2f.x, xf.y * inv * w2f.y);
+            }
+            out1[base + vi] = o1v;
+            out2[base + vi] = o2v;
+        }
+    }
+}
+
+// Fused MTP embed + dual plain RMSNorm + concat -> cat_out [2*H, T] (H % 8 == 0, H <= 4096).
+// grid = dim3(T, 2), block = 256: blockIdx.y == 0 normalizes embedding_table[tokens[t], :] into
+// cat_out[0..H-1, t]; blockIdx.y == 1 normalizes prev_hiddens[:, t] into cat_out[H..2*H-1, t].
+static __global__ __launch_bounds__(256) void mtp_embed_dual_rmsnorm_concat_bf16_kernel(
+    const std::int32_t* __restrict__ tokens, const uint4* __restrict__ emb_table,
+    const uint4* __restrict__ prev_hiddens, const uint4* __restrict__ emb_norm_w,
+    const uint4* __restrict__ hid_norm_w, uint4* __restrict__ cat_out,
+    std::int32_t h, std::int32_t vocab, float eps) {
+    pdl::enter();
+    __shared__ float s_warp[8];
+    const std::int32_t tok   = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t part  = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp  = tid >> 5;
+    const std::int32_t lane  = tid & 31;
+    const std::int32_t vec_h = h >> 3;
+
+    const uint4* src = nullptr;
+    const uint4* nw  = nullptr;
+    if (part == 0) {
+        std::int32_t id = tokens[tok];
+        if (id < 0 || id >= vocab) { id = 0; }
+        src = emb_table + static_cast<std::int64_t>(id) * vec_h;
+        nw  = emb_norm_w;
+    } else {
+        src = prev_hiddens + static_cast<std::int64_t>(tok) * vec_h;
+        nw  = hid_norm_w;
+    }
+
+    uint4 xv[2];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const std::int32_t vi = tid + k * 256;
+        if (vi < vec_h) {
+            xv[k] = src[vi];
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv[k]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(p[j]);
+                sum = fmaf(f.x, f.x, sum);
+                sum = fmaf(f.y, f.y, sum);
+            }
+        }
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) { s_warp[warp] = sum; }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { tot += s_warp[w]; }
+        s_warp[0] = rsqrtf(tot / static_cast<float>(h) + eps);
+    }
+    __syncthreads();
+    const float inv = s_warp[0];
+    uint4* dst      = cat_out + static_cast<std::int64_t>(tok) * (2 * vec_h) +
+                      static_cast<std::int64_t>(part) * vec_h;
+    pdl::trigger_dependents();
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const std::int32_t vi = tid + k * 256;
+        if (vi < vec_h) {
+            const uint4 wv           = nw[vi];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv[k]);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            uint4 ov;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xf = __bfloat1622float2(xp[j]);
+                const float2 wf = __bfloat1622float2(wp[j]);
+                op[j]           = __floats2bfloat162_rn(xf.x * inv * wf.x, xf.y * inv * wf.y);
+            }
+            dst[vi] = ov;
+        }
+    }
+}
+
 } // namespace infernix::ops

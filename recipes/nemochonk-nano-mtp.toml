@@ -4,6 +4,15 @@
 # 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
 # Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
 # (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), lossless adaptive MTP + SuffixAutomaton n-gram.
+# Measured 2026-12-25 on GB10 (presets/nemochonk-nano-mtp.sh, Modes 1–4 monolithic BatchDecodeGraph,
+# MTP top-6/mc=0.28, 64K draft shortlist, intra-round MTP DSA indexer reuse, incremental decode
+# QsaHier64_16 + batched multi-lane DSA/MQA, fused k_norm, opt-in INFERNIX_MTP_ROOT_FORK=0):
+#   llama-benchy pp2048 tg128 @ d0 / d8192 / d16384 (--no-cache --runs 3):
+#     c=1: 116.54 / 112.26 / 113.92 tg t/s (4,118 / 6,248 / 6,670 pp t/s)
+#     c=2: 186.26 / 186.48 / 173.86 tg t/s (4,228 / 6,289 / 6,707 pp t/s)
+#     c=4: 270.97 / 270.55 / 258.66 tg t/s (4,210 / 6,314 / 6,725 pp t/s)
+#   llama-benchy pp512 tg128 @ d0: c=1 115.83 / c=2 184.85 / c=4 271.93 tg t/s (peak 282.67)
+#   NIAH 64k: 32/32 PASS & 256/256 PASS (0 dup, 0 wrong; --default-thinking-budget 7000); tool-eval-bench --short: 100/100 (15/15).
 reasoning-effort = "high"
 reasoning-loop = "off"
 no-thinking-answer-room = true

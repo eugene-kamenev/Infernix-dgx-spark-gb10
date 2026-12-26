@@ -58,7 +58,10 @@ BatchGraphSharedScratch::~BatchGraphSharedScratch() noexcept {
     if (d_idx != nullptr) { (void)cudaFree(d_idx); }
     if (d_lens != nullptr) { (void)cudaFree(d_lens); }
     if (d_scores != nullptr) { (void)cudaFree(d_scores); }
+    if (d_dsa_descs != nullptr) { (void)cudaFree(d_dsa_descs); }
+    if (h_dsa_descs != nullptr) { (void)cudaFreeHost(h_dsa_descs); }
     if (d_gdp_ptrs != nullptr) { (void)cudaFree(d_gdp_ptrs); }
+    if (h_gdp_ptrs != nullptr) { (void)cudaFreeHost(h_gdp_ptrs); }
 }
 
 void BatchDecodeGraph::reset_segments() noexcept {
@@ -76,7 +79,10 @@ BatchDecodeGraph::~BatchDecodeGraph() noexcept {
     if (d_idx != nullptr) { (void)cudaFree(d_idx); }
     if (d_lens != nullptr) { (void)cudaFree(d_lens); }
     if (d_scores != nullptr) { (void)cudaFree(d_scores); }
+    if (d_dsa_descs != nullptr) { (void)cudaFree(d_dsa_descs); }
+    if (h_dsa_descs != nullptr) { (void)cudaFreeHost(h_dsa_descs); }
     if (d_gdp_ptrs != nullptr) { (void)cudaFree(d_gdp_ptrs); }
+    if (h_gdp_ptrs != nullptr) { (void)cudaFreeHost(h_gdp_ptrs); }
 }
 
 void MtpStepGraph::reset_segments() noexcept {
@@ -132,6 +138,8 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DTy
                 bytes += aligned(std::size_t{t.indexer.head_dim} * cap * ik_elem_bytes); // ik_cache
             }
             if (fp8_indexer) { bytes += aligned(cap * 4); }                           // ik_scales
+            const std::size_t coarse_cap = std::max<std::size_t>(1U, cap / 8U);
+            bytes += aligned(std::size_t{t.indexer.head_dim} * coarse_cap * 2U);      // ik_coarse
             bytes += aligned(std::size_t{t.indexer.top_k} * 4);                       // cached_idx
         }
     }
@@ -143,6 +151,8 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DTy
             bytes += aligned(std::size_t{t.indexer.head_dim} * cap * ik_elem_bytes);
         }
         if (fp8_indexer) { bytes += aligned(cap * 4); }
+        const std::size_t coarse_cap = std::max<std::size_t>(1U, cap / 8U);
+        bytes += aligned(std::size_t{t.indexer.head_dim} * coarse_cap * 2U); // mtp ik_coarse
         bytes += aligned(std::size_t{t.indexer.top_k} * 4); // mtp cached_idx
     }
     return aligned(bytes);
@@ -192,6 +202,9 @@ SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, st
                                                        capacity});
             }
             if (fp8_indexer) { state_layer.ik_scales = next(DType::FP32, {capacity}); }
+            const std::int32_t coarse_cap = std::max<std::int32_t>(1, capacity / 8);
+            state_layer.ik_coarse =
+                next(DType::BF16, {static_cast<std::int32_t>(t.indexer.head_dim), coarse_cap});
             state_layer.cached_idx =
                 next(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k)});
         }
@@ -203,6 +216,9 @@ SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, st
             state.mtp.ik_cache = next(ik_dtype, {static_cast<std::int32_t>(t.indexer.head_dim), capacity});
         }
         if (fp8_indexer) { state.mtp.ik_scales = next(DType::FP32, {capacity}); }
+        const std::int32_t coarse_cap = std::max<std::int32_t>(1, capacity / 8);
+        state.mtp.ik_coarse =
+            next(DType::BF16, {static_cast<std::int32_t>(t.indexer.head_dim), coarse_cap});
         state.mtp.cached_idx = next(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k)});
     }
     return state;

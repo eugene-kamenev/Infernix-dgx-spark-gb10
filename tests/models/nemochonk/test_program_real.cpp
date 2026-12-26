@@ -254,7 +254,7 @@ std::vector<TokenId> run_single_lane_tokens(const execution::Parameters& paramet
                                             runtime::TokenMaskProvider* masks = nullptr) {
     options.max_context = 128;
     options.max_concurrency = 1;
-    options.prefill_chunk = 32;
+    if (options.prefill_chunk == 0) { options.prefill_chunk = 32; }
     options.reproducible = true;
     options.context_cache_enabled = false;
     Program program(parameters, device, options);
@@ -485,6 +485,51 @@ int main() {
             opts.fast_paths.screened_lm_head = false;
             run_mixed_batch_check("dflash2 mixed sparse (unscreened)", parameters, device, prepared,
                                   solo_greedy, opts);
+        }
+
+        // 6. Lossless CausalScoring + lossless stateful generation chunk-invariance check.
+        {
+            ProgramOptions score_opts;
+            score_opts.max_context = 128;
+            score_opts.max_concurrency = 1;
+            score_opts.prefill_chunk = 128;
+            score_opts.causal_scoring = true;
+            score_opts.lossless = true;
+            score_opts.reproducible = true;
+            score_opts.context_cache_enabled = false;
+            Program score_prog(parameters, device, score_opts);
+            const auto toks = prepared.token_ids();
+            ScoreOptions so;
+            const ScoreResult sr = score_prog.causal_score(clone_prompt(prepared), 1U, so);
+            if (sr.logprobs.size() + 1 != toks.size()) {
+                throw std::runtime_error("lossless causal_score: unexpected logprob count");
+            }
+            for (float lp : sr.logprobs) {
+                if (!(lp <= 0.0F)) {
+                    throw std::runtime_error("lossless causal_score: non-finite or positive logprob");
+                }
+            }
+            std::printf("nemochonk program [lossless causal_score]: %zu scored tokens OK\n",
+                        sr.logprobs.size());
+
+            ProgramOptions gen1;
+            gen1.max_context = 128;
+            gen1.max_concurrency = 1;
+            gen1.prefill_chunk = 32;
+            gen1.lossless = true;
+            gen1.reproducible = true;
+            gen1.context_cache_enabled = false;
+            const std::vector<TokenId> lossless_c32 =
+                run_single_lane_tokens(parameters, device, prepared, 4, gen1);
+
+            ProgramOptions gen2 = gen1;
+            gen2.prefill_chunk = 4;
+            const std::vector<TokenId> lossless_c4 =
+                run_single_lane_tokens(parameters, device, prepared, 4, gen2);
+            verify_tokens_match("lossless generation chunk-invariance (c32 vs c4)", lossless_c32,
+                                lossless_c4);
+            std::printf("nemochonk program [lossless generation]: %zu tokens chunk-invariant OK\n",
+                        lossless_c32.size());
         }
 
         std::printf("nemochonk program: PASS\n");

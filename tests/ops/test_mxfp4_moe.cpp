@@ -391,7 +391,7 @@ int run_draft_prune_case() {
             wmax[e] = std::max(wmax[e], static_cast<double>(w));
             if (w > 0.0F) wsum[e] += w_quant_causal(w, t, static_cast<std::uint64_t>(kBaseMask));
         }
-        if (!do_budget && best_e >= 0) keep_anchor[best_e] = true;
+        if (best_e >= 0) keep_anchor[best_e] = true;
     }
     if (do_budget) {
         for (int b = 0; b < draft_budget; ++b) {
@@ -651,7 +651,7 @@ int run_prefill_draft_prune_case() {
             wmax[e] = std::max(wmax[e], static_cast<double>(w));
             if (w > 0.0F) wsum[e] += w_quant_causal(w, t, kBaseMask);
         }
-        if (!do_budget && best_e >= 0) keep_anchor[best_e] = true;
+        if (best_e >= 0) keep_anchor[best_e] = true;
     }
     if (do_budget) {
         for (int b = 0; b < draft_budget; ++b) {

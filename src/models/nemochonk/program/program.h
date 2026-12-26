@@ -279,6 +279,9 @@ struct ProgramOptions {
     // Shared physical VMM KV pool capacity in tokens (0 defaults to max_context * max_concurrency).
     std::uint32_t kv_capacity_tokens = 0;
     bool causal_scoring           = false;
+    bool lossless                 = false;
+    bool design_reference         = false;
+    bool bf16_logits              = false;
     // Retained for the Engine's option surface: the Mistral forward prefills the whole prompt in
     // one call (the workspace follows max_context, like DeepSeek-V4.1's).
     std::uint32_t prefill_chunk = 256;
@@ -406,6 +409,8 @@ public:
     [[nodiscard]] std::uint32_t pause_replay_tokens(SequenceHandle sequence) const noexcept;
     [[nodiscard]] bool start_pause(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
+    [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target,
+                                           const ScoreOptions& options);
 
 private:
     std::unique_ptr<detail::ProgramImpl> impl_;

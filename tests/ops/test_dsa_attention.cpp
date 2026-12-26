@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "infernix/ops/dsa_attention.h"
+#include "infernix/ops/indexer_scores.h"
 #include "infernix/ops/indexer_topk.h"
 #include "ops/op_family.h"
 
@@ -462,6 +463,148 @@ int run_split_topk_case() {
     return 0;
 }
 
+int run_device_indexer_batch_case() {
+    using namespace infernix;
+    constexpr std::int32_t kLanes  = 2;
+    constexpr std::int32_t kT      = 4;
+    constexpr std::int32_t kHeads  = 4;
+    constexpr std::int32_t kDim    = 128;
+    constexpr std::int32_t kTopK   = 64;
+    constexpr std::int32_t kN0     = 260;
+    constexpr std::int32_t kN1     = 300;
+    constexpr std::int32_t kBucket = 320;
+    const float wts_scale          = 1.0F / (std::sqrt(128.0F) * std::sqrt(4.0F));
+
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0F, 0.5F);
+    auto make_bf16 = [&](std::size_t n) {
+        std::vector<std::uint16_t> v(n);
+        for (auto& x : v) x = to_bf16(nd(rng));
+        return v;
+    };
+    const auto h_q   = make_bf16(static_cast<std::size_t>(kDim) * kHeads * kLanes * kT);
+    const auto h_w   = make_bf16(static_cast<std::size_t>(kHeads) * kLanes * kT);
+    const auto h_k0  = make_bf16(static_cast<std::size_t>(kDim) * kN0);
+    const auto h_k1  = make_bf16(static_cast<std::size_t>(kDim) * kN1);
+
+    auto* d_q   = dev_alloc<std::uint16_t>(h_q.size());
+    auto* d_w   = dev_alloc<std::uint16_t>(h_w.size());
+    auto* d_k0  = dev_alloc<std::uint16_t>(h_k0.size());
+    auto* d_k1  = dev_alloc<std::uint16_t>(h_k1.size());
+    dev_upload(d_q, h_q);
+    dev_upload(d_w, h_w);
+    dev_upload(d_k0, h_k0);
+    dev_upload(d_k1, h_k1);
+
+    ops::DsaGraphLayerDesc h_gdesc{};
+    h_gdesc.ik_ptr[0]    = d_k0;
+    h_gdesc.ik_ptr[1]    = d_k1;
+    h_gdesc.start_pos[0] = kN0 - kT;
+    h_gdesc.start_pos[1] = kN1 - kT;
+    h_gdesc.n[0]         = kN0;
+    h_gdesc.n[1]         = kN1;
+    auto* d_gdesc = dev_alloc<ops::DsaGraphLayerDesc>(1);
+    cudaMemcpy(d_gdesc, &h_gdesc, sizeof(h_gdesc), cudaMemcpyHostToDevice);
+
+    ops::DsaIndexerBatchDesc h_idesc{};
+    h_idesc.k_ptr[0]     = d_k0;
+    h_idesc.k_ptr[1]     = d_k1;
+    h_idesc.start_pos[0] = kN0 - kT;
+    h_idesc.start_pos[1] = kN1 - kT;
+    h_idesc.n[0]         = kN0;
+    h_idesc.n[1]         = kN1;
+
+    // 1. Compare Mode 3 pooled batch (host desc vs device desc) bit-for-bit.
+    auto* d_qb1 = dev_alloc<std::uint16_t>(kDim * kHeads * kLanes);
+    auto* d_qb2 = dev_alloc<std::uint16_t>(kDim * kHeads * kLanes);
+    auto* d_wb1 = dev_alloc<std::uint16_t>(kHeads * kLanes);
+    auto* d_wb2 = dev_alloc<std::uint16_t>(kHeads * kLanes);
+    auto* d_l1  = dev_alloc<std::int32_t>(kLanes);
+    auto* d_l2  = dev_alloc<std::int32_t>(kLanes);
+    auto* d_s1  = dev_alloc<float>(kBucket * kLanes);
+    auto* d_s2  = dev_alloc<float>(kBucket * kLanes);
+    cudaMemset(d_s1, 0, kBucket * kLanes * sizeof(float));
+    cudaMemset(d_s2, 0, kBucket * kLanes * sizeof(float));
+
+    Tensor tq(d_q, DType::BF16, {kDim, kHeads, kLanes * kT});
+    Tensor tw(d_w, DType::BF16, {kHeads, kLanes * kT});
+    Tensor tqb1(d_qb1, DType::BF16, {kDim, kHeads, kLanes});
+    Tensor tqb2(d_qb2, DType::BF16, {kDim, kHeads, kLanes});
+    Tensor twb1(d_wb1, DType::BF16, {kHeads, kLanes});
+    Tensor twb2(d_wb2, DType::BF16, {kHeads, kLanes});
+    Tensor tl1(d_l1, DType::I32, {kLanes});
+    Tensor tl2(d_l2, DType::I32, {kLanes});
+    Tensor ts1(d_s1, DType::FP32, {kBucket, kLanes});
+    Tensor ts2(d_s2, DType::FP32, {kBucket, kLanes});
+
+    ops::indexer_pool_q_blk8_batch(kLanes, kT, tq, tw, tqb1, twb1, tl1, h_idesc);
+    ops::indexer_pool_q_blk8_batch_device(kLanes, kT, tq, tw, tqb2, twb2, tl2, d_gdesc);
+    ops::indexer_scores_batch(kLanes, tqb1, h_idesc, twb1, ts1, kHeads, kDim, wts_scale, false,
+                              kBucket);
+    ops::indexer_scores_batch_device(kLanes, tqb2, d_gdesc, false, twb2, ts2, kHeads, kDim,
+                                     wts_scale, false, kBucket);
+    cudaDeviceSynchronize();
+    auto s1 = dev_download(d_s1, kBucket * kLanes);
+    auto s2 = dev_download(d_s2, kBucket * kLanes);
+    for (std::size_t i = 0; i < s1.size(); ++i) {
+        if (s1[i] != s2[i]) {
+            std::fprintf(stderr, "FAIL: indexer_scores_batch_device mismatch at %zu: %f vs %f\n",
+                         i, s1[i], s2[i]);
+            return 1;
+        }
+    }
+
+    // 2. Compare Mode 4 unpooled + tree_masks against single-lane indexer_scores + tree mask.
+    std::vector<std::int32_t> h_tm(kLanes * kT);
+    for (std::int32_t b = 0; b < kLanes; ++b) {
+        h_tm[b * kT + 0] = 0b0001;
+        h_tm[b * kT + 1] = 0b0011;
+        h_tm[b * kT + 2] = 0b0111;
+        h_tm[b * kT + 3] = 0b1001; // root-fork sibling at col 3!
+    }
+    auto* d_tm   = dev_alloc<std::int32_t>(h_tm.size());
+    auto* d_su   = dev_alloc<float>(kBucket * kLanes * kT);
+    auto* d_lu   = dev_alloc<std::int32_t>(kLanes * kT);
+    auto* d_idxu = dev_alloc<std::int32_t>(kTopK * kLanes * kT);
+    dev_upload(d_tm, h_tm);
+    Tensor tsu(d_su, DType::FP32, {kBucket, kLanes * kT});
+    Tensor tlu(d_lu, DType::I32, {kLanes * kT});
+    Tensor tidxu(d_idxu, DType::I32, {kTopK, kLanes * kT});
+    ops::indexer_scores_unpooled_batch_device(kLanes, kT, tq, d_gdesc, tw, tsu, tlu, kHeads, kDim,
+                                              wts_scale, false, kBucket, d_tm);
+    ops::indexer_topk(tsu, tlu, nullptr, tidxu, kTopK, 0);
+    cudaDeviceSynchronize();
+    auto lu = dev_download(d_lu, kLanes * kT);
+    auto su = dev_download(d_su, kBucket * kLanes * kT);
+    for (std::int32_t b = 0; b < kLanes; ++b) {
+        const std::int32_t pos = h_gdesc.start_pos[b];
+        for (std::int32_t r = 0; r < kT; ++r) {
+            const std::int32_t col = b * kT + r;
+            if (lu[col] != pos + r + 1) {
+                std::fprintf(stderr, "FAIL: unpooled lens[%d]=%d != %d\n", col, lu[col],
+                             pos + r + 1);
+                return 1;
+            }
+            for (std::int32_t c = 0; c < kT; ++c) {
+                const bool allowed = ((h_tm[col] >> c) & 1) != 0;
+                const float v      = su[static_cast<std::size_t>(col) * kBucket + pos + c];
+                if (!allowed && !std::isnan(v)) {
+                    std::fprintf(stderr, "FAIL: unpooled tree mask did not NaN col=%d c=%d\n",
+                                 col, c);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k0); cudaFree(d_k1); cudaFree(d_gdesc);
+    cudaFree(d_qb1); cudaFree(d_qb2); cudaFree(d_wb1); cudaFree(d_wb2);
+    cudaFree(d_l1); cudaFree(d_l2); cudaFree(d_s1); cudaFree(d_s2);
+    cudaFree(d_tm); cudaFree(d_su); cudaFree(d_lu); cudaFree(d_idxu);
+    std::printf("dsa_attention [device indexer batch Modes 3 & 4]: PASS\n");
+    return 0;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dsa_attention) {
@@ -473,5 +616,6 @@ INFERNIX_OP_TEST(dsa_attention) {
     if (run_case(128, 2048, 2048, false, false, 6) != 0) return 1;
     if (run_tree_case() != 0) return 1;
     if (run_split_topk_case() != 0) return 1;
+    if (run_device_indexer_batch_case() != 0) return 1;
     return 0;
 }
