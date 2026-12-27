@@ -31,11 +31,17 @@
 //                history while idle: turn 2 resumes at its end (reproducible: equals an uncached run), and a
 //                request arriving during a long pass makes it yield within about one call.
 //
-//   infernix_qwen4_exp_prefix_cache_real_test [--mtp] [--plain] [--next-turn]   (default: all)
+//   root branch  (own Engines, free-cache-resume and reproducible routes) A prompt starting from the
+//                root over cached blocks leaves a branch snapshot where it parts from them (IC-D340),
+//                and a third prompt sharing that beginning resumes there (on the reproducible route at
+//                the preceding chunk-grid boundary, with exact equality against uncached cold runs).
+//
+//   infernix_qwen4_exp_prefix_cache_real_test [--mtp] [--plain] [--next-turn] [--root-branch]   (default: all)
 
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
 #include "infernix/engine.h"
+#include "models/qwen4_exp/program/prefix/test_taps.h"
 
 #include <algorithm>
 #include <chrono>
@@ -261,19 +267,33 @@ int run_mode(const char* artifact, const char* ngram, bool mtp) {
 // A's shallowest blocks cached. Each recomputed block must replace its unpinned cached copy: pinning
 // the copy beside B's page fills the pool, and B's first decode page past its admission then has
 // no source (the capacity contract error, formerly fatal for the Engine).
+// Where B leaves A's blocks a call of its prompt ends, for the snapshot there (IC-D340), and off the
+// call grid that changes the last bits. So the run B must equal makes the same cut in its own cache.
 int run_one_context(const char* artifact, const char* ngram) {
     std::printf("== one context of KV (MTP drafter, kv_capacity = max_context)\n");
-    infernix::EngineOptions options = base_options(artifact, ngram);
-    options.kv_capacity               = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    options.speculative.backend       = infernix::SpeculativeBackend::Mtp;
-    options.speculative.draft_tokens  = 3;
-    infernix::Engine engine(std::move(options));
+    const auto start = [&] {
+        infernix::EngineOptions options  = base_options(artifact, ngram);
+        options.kv_capacity              = infernix::KvCapacityPolicy::explicit_capacity(4096);
+        options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens = 3;
+        return infernix::Engine(std::move(options));
+    };
     int failures = 0;
     const std::vector<infernix::TokenId> a = synthetic_tokens(3000, 21);
     std::vector<infernix::TokenId> b(a.begin(), a.begin() + 2000);
     const auto suffix = synthetic_tokens(1300, 22);
     b.insert(b.end(), suffix.begin(), suffix.end());
-    const Run cold_b = generate(engine, b, 700, false);
+    Run cold_b;
+    {
+        infernix::Engine cold = start();
+        struct UnforceTap {
+            ~UnforceTap() { infernix::models::qwen4_exp::testing::set_forced_tap(std::nullopt); }
+        } unforce;
+        infernix::models::qwen4_exp::testing::set_forced_tap(2000U / 64U * 64U);
+        cold_b = generate(cold, b, 700, true);
+    }
+    failures += check(cold_b.reused == 0, "B's cold run starts from the root");
+    infernix::Engine engine = start();
     (void)generate(engine, a, 16, true);
     const infernix::RuntimeStats before = engine.runtime_stats();
     Run warm_b;
@@ -290,8 +310,74 @@ int run_one_context(const char* artifact, const char* ngram) {
                       "B recomputes cached blocks and replaces their copies");
     failures += check(warm_b.tokens == cold_b.tokens,
                       "B equals the cold run (" + first_difference(warm_b.tokens, cold_b.tokens) + ")");
+    // C shares A and B's first 2,000 tokens and diverges: B's root-start branch snapshot lets C resume at 1,984.
+    std::vector<infernix::TokenId> c(a.begin(), a.begin() + 2000);
+    const auto c_suffix = synthetic_tokens(200, 24);
+    c.insert(c.end(), c_suffix.begin(), c_suffix.end());
+    const Run warm_c = generate(engine, c, 8, true);
+    failures += check(warm_c.reused == 2000U / 64U * 64U && warm_c.tokens.size() == 8,
+                      "C resumes at B's root-start branch snapshot (" + std::to_string(warm_c.reused) + ")");
     const Run later = generate(engine, synthetic_tokens(200, 23), 8, true);
     failures += check(later.tokens.size() == 8, "the Engine keeps serving");
+    return failures;
+}
+
+// Root-start branch snapshot (IC-D340): A leaves no snapshot <= 2,000 tokens; B shares A's first
+// 2,000 tokens, starts from the root, and leaves a boundary snapshot where it parts from A's blocks
+// (1,984 with FreeCacheResume; floored to the 512-token chunk grid, 1,536, on --reproducible).
+// C and D share those same 2,000 tokens with different endings and both resume from B's branch
+// snapshot (verifying it stays reusable across diverging continuations).
+int run_root_branch(const char* artifact, const char* ngram, bool reproducible) {
+    std::printf("== root-start branch snapshot (%s route)\n", reproducible ? "reproducible" : "free-cache-resume");
+    infernix::EngineOptions options = base_options(artifact, ngram);
+    if (reproducible) { options.fast_path_candidates.clear(); }
+    infernix::Engine engine(std::move(options));
+    int failures = 0;
+
+    constexpr std::uint32_t kShared   = 2000;
+    constexpr std::uint32_t kBlocks   = kShared / 64U * 64U;
+    constexpr std::uint32_t kExpected = kBlocks / kChunk * kChunk;
+    const std::vector<infernix::TokenId> a = synthetic_tokens(3000, 41);
+    std::vector<infernix::TokenId> b(a.begin(), a.begin() + kShared);
+    const auto b_suffix = synthetic_tokens(1300, 42);
+    b.insert(b.end(), b_suffix.begin(), b_suffix.end());
+    std::vector<infernix::TokenId> c(a.begin(), a.begin() + kShared);
+    const auto c_suffix = synthetic_tokens(1000, 43);
+    c.insert(c.end(), c_suffix.begin(), c_suffix.end());
+    std::vector<infernix::TokenId> d(a.begin(), a.begin() + kShared);
+    const auto d_suffix = synthetic_tokens(900, 44);
+    d.insert(d.end(), d_suffix.begin(), d_suffix.end());
+
+    const Run cold_b = reproducible ? generate(engine, b, 24, false) : Run{};
+    const Run cold_c = reproducible ? generate(engine, c, 24, false) : Run{};
+    const Run cold_d = reproducible ? generate(engine, d, 24, false) : Run{};
+
+    (void)generate(engine, a, 16, true);
+    const Run warm_b = generate(engine, b, 24, true);
+    const Run warm_c = generate(engine, c, 24, true);
+    const Run warm_d = generate(engine, d, 24, true);
+    const std::uint32_t expected_resume = reproducible ? kExpected : kBlocks;
+    std::printf("        B reused %u, C reused %u, D reused %u (expected %u)\n", warm_b.reused, warm_c.reused,
+                warm_d.reused, expected_resume);
+    failures += check(warm_b.reused == 0 && warm_b.tokens.size() == 24,
+                      "B starts from the root (reused " + std::to_string(warm_b.reused) + ")");
+    failures += check(warm_c.reused == expected_resume && warm_c.tokens.size() == 24,
+                      "C resumes at B's branch snapshot (got " + std::to_string(warm_c.reused) + ", expected " +
+                          std::to_string(expected_resume) + ")");
+    failures += check(warm_d.reused == expected_resume && warm_d.tokens.size() == 24,
+                      "D also resumes at B's boundary branch snapshot after C (got " + std::to_string(warm_d.reused) +
+                          ", expected " + std::to_string(expected_resume) + ")");
+    if (reproducible) {
+        failures += check(warm_b.tokens == cold_b.tokens,
+                          "reproducible B equals uncached cold run (" + first_difference(warm_b.tokens, cold_b.tokens) +
+                              ")");
+        failures += check(warm_c.tokens == cold_c.tokens,
+                          "reproducible C equals uncached cold run (" + first_difference(warm_c.tokens, cold_c.tokens) +
+                              ")");
+        failures += check(warm_d.tokens == cold_d.tokens,
+                          "reproducible D equals uncached cold run (" + first_difference(warm_d.tokens, cold_d.tokens) +
+                              ")");
+    }
     return failures;
 }
 
@@ -593,13 +679,28 @@ int main(int argc, char** argv) {
         return 77;
     }
     const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
-    bool plain = true, mtp = true, next_turn = true;
+    bool plain = false, mtp = false, next_turn = false, root_branch = false;
+    bool filtered = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--mtp") { plain = false; next_turn = false; }
-        if (arg == "--plain") { mtp = false; next_turn = false; }
-        if (arg == "--next-turn") { plain = false; mtp = false; }
+        if (arg == "--mtp") {
+            mtp      = true;
+            filtered = true;
+        } else if (arg == "--plain") {
+            plain    = true;
+            filtered = true;
+        } else if (arg == "--next-turn") {
+            next_turn = true;
+            filtered  = true;
+        } else if (arg == "--root-branch") {
+            root_branch = true;
+            filtered    = true;
+        } else {
+            std::fprintf(stderr, "unknown option: %s\n", arg.c_str());
+            return 2;
+        }
     }
+    if (!filtered) { plain = mtp = next_turn = root_branch = true; }
     try {
         int failures = 0;
         if (plain) { failures += run_mode(artifact, ngram, false); }
@@ -607,6 +708,10 @@ int main(int argc, char** argv) {
         if (mtp) { failures += run_one_context(artifact, ngram); }
         if (mtp) { failures += run_identical_burst(artifact, ngram); }
         if (plain) { failures += run_persistence(artifact, ngram); }
+        if (root_branch) {
+            failures += run_root_branch(artifact, ngram, false);
+            failures += run_root_branch(artifact, ngram, true);
+        }
         if (next_turn) {
             failures += run_next_turn(artifact, ngram, false);
             failures += run_next_turn(artifact, ngram, true);

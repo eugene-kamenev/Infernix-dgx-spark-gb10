@@ -42,8 +42,6 @@ namespace pc = runtime::prefix_cache;
 namespace {
 
 constexpr std::size_t kWalkAlign = 256;
-// The narrowest prompt's last call that joins a span (walk_span_end).
-constexpr std::uint32_t kWalkJoinMinTokens = 2;
 constexpr std::uint32_t kBlock   = pc::kBlockTokens;
 
 std::size_t walk_align(std::size_t bytes) { return (bytes + kWalkAlign - 1) / kWalkAlign * kWalkAlign; }
@@ -66,39 +64,21 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
 std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     const std::size_t first = lane.next_call;
     if (!expert_stream_ || residency_->frames() == 0 || walk_.active) { return first; }
-    std::size_t end     = first;
-    std::uint32_t from  = lane.state_tokens;
-    std::uint32_t total = 0;
-    std::vector<std::uint32_t> tokens{0}; // tokens of the span [first, first + i)
-    while (end < lane.calls.size()) {
-        const std::uint32_t width = lane.calls[end] - from;
-        if (width < static_cast<std::uint32_t>(kStreamMinColumns) || total + width > kWalkMaxTokens) { break; }
-        total += width;
-        from = lane.calls[end];
-        ++end;
-        tokens.push_back(total);
-    }
-    // One streamed call alone does not walk: it keeps its gated stream and copy-ahead. With the prompt's narrow
-    // last call after it, the two walk: as its own call the last one stages its misses again right after the
-    // streamed call (FP4-Local pp16413, a 29-token last call after 16,384 tokens: 299 ms, mostly CPU-served
-    // misses; walked 6,999 -> 7,684 tok/s, 2026-10-30; pp4125 on IQ3_S and Dense8 1.000x, 2026-10-27).
-    const bool one_then_last = end - first == 1U && end + 1 == lane.calls.size() && lane.calls[end] - from >= kWalkJoinMinTokens;
-    if (end - first < 2U && !one_then_last) { return first; }
-    // The prompt's last call, too narrow to stream, joins a
-    // span of streamed calls (as its own MoE group, walk_begin), so its experts are read from the span's ring
-    // instead of being staged again right after it. It also puts a divergence inside that last call (a /v1/decide
-    // fan-out's questions) inside a running span, where a sibling cannot coalesce (prefix_await_sibling). pp16413:
-    // IQ3_S +4.1 %, Dense8 +0.06 % (2026-10-28). A one-token last call stays its own call, so the span ends at a
-    // divergence one token before the prompt's end and a sibling coalesces there (test_decide_real's coalesce).
-    // (It once also gave wrong bits as a walk chunk, run as a decode call; streamed calls now run eagerly at any
-    // width, Forward::begin_call, candidates SA-12.)
-    if (end + 1 == lane.calls.size() && lane.calls[end] - from >= kWalkJoinMinTokens &&
-        total + (lane.calls[end] - from) <= kWalkMaxTokens) {
-        total += lane.calls[end] - from;
-        ++end;
-        tokens.push_back(total);
-    }
+    // Pure span-forming rule shared with the call planner (prefix/call_plan.cpp): one streamed call alone
+    // does not walk (it keeps its gated stream and copy-ahead); with the prompt's narrow last call
+    // (>= kWalkJoinMinTokens) after it, the two walk so the last call reads experts from the span's ring
+    // instead of re-staging misses (FP4-Local pp16413: 6,999 -> 7,684 tok/s, 2026-10-30; pp4125 on IQ3_S
+    // and Dense8 1.000x, 2026-10-27; IQ3_S +4.1 %, Dense8 +0.06 %, 2026-10-28). A one-token last call
+    // stays its own call so the span ends at a divergence one token before the prompt's end and a sibling
+    // coalesces there (test_decide_real's coalesce).
+    std::size_t end = prefix::walk_span_end(lane.calls, first, lane.state_tokens,
+                                            static_cast<std::uint32_t>(kStreamMinColumns), kWalkJoinMinTokens,
+                                            kWalkMaxTokens);
     if (end - first < 2) { return first; }
+    std::vector<std::uint32_t> tokens; // tokens of the span [first, first + i)
+    tokens.reserve(end - first + 1);
+    tokens.push_back(0);
+    for (std::size_t c = first; c < end; ++c) { tokens.push_back(lane.calls[c] - lane.state_tokens); }
     if (stream_lease_.valid() && walk_bytes(tokens[2], 2) > stream_walk_bytes_) {
         // Between calls nothing reads the lease; its frames go back and come out again with the area.
         return_stream_lease();

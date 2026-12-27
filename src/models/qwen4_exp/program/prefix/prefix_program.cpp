@@ -192,8 +192,7 @@ void ProgramImpl::mtp_flush_cell(Lane& lane, std::uint32_t index) {
 // Chooses the resume source for `prompt` in lane `lane`: the deepest affordable snapshot, else the
 // root, or nothing when even the root does not fit now (design §19.3.1, plan §7.1).
 std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::PreparedPromptData& prompt,
-                                                                       const BasePlanImpl& base,
-                                                                       std::uint32_t lane) {
+                                                          const BasePlanImpl& base, std::uint32_t lane) {
     pc::PrefixCacheIndex& index = prefix_->index();
     const auto n                = static_cast<std::uint32_t>(prompt.token_ids.size());
     const std::uint32_t E       = binding_pages(base, n);
@@ -217,14 +216,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
         return static_cast<std::uint64_t>(s.need) + evictable_on_path <= room;
     };
     std::uint32_t cached_tokens = 0; // the prompt prefix held as cached blocks
-    const auto planned = [&](PrefixSelection s) {
-        // Where the prompt leaves a cached path well past its resume frontier (a client re-sending a
-        // long transcript with new content inserted before its end, Strata PR #2843): a boundary
-        // snapshot there lets the next such prompt resume at the branch instead of re-prefilling
-        // the shared tokens after the frontier again.
-        const std::uint32_t branch =
-            cached_tokens < n && cached_tokens >= s.frontier + kBranchTapMinTokens ? cached_tokens : 0;
-        s.plan          = plan_prefill(prompt, s.frontier, s.existing, base.reuse, branch);
+    const auto planned = [&](PrefixSelection s, std::span<const std::uint32_t> existing) {
+        s.plan          = plan_prefill(prompt, s.frontier, existing, base.reuse, cached_tokens);
         s.cached_tokens = cached_tokens;
         return s;
     };
@@ -244,17 +237,19 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             prefix_->await_restore(*prefetch_ticket_);
             match = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
         }
-        cached_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
+        cached_tokens = prefix_cached_tokens(prompt, match);
         // A frontier strictly inside a Vision item would resume half an image (design §19.3.1).
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
         // Without free cache resume a request resumes only from prefill-computed state on the
         // prefill-chunk grid (resume_grid): a tap, never an endpoint (its state is decode's).
-        const bool grid = !options_.free_cache_resume;
-        std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans) ||
-                   (grid && (c.frontier % resume_grid() != 0 ||
-                             index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
-        });
+        std::erase_if(match.candidates,
+                      [&](const pc::MatchCandidate& c) { return !prefix_candidate_eligible(c, spans); });
+        // Every route-eligible snapshot covers its frontier for tap/branch deduplication even while
+        // another admission or prefetch is filling its Device blocks.
+        std::vector<std::uint32_t> frontiers;
+        frontiers.reserve(match.candidates.size());
+        for (const pc::MatchCandidate& c : match.candidates) { frontiers.push_back(c.frontier); }
+        std::erase_if(match.candidates, [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; });
         // A lane-resident snapshot needs no image restore: its state is still in the lane.
         const std::optional<pc::SnapshotRef> resident =
             lane < lanes_.size() ? prefix_resident(lanes_[lane]) : std::nullopt;
@@ -264,8 +259,6 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             }
         }
         const pc::AdmissionChoice choice = index.choose(match, n);
-        std::vector<std::uint32_t> frontiers;
-        for (const pc::MatchCandidate& c : match.candidates) { frontiers.push_back(c.frontier); }
         std::vector<std::size_t> order;
         if (choice.candidate) { order.push_back(*choice.candidate); }
         for (std::size_t i = 0; i < match.candidates.size(); ++i) {
@@ -289,8 +282,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
                 s.shared = k - 1;
             }
             s.image_restore = !(resident && *resident == c.snapshot);
-            s.existing      = frontiers;
-            if (fits(s)) { return planned(std::move(s)); }
+            if (fits(s)) { return planned(std::move(s), frontiers); }
         }
         return std::nullopt;
         };
@@ -302,13 +294,58 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             if (std::optional<PrefixSelection> s = select()) { return s; }
         }
     }
-    if (fits(root)) { return planned(std::move(root)); }
+    // Callers discard a root fallback's prefill plan (start_binding re-matches via prefix_matched_root,
+    // bind_replay builds its own replay grid), so avoid running plan_prefill here.
+    root.cached_tokens = cached_tokens;
+    if (fits(root)) { return root; }
     if (prefix_->transfers_pending()) {
         // Blocks pinned only by in-flight copies become evictable once those land.
         prefix_->drain();
-        if (fits(root)) { return planned(std::move(root)); }
+        if (fits(root)) { return root; }
     }
     return std::nullopt;
+}
+
+std::uint32_t ProgramImpl::prefix_cached_tokens(const qwen3_5::PreparedPromptData& prompt,
+                                                const pc::MatchResult& match) const {
+    const auto n                    = static_cast<std::uint32_t>(prompt.token_ids.size());
+    std::uint32_t blocks            = static_cast<std::uint32_t>(match.path.size());
+    const std::uint32_t full_blocks = n / kBlock;
+    if (n >= kBlock && n % kBlock == 0 && blocks + 1U == full_blocks && full_blocks <= prompt.block_hashes.size()) {
+        const pc::NodeRef parent  = blocks == 0 ? pc::NodeRef{} : match.path.back();
+        const std::uint64_t extra = blocks < prompt.block_extras.size() ? prompt.block_extras[blocks] : 0ULL;
+        const std::span<const TokenId> tokens(prompt.token_ids.data() + static_cast<std::size_t>(blocks) * kBlock,
+                                              kBlock);
+        if (prefix_->index().find_child(parent, prompt.block_hashes[blocks], tokens, extra)) { ++blocks; }
+    }
+    return blocks * kBlock;
+}
+
+bool ProgramImpl::prefix_candidate_eligible(const pc::MatchCandidate& c,
+                                            std::span<const pc::TapExclusion> spans) const {
+    if (prefix::inside_exclusion(c.frontier, spans)) { return false; }
+    if (!options_.free_cache_resume &&
+        (c.frontier % resume_grid() != 0 ||
+         prefix_->index().snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint)) {
+        return false;
+    }
+    return true;
+}
+
+PrefixRootMatch ProgramImpl::prefix_matched_root(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base) {
+    PrefixRootMatch out;
+    if (!prefix_ || !base.reuse) { return out; }
+    const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
+    if (n <= 1) { return out; }
+    prefix_->poll();
+    const pc::MatchResult match =
+        prefix_->index().match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
+    out.cached_tokens                         = prefix_cached_tokens(prompt, match);
+    const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
+    for (const pc::MatchCandidate& c : match.candidates) {
+        if (prefix_candidate_eligible(c, spans)) { out.existing.push_back(c.frontier); }
+    }
+    return out;
 }
 
 // The blocked FIFO head's Host-only blocks are copied into spare Device cache while it waits
@@ -657,46 +694,33 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
 }
 
 // The prompt's prefill calls from `frontier` (design §19.3.1, "Prefill integration"): with `taps`, the
-// prefix taps beyond the frontier (no tap inside a Vision item), exact ones admitted by their cost.
+// prefix taps beyond the frontier (no tap inside a Vision item), exact ones admitted by their cost,
+// plus a branch boundary tap at `cached_tokens` when `plan_calls_with_branch` admits it.
 prefix::CallPlan ProgramImpl::plan_prefill(const qwen3_5::PreparedPromptData& prompt, std::uint32_t frontier,
                                            std::span<const std::uint32_t> existing, bool taps,
-                                           std::uint32_t branch) const {
+                                           std::uint32_t cached_tokens) const {
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
-    std::vector<pc::PlannedTap> planned;
-    if (taps && prefix_) {
-        const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
-        planned = pc::plan_taps(n, frontier, prompt.tap_hints.hints, existing, spans, prefix_->taps());
-        // A branch tap, and a test's forced tap (testing::set_forced_tap), as exact boundaries.
-        const auto exact_boundary = [&](std::uint32_t position) {
-            if (position <= frontier || position >= n || prefix::inside_exclusion(position, spans)) { return; }
-            const auto at = std::lower_bound(planned.begin(), planned.end(), position,
-                                             [](const pc::PlannedTap& tap, std::uint32_t p) { return tap.position < p; });
-            if (at != planned.end() && at->position == position) {
-                at->placement = pc::TapPlacement::Exact;
-                at->boundary  = true;
-            } else {
-                planned.insert(at, pc::PlannedTap{.position = position, .placement = pc::TapPlacement::Exact,
-                                                  .boundary = true});
-            }
-        };
-        exact_boundary(branch);
-        if (const auto forced = testing::forced_tap()) { exact_boundary(*forced); }
-        if (!options_.free_cache_resume) {
-            // Each tap moves to the chunk-grid position at or before it (resume_grid), where the cold prefill's
-            // calls end too, so it adds no cut.
-            const std::uint32_t grid = resume_grid();
-            for (pc::PlannedTap& tap : planned) { tap.position = tap.position / grid * grid; }
-            std::erase_if(planned, [&](const pc::PlannedTap& tap) {
-                return tap.position <= frontier || prefix::inside_exclusion(tap.position, spans);
-            });
-            planned.erase(std::unique(planned.begin(), planned.end(),
-                                      [](const pc::PlannedTap& a, const pc::PlannedTap& b) {
-                                          return a.position == b.position;
-                                      }),
-                          planned.end());
+    if (!taps || !prefix_) {
+        return prefix::plan_calls(frontier, n, static_cast<std::uint32_t>(chunk_), {}, call_cost());
+    }
+    const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
+    std::vector<pc::PlannedTap> planned =
+        pc::plan_taps(n, frontier, prompt.tap_hints.hints, existing, spans, prefix_->taps());
+    // A test's forced tap (testing::set_forced_tap) is always kept as an exact boundary.
+    if (const auto forced = testing::forced_tap();
+        forced && *forced > frontier && *forced < n && !prefix::inside_exclusion(*forced, spans)) {
+        const auto at = std::lower_bound(planned.begin(), planned.end(), *forced,
+                                         [](const pc::PlannedTap& tap, std::uint32_t p) { return tap.position < p; });
+        if (at != planned.end() && at->position == *forced) {
+            at->placement = pc::TapPlacement::Exact;
+            at->boundary  = true;
+        } else {
+            planned.insert(at, pc::PlannedTap{.position = *forced, .placement = pc::TapPlacement::Exact,
+                                              .boundary = true});
         }
     }
-    return prefix::plan_calls(frontier, n, static_cast<std::uint32_t>(chunk_), planned, call_cost());
+    return prefix::plan_calls_with_branch(frontier, n, static_cast<std::uint32_t>(chunk_), planned, existing, spans,
+                                          cached_tokens, resume_grid(), branch_cpu_split_columns(), call_cost());
 }
 
 HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {

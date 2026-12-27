@@ -300,9 +300,14 @@ struct PrefixSelection {
     PrefixCow cow          = PrefixCow::None;
     std::uint32_t need     = 0; // pages the admission newly takes (private + restored)
     bool image_restore     = false;
-    std::vector<std::uint32_t> existing; // frontiers of every matched snapshot (tap spacing)
     std::uint32_t cached_tokens = 0;     // the prompt prefix held as cached blocks (diagnostics)
     prefix::CallPlan plan;               // the suffix's prefill calls and taps from `frontier`
+};
+
+// Cached blocks and eligible existing snapshot frontiers matched at bind time for a root start.
+struct PrefixRootMatch {
+    std::uint32_t cached_tokens = 0;
+    std::vector<std::uint32_t> existing;
 };
 
 // One lane's prefix-cache state.
@@ -2080,7 +2085,8 @@ public:
             if (chosen && chosen->snapshot && chosen->frontier > 0 && chosen->frontier <= maximum_frontier) {
                 out.push_back(make_source(b, data, std::move(chosen)));
             }
-            out.push_back(make_source(b, data, prefix_root(data, b)));
+            // Root quotes carry no snapshot; start_binding re-matches cached blocks and snapshots at bind time.
+            out.push_back(make_source(b, data, std::nullopt));
         } else {
             out.push_back(make_source(b, data, std::nullopt));
         }
@@ -2117,7 +2123,10 @@ public:
                     return {}; // the quoted snapshot changed: no shortage, the Engine moves to the root source
                 }
             } else {
-                selection = prefix_root(data, b);
+                // Re-match the cache tree at bind time so a queued root start or snapshot fallback
+                // places its branch tap against the blocks and snapshots actually cached now, not at quote time.
+                const PrefixRootMatch matched = prefix_matched_root(data, b);
+                selection                     = prefix_root(data, b, matched.cached_tokens, matched.existing);
             }
             prefix_pin(*selection);
         }
@@ -5676,16 +5685,19 @@ private:
     // lent by the expert cache for the prompt and returned when no lane is prefilling. Halves of
     // 384 records (a cold cache misses all 512 of a layer) were 9 % slower at pp4096 (design
     // §19.3.8, F2 ring size).
-    static constexpr std::int32_t kStreamMinColumns = 256;
-    static constexpr std::uint32_t kStreamHalfMin   = 16;
+    static constexpr std::int32_t kStreamMinColumns    = 256;
+    // The narrowest prompt's last call that joins a span (prefill_walk.cpp walk_span_end).
+    static constexpr std::uint32_t kWalkJoinMinTokens  = 2;
+    static constexpr std::uint32_t kStreamHalfMin      = 16;
 
     // The call planner's costs: the fitted call costs, and the walk's spans as walk_span_end forms them.
     [[nodiscard]] prefix::CallCost call_cost() const {
-        return prefix::CallCost{.model            = options_.prefix_cost,
-                                .served_columns   = static_cast<std::uint32_t>(kServedCallColumns),
-                                .span_seconds     = options_.prefix_span_seconds,
-                                .walk_min_columns = static_cast<std::uint32_t>(kStreamMinColumns),
-                                .walk_max_tokens  = kWalkMaxTokens};
+        return prefix::CallCost{.model                 = options_.prefix_cost,
+                                .served_columns        = static_cast<std::uint32_t>(kServedCallColumns),
+                                .span_seconds          = options_.prefix_span_seconds,
+                                .walk_min_columns      = static_cast<std::uint32_t>(kStreamMinColumns),
+                                .walk_join_min_columns = kWalkJoinMinTokens,
+                                .walk_max_tokens       = kWalkMaxTokens};
     }
 
     // Whether this chunk streams; lends the ring first when none is held. With `walk_bytes`, the
@@ -8698,15 +8710,31 @@ private:
     void create_prefix_cache();
     // A lane index meaning "no lane yet" (a quote before the Engine picks the destination).
     static constexpr std::uint32_t kNoLane = 0xFFFFFFFFU;
-    // The root start of a request with a prefix cache: every page reserved, the cold call grid.
-    PrefixSelection prefix_root(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base) {
+    // The root start of a request with a prefix cache: every page reserved, the cold call grid. `cached`:
+    // the prompt prefix held as cached blocks, whose end gets a snapshot as after any other start
+    // (`plan_calls_with_branch`), avoiding frontiers already present in `existing`.
+    PrefixSelection prefix_root(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base,
+                                std::uint32_t cached = 0, std::span<const std::uint32_t> existing = {}) {
+        const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
         PrefixSelection root;
-        root.need = binding_pages(base, static_cast<std::uint32_t>(prompt.token_ids.size()));
-        root.plan = plan_prefill(prompt, 0, {}, base.reuse);
+        root.need          = binding_pages(base, n);
+        root.cached_tokens = cached;
+        root.plan          = plan_prefill(prompt, 0, existing, base.reuse, cached);
         return root;
     }
     std::optional<PrefixSelection> prefix_select(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base,
                                                  std::uint32_t lane);
+    [[nodiscard]] PrefixRootMatch prefix_matched_root(const qwen3_5::PreparedPromptData& prompt,
+                                                      const BasePlanImpl& base);
+    // Prompt prefix tokens held as cached blocks, checking the final full block when `n` is a block multiple
+    // (PrefixCacheIndex::match caps its path at `(n - 1) / kBlock` so resume frontiers leave at least one token).
+    [[nodiscard]] std::uint32_t prefix_cached_tokens(const qwen3_5::PreparedPromptData& prompt,
+                                                     const runtime::prefix_cache::MatchResult& match) const;
+    // Whether a matched snapshot is eligible on this route (outside Vision exclusions and, without
+    // free-cache-resume, grid-aligned and non-Endpoint). Does not test `filling_blocks`: a snapshot whose
+    // blocks are currently being restored still covers its frontier for tap/branch deduplication.
+    [[nodiscard]] bool prefix_candidate_eligible(const runtime::prefix_cache::MatchCandidate& candidate,
+                                                 std::span<const runtime::prefix_cache::TapExclusion> spans) const;
     void pc_make_room(std::uint32_t pages);
     // Whether a fresh prompt reusing `reuse` tokens should wait for a prefilling sibling's snapshot
     // inside their shared prefix; plans that snapshot as a boundary tap of the sibling when so.
@@ -8780,14 +8808,17 @@ public:
 
 private:
     // The prompt's prefill calls from `frontier`, and with `taps` the prefix taps they realize. A
-    // nonzero `branch` (past the frontier) adds an exact boundary tap there: where the prompt leaves
-    // a cached path (prefix_select).
+    // nonzero `cached_tokens` past `frontier` adds a branch exact boundary tap where the prompt leaves
+    // its cached path (`plan_calls_with_branch`).
     [[nodiscard]] prefix::CallPlan plan_prefill(const qwen3_5::PreparedPromptData& prompt, std::uint32_t frontier,
                                                 std::span<const std::uint32_t> existing, bool taps,
-                                                std::uint32_t branch = 0) const;
-    // A branch tap (prefix_select) needs the prompt to share at least this many cached tokens past
-    // its resume frontier: what a later prompt diverging further along re-prefills without it.
-    static constexpr std::uint32_t kBranchTapMinTokens = 1024;
+                                                std::uint32_t cached_tokens = 0) const;
+    // Widest non-walking streamed call served by the prefill CPU split on this Program (0: no split).
+    [[nodiscard]] std::uint32_t branch_cpu_split_columns() const noexcept {
+        const bool split = expert_stream_ != nullptr && split_policy_ != nullptr && residency_ != nullptr &&
+                           residency_->frames() > 0 && options_.prefill_cpu_split;
+        return split ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, split_columns())) : 0U;
+    }
     DeviceBuffer state_backing_, ple_backing_, tails_backing_, kv_backing_, staging_;
     // The vq2/k4v2 exact window (design §19.3.15), every KV layer and lane.
     DeviceBuffer window_backing_;
