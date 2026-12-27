@@ -839,10 +839,14 @@ void check_dcut_batch_pruning() {
 }
 
 void check_dflash2_multirow_policy() {
+    using infernix::models::qwen4_exp::best_dflash2_copy_length;
     using infernix::models::qwen4_exp::choose_dcut_batch_cap;
-    using infernix::models::qwen4_exp::copy_beats_dflash2;
+    using infernix::models::qwen4_exp::copy_beats_chain_moe;
     using infernix::models::qwen4_exp::dflash2_batch_max_drafts;
+    using infernix::models::qwen4_exp::dflash2_copy_round_cost;
     using infernix::models::qwen4_exp::dflash2_round_verify_cost;
+    using infernix::models::qwen4_exp::dflash2_should_capture_proposal;
+    using infernix::models::qwen4_exp::resolve_dflash2_cost_policy;
 
     // 1. Multi-row DFlash2 draft cap honors kMultiRowMaxDrafts at batch >= 3 while keeping
     // neural_k at batch == 1 and kDFlashPairMaxDrafts at batch == 2, never widening past pair cap.
@@ -864,8 +868,76 @@ void check_dflash2_multirow_policy() {
             "DFlash2 batch=4 respects a lowered pair_max_drafts override");
     require(dflash2_batch_max_drafts(4, 0, 5, 7) == 0,
             "DFlash2 batch=4 disables drafts when pair_max_drafts is 0");
+    require(dflash2_batch_max_drafts(4, -1, -2, -3) == 0,
+            "DFlash2 negative caps clamp cleanly to 0");
 
-    // 2. Multi-row DFlash2 verification cost uses moe_round_cost when fixed_override is false,
+    // Startup proposal graph capture skips batches above dflash2_rows or with 0 max drafts.
+    require(dflash2_should_capture_proposal(1, 4, 0, 0, 7),
+            "DFlash2 batch=1 always captures proposal when neural_k > 0");
+    require(dflash2_should_capture_proposal(4, 4, 8, 5, 7),
+            "DFlash2 captures proposal within dflash2_rows when drafts > 0");
+    require(!dflash2_should_capture_proposal(5, 4, 8, 5, 7),
+            "DFlash2 skips proposal capture above dflash2_rows even if n-gram verify graphs exist");
+    require(!dflash2_should_capture_proposal(4, 8, 8, 0, 7),
+            "DFlash2 skips proposal capture when multirow_max_drafts is 0");
+    require(!dflash2_should_capture_proposal(1, 8, 8, 5, 0),
+            "DFlash2 skips proposal capture when neural_k is 0");
+
+    // 2. Unified DFlash2 cost policy honors exact env overrides per batch (INFERNIX_PAIR_DRAFT_COST
+    // at batch == 2, INFERNIX_MULTIROW_WIDTH_COST at batch >= 3) without cross-wiring.
+    {
+        const auto b2_default = resolve_dflash2_cost_policy(
+            2, false, false, false, false, false, 0.08, 0.15, 0.12, 0.05, 0.08, 0.10, 0.08);
+        require(!b2_default.verify_fixed_cost && !b2_default.copy_fixed_cost &&
+                    !b2_default.pre_copy_fixed_cost && std::abs(b2_default.dflash_slope - 0.12) < 1e-12 &&
+                    std::abs(b2_default.copy_slope - 0.12) < 1e-12,
+                "batch=2 default uses MoE cost across verify, pre-copy, and post-copy with symmetric slope");
+
+        const auto b2_pair_override = resolve_dflash2_cost_policy(
+            2, false, false, true, false, false, 0.08, 0.15, 0.20, 0.05, 0.08, 0.10, 0.08);
+        require(b2_pair_override.verify_fixed_cost && b2_pair_override.copy_fixed_cost &&
+                    b2_pair_override.pre_copy_fixed_cost &&
+                    std::abs(b2_pair_override.dflash_slope - 0.20) < 1e-12 &&
+                    std::abs(b2_pair_override.copy_slope - 0.20) < 1e-12,
+                "batch=2 honors INFERNIX_PAIR_DRAFT_COST override symmetrically");
+
+        const auto b2_unrelated_multirow = resolve_dflash2_cost_policy(
+            2, false, false, false, true, false, 0.08, 0.15, 0.12, 0.10, 0.08, 0.10, 0.08);
+        require(!b2_unrelated_multirow.verify_fixed_cost && !b2_unrelated_multirow.copy_fixed_cost,
+                "batch=2 ignores unrelated INFERNIX_MULTIROW_WIDTH_COST override");
+
+        const auto b2_ngram_only = resolve_dflash2_cost_policy(
+            2, false, false, false, false, true, 0.08, 0.15, 0.12, 0.05, 0.09, 0.10, 0.08);
+        require(!b2_ngram_only.verify_fixed_cost && b2_ngram_only.copy_fixed_cost &&
+                    b2_ngram_only.pre_copy_fixed_cost &&
+                    std::abs(b2_ngram_only.copy_slope - 0.09) < 1e-12 &&
+                    std::abs(b2_ngram_only.dflash_slope - 0.12) < 1e-12,
+                "INFERNIX_NGRAM_WIDTH_COST switches copy competition without overriding dflash2_pair_width");
+
+        const auto b4_multirow_override = resolve_dflash2_cost_policy(
+            4, false, false, false, true, false, 0.08, 0.15, 0.12, 0.10, 0.08, 0.10, 0.08);
+        require(b4_multirow_override.verify_fixed_cost && b4_multirow_override.copy_fixed_cost &&
+                    b4_multirow_override.pre_copy_fixed_cost &&
+                    std::abs(b4_multirow_override.dflash_slope - 0.10) < 1e-12 &&
+                    std::abs(b4_multirow_override.copy_slope - 0.10) < 1e-12,
+                "batch>=3 honors INFERNIX_MULTIROW_WIDTH_COST symmetrically across all three paths");
+
+        const auto b4_frozen = resolve_dflash2_cost_policy(
+            4, true, false, false, false, false, 0.08, 0.15, 0.12, 0.05, 0.08, 0.10, 0.08);
+        require(b4_frozen.verify_fixed_cost && b4_frozen.copy_fixed_cost &&
+                    std::abs(b4_frozen.dflash_slope - 0.05) < 1e-12 &&
+                    std::abs(b4_frozen.copy_slope - 0.05) < 1e-12,
+                "batch>=3 frozen cost uses symmetric multi-row fixed slope");
+
+        const auto b1_default = resolve_dflash2_cost_policy(
+            1, false, false, false, false, false, 0.08, 0.15, 0.12, 0.05, 0.08, 0.10, 0.08);
+        require(b1_default.verify_fixed_cost && b1_default.copy_fixed_cost &&
+                    !b1_default.pre_copy_fixed_cost &&
+                    std::abs(b1_default.proposal_cost - 0.10) < 1e-12,
+                "batch=1 preserves MoE pre-proposal default and fixed post-proposal policy");
+    }
+
+    // 3. Multi-row DFlash2 verification cost uses moe_round_cost when fixed_override is false,
     // pruning lukewarm trailing steps tighter at batch=4 than the 0.05/col fixed fallback.
     constexpr std::int32_t kExperts = 512, kTopK = 10;
     constexpr double kDenseEquiv = 60.0, kPropCost = 0.08, kFixedSlope = 0.05;
@@ -888,6 +960,9 @@ void check_dflash2_multirow_policy() {
     require(std::abs(kink_w3 - (1.30 + kPropCost)) < 1e-12 &&
                 std::abs(kink_w4 - (1.42 + kPropCost)) < 1e-12,
             "fixed_override piecewise kink caps tile cost at 0.10 through w=3 then adds slope");
+    require(dflash2_round_verify_cost(4, 4, kExperts, kTopK, kDenseEquiv, -0.5, true, -0.5) >= 1.0 &&
+                dflash2_copy_round_cost(4, 4, kExperts, kTopK, kDenseEquiv, -0.5, false, -0.5) >= 1.0,
+            "negative slope/proposal overrides are defensively clamped");
 
     const std::array<std::int32_t, 4> ext{5, 5, 5, 5};
     const std::array<double, 8> lukewarm{0.80, 0.55, 0.35, 0.25, 0.20, 0.0, 0.0, 0.0};
@@ -897,25 +972,68 @@ void check_dflash2_multirow_policy() {
     require(cap_moe < cap_fixed,
             "MoE round cost prunes lukewarm batch=4 DFlash2 tail tighter than 0.05/col fixed cost");
 
-    // 3. Post-DFlash2 n-gram competition at batch >= 3 prices both candidates on the same MoE
-    // verification curve (proposal already sunk), and symmetric fixed costs avoid 0.08/0.05 bias.
-    require(copy_beats_dflash2(4, 5, 0.90, 2, 2.50, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
-            "high-acceptance n-gram copy beats DFlash2 under shared batch=4 MoE cost");
-    require(
-        !copy_beats_dflash2(4, 4, 0.70, 2, 2.35, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
-        "lukewarm longer n-gram copy loses to DFlash2 under shared batch=4 MoE cost");
-    require(
-        copy_beats_dflash2(4, 4, 0.70, 2, 2.35, kExperts, kTopK, kDenseEquiv, false, 0.05, 0.05),
-        "symmetric fixed cost admits copy that asymmetric 0.08/0.05 cost rejects");
-    require(
-        !copy_beats_dflash2(4, 4, 0.70, 2, 2.35, kExperts, kTopK, kDenseEquiv, false, 0.08, 0.05),
-        "explicit asymmetric width-cost overrides are honored when requested");
-    require(
-        !copy_beats_dflash2(4, 2, 1.00, 2, 2.00, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
-        "n-gram copy never replaces DFlash2 when copies <= dflash_ext");
-    require(
-        copy_beats_dflash2(4, 3, 0.95, 0, 1.00, kExperts, kTopK, kDenseEquiv, true, 0.05, 0.05),
-        "strong n-gram copy beats empty DFlash2 chain under MoE cost");
+    // 4. Batch-aware post-DFlash2 n-gram competition (`best_dflash2_copy_length`):
+    // 4a. Widening 1 of 4 rows from 2 -> 5 when the other 3 rows stay at 2 (7.50 tok) drops
+    //     batch tokens/cost (5.62 -> 4.62, -17.9%) and must be rejected.
+    const auto flat_other = [](double tok) {
+        return [tok](std::int32_t) noexcept { return tok; };
+    };
+    require(best_dflash2_copy_length(4, 5, 0.90, 2, 2.50, 2, 7.50, flat_other(7.50), kExperts,
+                                     kTopK, kDenseEquiv, kPropCost, true, 0.05, 0.05) == 0,
+            "widening 1 of 4 rows without restoring other rows' drafts is rejected to avoid batch regression");
+
+    // 4b. When widening to w=5 restores the other 3 neural rows' already-proposed drafts for free
+    //     (7.50 -> 11.40 tok at w=5), batch tokens/cost rises (5.62 -> 6.09) and selects k=5.
+    const auto restored_other = [](std::int32_t w) noexcept {
+        const std::int32_t extra = std::clamp(w - 2, 0, 3);
+        return 7.50 + 1.30 * static_cast<double>(extra);
+    };
+    require(best_dflash2_copy_length(4, 5, 0.90, 2, 2.50, 2, 7.50, restored_other, kExperts, kTopK,
+                                     kDenseEquiv, kPropCost, true, 0.05, 0.05) == 5,
+            "widening succeeds when other neural rows restore already-proposed drafts into the wider round");
+
+    // 4c. Free-width upgrade: another row already sets width=4 (other_max=4), so upgrading a row
+    //     from dflash_ext=1 (1.80 tok) to copies=4 (acc=0.72 -> 2.88 tok) costs zero extra columns
+    //     and is accepted (single-row pricing previously rejected 2.88/2.30 < 1.80/1.36).
+    require(best_dflash2_copy_length(4, 4, 0.72, 1, 1.80, 4, 9.00, flat_other(9.00), kExperts,
+                                     kTopK, kDenseEquiv, kPropCost, true, 0.05, 0.05) == 4,
+            "free-width copy upgrade within existing batch width is always accepted when it yields more tokens");
+
+    // 4d. Prefix truncation to free width: when max_copies=10 (acc=0.85) would over-widen the
+    //     batch past other_max=4, best_dflash2_copy_length trims to k=4 instead of taking 10 or 0.
+    require(best_dflash2_copy_length(4, 10, 0.85, 1, 1.80, 4, 9.00, flat_other(9.00), kExperts,
+                                     kTopK, kDenseEquiv, kPropCost, true, 0.05, 0.05) == 4,
+            "long copy truncates to existing free batch width when widening further hurts batch throughput");
+
+    // 4e. Sunk proposal cost does not cancel when widening: at df=3.35, copies=5 (acc=0.85),
+    //     fixed 0.10/0.10, prop=0.0 rejects (2.768 < 2.792) while prop=0.10 accepts (2.595 > 2.577).
+    require(best_dflash2_copy_length(1, 5, 0.85, 2, 3.35, 0, 0.0, flat_other(0.0), kExperts, kTopK,
+                                     kDenseEquiv, 0.0, false, 0.10, 0.10) == 0 &&
+                best_dflash2_copy_length(1, 5, 0.85, 2, 3.35, 0, 0.0, flat_other(0.0), kExperts,
+                                         kTopK, kDenseEquiv, 0.10, false, 0.10, 0.10) == 5,
+            "sunk proposal cost is preserved in both denominators when evaluating wider copy rounds");
+
+    // 4f. Symmetric fixed override vs explicit asymmetric override and boundary guards.
+    require(best_dflash2_copy_length(1, 4, 0.70, 2, 2.35, 0, 0.0, flat_other(0.0), kExperts, kTopK,
+                                     kDenseEquiv, 0.0, false, 0.05, 0.05) == 4,
+            "symmetric fixed cost admits copy that asymmetric 0.08/0.05 override rejects");
+    require(best_dflash2_copy_length(1, 4, 0.70, 2, 2.35, 0, 0.0, flat_other(0.0), kExperts, kTopK,
+                                     kDenseEquiv, 0.0, false, 0.08, 0.05) == 0,
+            "explicit asymmetric width-cost overrides are honored when requested");
+    require(best_dflash2_copy_length(4, 2, 1.00, 2, 2.00, 2, 6.00, flat_other(6.00), kExperts,
+                                     kTopK, kDenseEquiv, kPropCost, true, 0.05, 0.05) == 0,
+            "n-gram copy never replaces DFlash2 when max_copies <= dflash_ext");
+    require(best_dflash2_copy_length(4, 3, 0.95, 0, 1.00, 3, 6.00, flat_other(6.00), kExperts,
+                                     kTopK, kDenseEquiv, kPropCost, true, 0.05, 0.05) == 3,
+            "strong n-gram copy replaces empty DFlash2 row at existing width");
+
+    // 5. Pre-proposal comparison against capped extents (not uncapped neural_k=7): under batch=4
+    // MoE cost, scoring a 7-draft chain drives DFlash2 below 1.0 (0.835), letting a weak 1-token
+    // copy preempt it even when a capped 2-draft chain (1.295) clearly beats that copy (1.247).
+    const std::array<double, 8> prior_acc{0.75, 0.60, 0.48, 0.384, 0.3072, 0.24576, 0.196608, 0.1572864};
+    require(copy_beats_chain_moe(1, 0.70, prior_acc, 7, 4, kExperts, kTopK, kDenseEquiv, 0.0) &&
+                !copy_beats_chain_moe(1, 0.70, prior_acc, 2, 4, kExperts, kTopK, kDenseEquiv, 0.0),
+            "comparing against capped extents prevents weak 1-token copy from beating DFlash2 under batch=4 MoE cost");
 }
 
 void check_cross_request_suffix_proposal() {

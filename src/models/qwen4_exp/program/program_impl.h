@@ -3115,10 +3115,9 @@ public:
                 // round time (MoE coupon-collector round cost or explicit override; Strata's DraftPolicy).
                 bool take = !match.tokens.empty();
                 if (take && extents[b] > 0) {
-                    const std::int32_t chain_compare = dflash2_ ? neural_k() : extents[b];
                     take = copy_beats_neural(static_cast<std::int32_t>(match.tokens.size()),
                                              lane.ngram_accept[static_cast<std::size_t>(bucket)],
-                                             lane.mtp_accept, chain_compare, batch, dflash2_, false,
+                                             lane.mtp_accept, extents[b], batch, dflash2_, false,
                                              lane.state_tokens);
                 }
                 if (!take && extents[b] == 0 && schema_match.matched >= 3U && schema_match.tokens.size() >= 2U) {
@@ -3293,6 +3292,7 @@ public:
                         extents[b] = std::min(extents[b], dflash_confident_[b]);
                     }
                 }
+                const std::array<std::int32_t, kMaximumConcurrency> raw_extents = extents;
                 std::int32_t shared_k = dflash_k_;
                 // A one-row round verifies its drafts up to the first whose selector probability is
                 // below --spec-min-p, and with --draft-tokens auto only the calibrated length of them
@@ -3313,55 +3313,86 @@ public:
                         if (!from_ngram_[b] && extents[b] > shared_k) { extents[b] = shared_k; }
                     }
                 }
+                const DFlash2CostPolicy cost_policy = dflash2_cost_policy(batch);
+                const bool use_moe_cost = !cost_policy.copy_fixed_cost;
+                std::uint32_t max_ctx   = 0;
                 for (std::int32_t b = 0; b < batch; ++b) {
-                    if (from_ngram_[b]) { continue; }
+                    max_ctx = std::max(max_ctx, lanes_[lanes[b]].state_tokens);
+                }
+                const double dense_equiv = use_moe_cost ? dense_equiv_experts(max_ctx) : 0.0;
+                const auto row_expected_tokens = [&](std::int32_t r, std::int32_t ext) noexcept -> double {
+                    if (ext <= 0) { return 1.0; }
+                    const Lane& rlane = lanes_[lanes[r]];
+                    if (from_ngram_[r]) {
+                        const int bi = ngram_bucket_[r];
+                        return bi >= 0 ? expected_copy_tokens(ext, rlane.ngram_accept[static_cast<std::size_t>(bi)])
+                                       : 1.0;
+                    }
+                    return runtime::speculative::expected_draft_tokens(
+                        rlane.dflash_calibration,
+                        std::span<const float>(dflash_confidence_[r].data(), static_cast<std::size_t>(ext)),
+                        ext);
+                };
+                for (std::int32_t b = 0; b < batch; ++b) {
+                    if (from_ngram_[b] || ngram_proposal_structural_[b]) { continue; }
                     const std::int32_t ngram_limit =
                         batch == 1 ? static_cast<std::int32_t>(options_.ngram_draft_tokens)
                                    : (batch == 2 ? kPairNgramMaxDrafts : std::min(kMultiRowNgramMaxDrafts, 64 / batch - 1));
                     const std::int32_t max_copies =
                         std::min<std::int32_t>(static_cast<std::int32_t>(ngram_proposal_[b].size()), ngram_limit);
-                    if (max_copies > extents[b]) {
-                        const Lane& lane      = lanes_[lanes[b]];
-                        const double copy_acc = lane.ngram_accept[static_cast<std::size_t>(ngram_proposal_bucket_[b])];
-                        const double dflash_tokens =
-                            extents[b] > 0
-                                ? runtime::speculative::expected_draft_tokens(
-                                      lane.dflash_calibration,
-                                      std::span<const float>(dflash_confidence_[b].data(),
-                                                             static_cast<std::size_t>(extents[b])),
-                                      extents[b])
-                                : 1.0;
-                        const bool use_moe_cost = batch >= 3 && !frozen_round_cost() &&
-                                                  !kHasNgramWidthCostOverride &&
-                                                  !kHasMultiRowWidthCostOverride;
-                        const double dflash_cost =
-                            batch == 1 ? kDFlashDraftCost
-                                       : (batch == 2 ? kDFlashPairDraftCost : kMultiRowWidthCost);
-                        const double copy_cost = (batch >= 3 && !kHasNgramWidthCostOverride)
-                                                     ? kMultiRowWidthCost
-                                                     : kNgramWidthCost;
-                        const double dense_equiv =
-                            use_moe_cost ? dense_equiv_experts(lane.state_tokens) : 0.0;
-                        if (copy_beats_dflash2(batch, max_copies, copy_acc, extents[b],
-                                               dflash_tokens, dim(c_.moe.experts),
-                                               dim(c_.moe.top_k), dense_equiv, use_moe_cost,
-                                               copy_cost, dflash_cost)) {
-                            ngram_proposal_[b].resize(static_cast<std::size_t>(max_copies));
-                            drafts_[b]                   = std::move(ngram_proposal_[b]);
-                            from_ngram_[b]               = true;
-                            ngram_bucket_[b]             = ngram_proposal_bucket_[b];
-                            ngram_alt_token_[b]          = ngram_proposal_alt_token_[b];
-                            ngram_alt_q0_[b]             = ngram_proposal_alt_q0_[b];
-                            extents[b]                   = max_copies;
-                            ngram_proposal_[b].clear();
-                            ngram_proposal_bucket_[b]    = -1;
-                            ngram_proposal_alt_token_[b] = -1;
-                            ngram_proposal_alt_q0_[b]    = 1.0F;
-                            staged[b]                    = std::min(staged[b], 1);
-                            continue;
+                    if (max_copies <= extents[b]) { continue; }
+                    const Lane& lane           = lanes_[lanes[b]];
+                    const double copy_acc      = lane.ngram_accept[static_cast<std::size_t>(ngram_proposal_bucket_[b])];
+                    const double dflash_tokens = row_expected_tokens(b, extents[b]);
+                    std::int32_t other_max     = 0;
+                    double other_tokens_before = 0.0;
+                    for (std::int32_t r = 0; r < batch; ++r) {
+                        if (r == b) { continue; }
+                        other_max = std::max(other_max, extents[r]);
+                        other_tokens_before += row_expected_tokens(r, extents[r]);
+                    }
+                    const auto other_tokens_at = [&](std::int32_t new_w) noexcept -> double {
+                        double total = 0.0;
+                        for (std::int32_t r = 0; r < batch; ++r) {
+                            if (r == b) { continue; }
+                            const std::int32_t ext_r =
+                                from_ngram_[r]
+                                    ? extents[r]
+                                    : std::max(extents[r], std::min(raw_extents[r], new_w));
+                            total += row_expected_tokens(r, ext_r);
+                        }
+                        return total;
+                    };
+                    const std::int32_t best_k = best_dflash2_copy_length(
+                        batch, max_copies, copy_acc, extents[b], dflash_tokens, other_max,
+                        other_tokens_before, other_tokens_at, dim(c_.moe.experts),
+                        dim(c_.moe.top_k), dense_equiv, cost_policy.proposal_cost, use_moe_cost,
+                        cost_policy.copy_slope, cost_policy.dflash_slope);
+                    if (best_k > 0) {
+                        const std::int32_t new_w = std::max(other_max, best_k);
+                        ngram_proposal_[b].resize(static_cast<std::size_t>(best_k));
+                        drafts_[b]                   = std::move(ngram_proposal_[b]);
+                        from_ngram_[b]               = true;
+                        ngram_bucket_[b]             = ngram_proposal_bucket_[b];
+                        ngram_alt_token_[b]          = ngram_proposal_alt_token_[b];
+                        ngram_alt_q0_[b]             = ngram_proposal_alt_q0_[b];
+                        extents[b]                   = best_k;
+                        ngram_proposal_[b].clear();
+                        ngram_proposal_bucket_[b]    = -1;
+                        ngram_proposal_alt_token_[b] = -1;
+                        ngram_proposal_alt_q0_[b]    = 1.0F;
+                        staged[b]                    = std::min(staged[b], 1);
+                        for (std::int32_t r = 0; r < batch; ++r) {
+                            if (!from_ngram_[r]) {
+                                extents[r] = std::max(extents[r], std::min(raw_extents[r], new_w));
+                            }
                         }
                     }
-                    drafts_[b].assign(dflash_drafts_[b].begin(), dflash_drafts_[b].begin() + extents[b]);
+                }
+                for (std::int32_t b = 0; b < batch; ++b) {
+                    if (!from_ngram_[b]) {
+                        drafts_[b].assign(dflash_drafts_[b].begin(), dflash_drafts_[b].begin() + extents[b]);
+                    }
                 }
                 bool df_sampled = false;
                 for (std::int32_t b = 0; b < batch; ++b) {
@@ -7848,24 +7879,42 @@ private:
                                     dense_equiv_experts(context_tokens), kMinCopyAcceptance);
     }
 
+    [[nodiscard]] DFlash2CostPolicy dflash2_cost_policy(std::int32_t batch) const noexcept {
+        return resolve_dflash2_cost_policy(
+            batch, frozen_round_cost(), kHasDFlashDraftCostOverride,
+            kHasDFlashPairDraftCostOverride, kHasMultiRowWidthCostOverride,
+            kHasNgramWidthCostOverride, kWidthCost, kDFlashDraftCost, kDFlashPairDraftCost,
+            kMultiRowWidthCost, kNgramWidthCost, kDFlashProposalCost, kDFlashPairProposalCost);
+    }
+
     [[nodiscard]] bool copy_beats_neural(std::int32_t copies, double copy_accept,
                                          std::span<const double> chain_accept, std::int32_t chain_drafts,
                                          std::int32_t batch, bool is_dflash2, bool step_sunk,
                                          std::uint32_t context_tokens = 0) const noexcept {
-        const bool batch_override = !is_dflash2 && ((batch == 1 && kHasWidthCostOverride) ||
-                                                    (batch == 2 && kHasPairWidthCostOverride) ||
-                                                    (batch >= 3 && (kHasMultiRowWidthCostOverride || options_.device_experts)));
+        if (is_dflash2) {
+            const DFlash2CostPolicy policy = dflash2_cost_policy(batch);
+            if (policy.pre_copy_fixed_cost) {
+                return copy_beats_chain(copies, copy_accept, policy.copy_slope, chain_accept,
+                                        chain_drafts, policy.pre_dflash_slope);
+            }
+            const auto [dense_equiv, step_cost] = learned_round_costs(context_tokens);
+            (void)step_cost;
+            return copy_beats_chain_moe(copies, copy_accept, chain_accept, chain_drafts, batch,
+                                        dim(c_.moe.experts), dim(c_.moe.top_k), dense_equiv, 0.0);
+        }
+        const bool batch_override = (batch == 1 && kHasWidthCostOverride) ||
+                                    (batch == 2 && kHasPairWidthCostOverride) ||
+                                    (batch >= 3 && (kHasMultiRowWidthCostOverride || options_.device_experts));
         if (frozen_round_cost() || kHasNgramWidthCostOverride || batch_override) {
             const double chain_cost =
-                is_dflash2 ? kWidthCost
-                           : (step_sunk ? fixed_width_cost()
-                                        : (batch == 1 ? fixed_width_cost()
-                                                      : (batch == 2 ? kPairWidthCost : kMultiRowWidthCost)));
+                step_sunk ? fixed_width_cost()
+                          : (batch == 1 ? fixed_width_cost()
+                                        : (batch == 2 ? kPairWidthCost : kMultiRowWidthCost));
             return copy_beats_chain(copies, copy_accept, kNgramWidthCost, chain_accept, chain_drafts, chain_cost);
         }
         const auto [dense_equiv, step_cost] = learned_round_costs(context_tokens);
         return copy_beats_chain_moe(copies, copy_accept, chain_accept, chain_drafts, batch, dim(c_.moe.experts),
-                                    dim(c_.moe.top_k), dense_equiv, (is_dflash2 || step_sunk) ? 0.0 : step_cost);
+                                    dim(c_.moe.top_k), dense_equiv, step_sunk ? 0.0 : step_cost);
     }
 
     void stitch_neural_drafts(std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
@@ -9515,10 +9564,12 @@ private:
     // INFERNIX_WIDTH_COST still overrides for per-workload tuning.
     static inline const double kWidthCost                 = policy_double("INFERNIX_WIDTH_COST", 0.08);
     static inline const double kNgramWidthCost            = policy_double("INFERNIX_NGRAM_WIDTH_COST", 0.08);
-    static inline const bool kHasWidthCostOverride        = env_override_set("INFERNIX_WIDTH_COST");
-    static inline const bool kHasNgramWidthCostOverride   = env_override_set("INFERNIX_NGRAM_WIDTH_COST");
-    static inline const bool kHasPairWidthCostOverride    = env_override_set("INFERNIX_PAIR_WIDTH_COST");
-    static inline const bool kHasMultiRowWidthCostOverride = env_override_set("INFERNIX_MULTIROW_WIDTH_COST");
+    static inline const bool kHasWidthCostOverride           = env_override_set("INFERNIX_WIDTH_COST");
+    static inline const bool kHasNgramWidthCostOverride      = env_override_set("INFERNIX_NGRAM_WIDTH_COST");
+    static inline const bool kHasPairWidthCostOverride       = env_override_set("INFERNIX_PAIR_WIDTH_COST");
+    static inline const bool kHasMultiRowWidthCostOverride   = env_override_set("INFERNIX_MULTIROW_WIDTH_COST");
+    static inline const bool kHasDFlashDraftCostOverride     = env_override_set("INFERNIX_DFLASH_DRAFT_COST");
+    static inline const bool kHasDFlashPairDraftCostOverride = env_override_set("INFERNIX_PAIR_DRAFT_COST");
     static constexpr std::uint64_t kProbeInterval = 8;
     // DFlash2's calibrated length (--draft-tokens auto): a verified draft's column and a proposal in
     // plain one-row rounds. Measured on the 5090 with the NVFP4 Dense8 import, greedy code, INT8 KV
@@ -9755,14 +9806,12 @@ private:
         }
         const double dense_equiv   = dense_equiv_experts(max_ctx);
         const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
-        const bool fixed_override =
-            batch == 2 ? (frozen_round_cost() || kHasPairWidthCostOverride)
-                       : (frozen_round_cost() || kHasMultiRowWidthCostOverride);
-        const double slope = batch >= 3 ? kMultiRowWidthCost : kDFlashPairDraftCost;
+        const DFlash2CostPolicy cost_policy = dflash2_cost_policy(batch);
         const auto cost_fn = [&](std::int32_t w) noexcept {
             return dflash2_round_verify_cost(batch, std::max(max_ngram_ext, w), experts, top_k,
-                                             dense_equiv, kDFlashPairProposalCost, fixed_override,
-                                             slope);
+                                             dense_equiv, cost_policy.proposal_cost,
+                                             cost_policy.verify_fixed_cost,
+                                             cost_policy.dflash_slope);
         };
         std::int32_t best = choose_dcut_batch_cap(
             batch, std::span<const std::int32_t>(dcut_extents.data(), static_cast<std::size_t>(batch)),

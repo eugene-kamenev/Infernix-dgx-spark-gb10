@@ -100,7 +100,9 @@ void ProgramImpl::capture_graph_set() {
                     options_.ngram_draft_tokens > 0
                         ? std::min<std::int32_t>(static_cast<std::int32_t>(options_.ngram_draft_tokens),
                                                  rows == 2 ? kPairNgramMaxDrafts
-                                                           : std::min(kMultiRowNgramMaxDrafts, 64 / rows - 1))
+                                                           : (kMultiRowDrafts > 0.5
+                                                                  ? std::min(kMultiRowNgramMaxDrafts, 64 / rows - 1)
+                                                                  : 0))
                         : 0;
                 if (rows == 2 ? (mtp_ || dflash2_) : (dflash2_ && rows <= dflash2_rows_)) {
                     const std::int32_t neural_width =
@@ -112,7 +114,7 @@ void ProgramImpl::capture_graph_set() {
                 } else if (mtp_ && rows >= 3 && kMultiRowDrafts > 0.5) {
                     const std::int32_t multi_width = std::max(1 + std::min(kMultiRowMaxDrafts, neural_k()), 1 + ngram_max);
                     if (multi_width > 1) { verified.emplace_back(rows, multi_width); }
-                } else if (ngram_max > 0 && (rows == 2 || kMultiRowDrafts > 0.5)) {
+                } else if (ngram_max > 0) {
                     verified.emplace_back(rows, 1 + ngram_max);
                 }
             }
@@ -191,8 +193,11 @@ void ProgramImpl::capture_graph_set() {
                     }
                 }
             } else if (dflash2_) {
-                const execution::DFlash2ProposalCall call = dflash2_proposal_call(batch);
-                take(dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)], [&] { drafter_->propose(call); });
+                if (dflash2_should_capture_proposal(batch, dflash2_rows_, kDFlashPairMaxDrafts,
+                                                    kMultiRowMaxDrafts, neural_k())) {
+                    const execution::DFlash2ProposalCall call = dflash2_proposal_call(batch);
+                    take(dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)], [&] { drafter_->propose(call); });
+                }
             }
         }
         device_.synchronize(); // the uploads
