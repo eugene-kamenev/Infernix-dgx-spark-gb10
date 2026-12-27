@@ -108,6 +108,7 @@ struct SourceCandidate {
     std::shared_ptr<const detail::QuoteImpl> quote;
     PrefixReusePath reuse_path        = PrefixReusePath::Root;
     std::uint32_t cached_block_tokens = 0;
+    std::uint32_t branch_tokens       = 0;
 };
 
 struct BindingReservation {

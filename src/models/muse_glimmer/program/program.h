@@ -257,6 +257,10 @@ private:
     void prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t logit_rows, void* hidden = nullptr,
                      void* columns = nullptr, const TrunkProbe* probe = nullptr, ContextFill* later = nullptr);
     void fill_context(const ContextFill& fill);
+    // A prompt call's time, which has waited for the device: its images' encodes are vision time, the rest prompt time.
+    void count_prompt_time(Lane& l, const runtime::ExecutionTiming& timing);
+    // The GPU time of the image encodes since the last call of this; 0 for a text request.
+    [[nodiscard]] double take_encode_seconds(const Lane& l);
     void fill_contexts(std::span<const ContextFill> fills);
     bool filling_ = false; // a fill nothing has waited for: the next round's time holds it too
     // The round's rows in the drafter's batch, which holds only those that can verify drafts.
@@ -353,7 +357,7 @@ private:
 
     // ---- prefix cache --------------------------------------------------------------------------------
     [[nodiscard]] runtime::prefix_cache::MatchResult usable_prefixes(const RequestBasePlan&, const ResumeState*);
-    void plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target);
+    void plan_prefix(Lane& next, const SourceCandidate& source, std::uint32_t target);
     void restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed);
     // The positions before a call's end a snapshot taken after it can still name.
     [[nodiscard]] std::uint32_t capture_reach() const noexcept;
@@ -361,7 +365,8 @@ private:
     [[nodiscard]] std::uint32_t next_chunk(const Lane& l) const noexcept;
     // After a prompt call: its full blocks enter the cache, and the snapshots it reached are taken.
     void publish_prefix(Lane& l, std::uint32_t slot);
-    void capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, runtime::prefix_cache::SnapshotKind kind);
+    [[nodiscard]] bool capture(Lane& l, std::uint32_t slot, std::uint32_t frontier,
+                               runtime::prefix_cache::SnapshotKind kind);
     void release_prefix(Lane& l) noexcept;
     [[nodiscard]] bool make_room(std::uint32_t pages);
 

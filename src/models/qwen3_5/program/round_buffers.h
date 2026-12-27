@@ -6,6 +6,7 @@
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/token_constraint.h"
 #include "infernix/types.h"
+#include "models/weights_ahead.h"
 
 #include <algorithm>
 #include <array>
@@ -497,6 +498,8 @@ struct RoundState {
     // An artifact with offloaded experts: the Program's experts (ProgramOffload::experts), which every
     // forward's offloaded MoE layers read; null otherwise.
     execution::OffloadedExperts* offloaded_experts = nullptr;
+    // The Program's stream for weights brought into L2 ahead of a round's layers; null: none are.
+    WeightsAhead* weights_ahead = nullptr;
     std::optional<OrdinaryDecodeState> ordinary;
     std::optional<TokenConstraintState> constraint;
     Tensor token;

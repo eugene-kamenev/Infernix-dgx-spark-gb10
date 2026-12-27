@@ -104,6 +104,7 @@ struct SourceCandidate {
     std::uint32_t reused_tokens       = 0;
     PrefixReusePath reuse_path        = PrefixReusePath::Root;
     std::uint32_t cached_block_tokens = 0;
+    std::uint32_t branch_tokens       = 0;
     std::shared_ptr<const PrefixQuote> quote;
 };
 

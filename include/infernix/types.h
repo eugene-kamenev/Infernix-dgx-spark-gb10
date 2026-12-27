@@ -488,11 +488,14 @@ struct SpeculativeOptions {
     // ngram_draft_tokens); --ngram-draft-tokens auto sets it where a wide copy costs a batch's other
     // rows more than it saves. Qwen3.5 family only.
     std::uint32_t ngram_batch_draft_tokens = 0;
-    // --ngram-draft-tokens auto (Qwen3.8-27B / Qwen3.6-35B-A3B): startup sets ngram_draft_tokens
-    // and ngram_min_match to the configuration's measured copy window and minimum match for its
-    // drafter, or 0 (no copies) where none was measured faster, including wherever speculation is
-    // fixed (every round would verify the n-gram window). Engine::options() then reports false and
-    // the resolved values.
+    // --ngram-draft-tokens was given, 0 included. Without it --spec auto chooses a copy window
+    // beside the drafter it finds where qualified (Inkling 2: 15 drafts).
+    bool ngram_draft_tokens_set = false;
+    // --ngram-draft-tokens auto (Qwen3.8-27B / Qwen3.6-35B-A3B / Inkling 2 / Muse Glimmer): startup
+    // sets ngram_draft_tokens and ngram_min_match to the configuration's measured copy window and
+    // minimum match for its drafter, or 0 (no copies) where none was measured faster, including
+    // wherever speculation is fixed (every round would verify the n-gram window). Engine::options()
+    // then reports false and the resolved values.
     bool ngram_draft_tokens_auto = false;
     // --spec-min-p (MTP, Qwen3.8-Flash-Next DFlash2): a one-row round verifies its drafts up to the
     // first whose drafter probability is below this value; 0 verifies every draft. In [0, 1]; unset

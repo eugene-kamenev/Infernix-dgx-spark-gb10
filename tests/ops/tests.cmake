@@ -629,6 +629,10 @@ set_tests_properties(infernix_mxfp4_moe_budget_test PROPERTIES
 infernix_add_family_op_test(infernix_sigmoid_router_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_router.cpp"
   LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_l2_prefetch_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_l2_prefetch.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_l2_prefetch_test PROPERTIES RUN_SERIAL TRUE)
 infernix_add_family_op_test(infernix_wide_residual_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_residual.cpp"
   LIBRARIES infernix_ops)

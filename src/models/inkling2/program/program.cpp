@@ -10,6 +10,7 @@
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/token_constraint.h"
+#include "models/encoded_runs.h"
 #include "models/inkling2/execution/dflash2.h"
 #include "models/inkling2/execution/dspark.h"
 #include "models/inkling2/execution/forward.h"
@@ -366,7 +367,9 @@ struct Lane {
     // The prompt calls' time on the device (prefill_seconds) and the timing events of those not yet read (settled
     // before a pause copies the lane, so a ResumeState holds none).
     std::uint64_t prefill_device_ns = 0;
+    std::uint64_t vision_device_ns  = 0;
     std::vector<std::array<cudaEvent_t, 2>> prefill_events;
+    std::vector<std::array<cudaEvent_t, 2>> vision_events;
     // DSpark: the drafts' acceptance by probability decile (draft_length.h) and the request's counters.
     runtime::speculative::DraftCalibration calibration;
     std::uint64_t policy_rounds = 0;
@@ -1343,33 +1346,38 @@ public:
     // Adds the durations of the lane's calls whose end has been reached to its device prefill time and returns their
     // events to the pool; `all`: every call (the caller synchronized the stream).
     void settle_prefill_events(Lane& lane, bool all) {
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < lane.prefill_events.size(); ++i) {
-            const std::array<cudaEvent_t, 2>& pair = lane.prefill_events[i];
-            if (!all && cudaEventQuery(pair[1]) == cudaErrorNotReady) {
-                lane.prefill_events[kept++] = pair;
-                continue;
+        const auto settle = [&](std::vector<std::array<cudaEvent_t, 2>>& events, std::uint64_t& total) {
+            std::size_t kept = 0;
+            for (const std::array<cudaEvent_t, 2> pair : events) {
+                if (!all && cudaEventQuery(pair[1]) == cudaErrorNotReady) {
+                    events[kept++] = pair;
+                    continue;
+                }
+                float ms = 0.0F;
+                if (cudaEventElapsedTime(&ms, pair[0], pair[1]) == cudaSuccess && ms > 0.0F) {
+                    total += static_cast<std::uint64_t>(static_cast<double>(ms) * 1.0e6);
+                }
+                (void)cudaGetLastError();
+                timing_events_.push_back(pair[0]);
+                timing_events_.push_back(pair[1]);
             }
-            float ms = 0.0F;
-            if (cudaEventElapsedTime(&ms, pair[0], pair[1]) == cudaSuccess && ms > 0.0F) {
-                lane.prefill_device_ns += static_cast<std::uint64_t>(static_cast<double>(ms) * 1.0e6);
-            }
-            (void)cudaGetLastError(); // an unrecorded pair (a failed call) reports an error that is not sticky
-            timing_events_.push_back(pair[0]);
-            timing_events_.push_back(pair[1]);
-        }
-        lane.prefill_events.resize(kept);
+            events.resize(kept);
+        };
+        settle(lane.vision_events, lane.vision_device_ns);
+        settle(lane.prefill_events, lane.prefill_device_ns);
     }
 
     // A released lane's pairs go back unread (re-recording an event is allowed while its last record is pending).
     void drop_prefill_events(Lane& lane) noexcept {
-        for (const std::array<cudaEvent_t, 2>& pair : lane.prefill_events) {
-            try {
-                timing_events_.push_back(pair[0]);
-                timing_events_.push_back(pair[1]);
-            } catch (...) {}
+        for (auto* events : {&lane.vision_events, &lane.prefill_events}) {
+            for (const std::array<cudaEvent_t, 2>& pair : *events) {
+                try {
+                    timing_events_.push_back(pair[0]);
+                    timing_events_.push_back(pair[1]);
+                } catch (...) {}
+            }
+            events->clear();
         }
-        lane.prefill_events.clear();
     }
 
     // ---------------------------------------------------------------- execution
@@ -1465,6 +1473,16 @@ public:
         if (call.tokens.size() > static_cast<std::size_t>(forward_.capacity())) {
             throw std::logic_error("Inkling 2: a prefill group wider than the prefill chunk");
         }
+        if (std::ranges::any_of(units, [&](const Unit& u) { return encode_ahead(u.index, u.chunk); })) {
+            PrefillGroupProgress out;
+            out.timing = timing_since(start);
+            for (const Unit& u : units) {
+                lanes_[u.index].prefill_ns += elapsed_ns(start);
+                out.lanes.push_back(encoding_progress(lanes_[u.index]));
+                out.lanes.back().timing = out.timing;
+            }
+            return out;
+        }
         // first: each sequence's first position (every lane's sequence starts at 0).
         call.first.assign(call_lanes, 0);
         // Each lane's device prefill time is the whole call's (its unit took that long): a pair of events a timed lane,
@@ -1484,8 +1502,8 @@ public:
         }
         run_forward(0, 0, [&] {
             for (const Unit& u : units) {
-                const Lane& lane = lanes_[u.index];
-                overlay_images(lane.images, lane.processed, u.chunk, u.column);
+                Lane& lane = lanes_[u.index];
+                overlay_images(lane.images, lane.processed, u.chunk, u.column, u.timed ? &lane : nullptr);
             }
         });
         if (drafter_) { drafter_->append(0, static_cast<std::int32_t>(call.tokens.size()), device_.stream); }
@@ -1563,6 +1581,12 @@ public:
         if (lane.processed >= lane.prompt_tokens) { throw std::logic_error("Inkling 2: the prompt is already prefilled"); }
         const std::uint32_t chunk = prefill_unit(lane);
         const bool last           = lane.processed + chunk == lane.prompt_tokens;
+        if (encode_ahead(index, chunk)) {
+            PrefillProgress out = encoding_progress(lane);
+            out.timing          = timing_since(start);
+            lane.prefill_ns += elapsed_ns(start);
+            return out;
+        }
         CallPlan call;
         // first: the sequence's first position (every lane's sequence starts at 0), not the call's first column.
         call.first.assign(index + 1, 0);
@@ -1589,7 +1613,7 @@ public:
             upload(call);
             if (timed) { CUDA_CHECK(cudaEventRecord(events[0], device_.stream)); }
             run_forward(static_cast<std::int32_t>(chunk) - 1, last ? 1 : 0,
-                        [&] { overlay_images(lane.images, lane.processed, chunk); });
+                        [&] { overlay_images(lane.images, lane.processed, chunk, 0, timed ? &lane : nullptr); });
             if (drafter_) { drafter_->append(0, static_cast<std::int32_t>(chunk), device_.stream); } // its context rows
             if (dflash2_) { dflash2_->context(0, static_cast<std::int32_t>(chunk), device_.stream); }
         }
@@ -2225,7 +2249,10 @@ private:
         GenerationTimings out;
         // The prompt calls' device time (settle_prefill_events); host time only for a request with none timed (one
         // resumed past its prompt, whose first binding's time the ResumeState kept).
-        out.prefill_seconds = static_cast<double>(lane.prefill_device_ns != 0 ? lane.prefill_device_ns : lane.prefill_ns) * 1e-9;
+        const std::uint64_t total_prefill_ns = lane.prefill_device_ns != 0 ? lane.prefill_device_ns : lane.prefill_ns;
+        const std::uint64_t vision_ns        = std::min(lane.vision_device_ns, total_prefill_ns);
+        out.vision_seconds       = static_cast<double>(vision_ns) * 1e-9;
+        out.prefill_seconds      = static_cast<double>(total_prefill_ns - vision_ns) * 1e-9;
         out.decode_seconds       = static_cast<double>(lane.decode_ns) * 1e-9;
         out.decode_share_seconds = static_cast<double>(lane.decode_share_ns) * 1e-9;
         return out;
@@ -2899,30 +2926,92 @@ private:
         }
     }
 
-    // The image rows of a prompt chunk [first, first + count) over its embedding columns (after the embedding norm,
-    // as the reference scatters them; the chunk's first column `column` of the call): each overlapping image encoded,
-    // unless the tower still holds its rows (an image across chunks encodes once), and its overlapping rows copied.
-    // `encoded_set_` keeps the encoded image's prompt alive, so its address names it until another image is encoded.
-    void overlay_images(const std::shared_ptr<const std::vector<PromptImage>>& images, std::uint32_t first,
-                        std::uint32_t count, std::uint32_t column = 0) {
-        if (!images) { return; }
-        const std::size_t width = c_.hidden_size;
-        for (std::size_t i = 0; i < images->size(); ++i) {
-            const PromptImage& image  = (*images)[i];
-            const std::uint32_t begin = image.first_token;
-            const std::uint32_t end   = begin + static_cast<std::uint32_t>(image.image.cells());
-            if (end <= first || begin >= first + count) { continue; }
-            if (encoded_set_ != images || encoded_index_ != i) {
-                encoded_rows_ = vision_->encode(
-                    {image.image.rows, image.image.cols, std::span<const std::uint16_t>(*image.image.patches)},
-                    device_.stream);
-                encoded_set_   = images;
-                encoded_index_ = i;
-            }
-            const std::uint32_t lo = std::max(begin, first), hi = std::min(end, first + count);
-            CUDA_CHECK(cudaMemcpyAsync(forward_.buffers().e + (column + lo - first) * width, encoded_rows_ + (lo - begin) * width,
-                                       (hi - lo) * width * 2, cudaMemcpyDeviceToDevice, device_.stream));
+    using ImageRuns = EncodedRuns<PromptImage>;
+    struct ImageEncoder {
+        VisionTower& tower;
+        const std::vector<PromptImage>& images;
+        ProgramImpl& program;
+        Lane* lane;
+
+        void begin(const ImageRuns::Slice& slice, cudaStream_t stream) const {
+            const ProcessedImage& image = images[slice.item].image;
+            timed(stream, [&] {
+                tower.begin({image.rows, image.cols, std::span<const std::uint16_t>(*image.patches)}, stream);
+            });
         }
+        [[nodiscard]] bool advance(bool whole, cudaStream_t stream) const {
+            bool done = false;
+            timed(stream, [&] { done = tower.advance(whole, stream); });
+            return done;
+        }
+        template <class Step>
+        void timed(cudaStream_t stream, Step&& step) const {
+            if (lane == nullptr) { return step(); }
+            const std::array<cudaEvent_t, 2> events = program.take_timing_pair();
+            lane->vision_events.push_back(events);
+            CUDA_CHECK(cudaEventRecord(events[0], stream));
+            step();
+            CUDA_CHECK(cudaEventRecord(events[1], stream));
+        }
+        [[nodiscard]] std::byte* rows() const noexcept { return reinterpret_cast<std::byte*>(tower.rows()); }
+        [[nodiscard]] std::size_t row_bytes() const noexcept { return tower.row_width() * sizeof(std::uint16_t); }
+    };
+
+    static std::vector<ImageRuns::Slice> image_slices(const std::vector<PromptImage>& images, std::uint32_t first,
+                                                      std::uint32_t count) {
+        std::vector<ImageRuns::Slice> out;
+        for (std::size_t i = 0; i < images.size(); ++i) {
+            const std::uint32_t begin = images[i].first_token;
+            const std::uint32_t cells = static_cast<std::uint32_t>(images[i].image.cells()), end = begin + cells;
+            if (end <= first || begin >= first + count) { continue; }
+            out.push_back({.item  = i,
+                           .rows  = cells,
+                           .row   = std::max(begin, first) - begin,
+                           .until = std::min(end, first + count) - begin});
+        }
+        return out;
+    }
+
+    void overlay_images(const std::shared_ptr<const std::vector<PromptImage>>& images, std::uint32_t first,
+                        std::uint32_t count, std::uint32_t column = 0, Lane* timed = nullptr) {
+        if (!images) { return; }
+        const ImageEncoder encoder{*vision_, *images, *this, timed};
+        const std::size_t width = c_.hidden_size;
+        const auto copy = [&](const ImageRuns::Slice& slice) {
+            const std::size_t at = column + (*images)[slice.item].first_token + slice.row - first;
+            CUDA_CHECK(cudaMemcpyAsync(forward_.buffers().e + at * width,
+                                       encoder.rows() + slice.row * encoder.row_bytes(),
+                                       (slice.until - slice.row) * encoder.row_bytes(),
+                                       cudaMemcpyDeviceToDevice, device_.stream));
+        };
+        encoded_images_.read(encoder, images, image_slices(*images, first, count), copy, device_.stream);
+    }
+
+    bool encode_ahead(std::uint32_t index, std::uint32_t count) {
+        Lane& lane         = lanes_[index];
+        const auto writing = [&](const Lane& l) {
+            return &l != &lane && l.bound && !l.replay && l.processed >= l.prompt_tokens;
+        };
+        if (!lane.images || lossless_ || std::ranges::none_of(lanes_, writing)) { return false; }
+        const auto slices = image_slices(*lane.images, lane.processed, count);
+        if (slices.empty()) { return false; }
+        settle_prefill_events(lane, false);
+        const std::array<cudaEvent_t, 2> events = take_timing_pair();
+        lane.prefill_events.push_back(events);
+        CUDA_CHECK(cudaEventRecord(events[0], device_.stream));
+        const bool ready = encoded_images_.prepare(ImageEncoder{*vision_, *lane.images, *this, &lane},
+                                                   lane.images, slices, device_.stream);
+        CUDA_CHECK(cudaEventRecord(events[1], device_.stream));
+        return !ready;
+    }
+
+    static PrefillProgress encoding_progress(const Lane& lane) {
+        PrefillProgress out;
+        out.summary = {.prompt_tokens        = lane.prompt_tokens,
+                       .reused_prompt_tokens = lane.reused_prompt,
+                       .prefix_reuse_path    = lane.reused_prompt != 0 ? PrefixReusePath::HybridSnapshot
+                                                                       : PrefixReusePath::Root};
+        return out;
     }
 
     // The lossless route's call (lossless-route.md §3a): one lane's columns through LosslessForward's cache form, which
@@ -4722,9 +4811,7 @@ private:
     std::unique_ptr<Drafter> drafter_;        // --spec dspark
     std::unique_ptr<DFlash2Drafter> dflash2_; // --spec dflash2
     std::unique_ptr<VisionTower> vision_;     // --vision
-    std::shared_ptr<const std::vector<PromptImage>> encoded_set_; // the prompt whose image the tower last encoded
-    std::size_t encoded_index_          = 0;
-    const std::uint16_t* encoded_rows_  = nullptr;
+    ImageRuns encoded_images_;
     std::map<std::int32_t, DecodeGraphExecutable> draft_graphs_;
     std::map<std::int32_t, DecodeGraphExecutable> commit_graphs_;
     PendingDraft pending_draft_;

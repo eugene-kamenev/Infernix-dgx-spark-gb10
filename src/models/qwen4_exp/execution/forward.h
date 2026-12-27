@@ -14,6 +14,7 @@
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/execution/activation_scan.h"
 #include "models/qwen4_exp/execution/fast_path_flags.h"
+#include "models/weights_ahead.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/qsa.h"
@@ -107,6 +108,9 @@ struct ForwardExperts {
     // [0..3] the shared expert's and the routed experts' encoding forks and joins; [4], [5] the
     // GDN control projection's fork and join (the stream is idle then).
     std::array<cudaEvent_t, 6> shared_events{};
+    // Optional low-priority stream bringing the next layer's dense weights into L2 while experts
+    // compute (models/weights_ahead.h). Null disables.
+    WeightsAhead* weights_ahead = nullptr;
     // Decode and verification calls compute their staged misses on this stream while the overlap stream
     // stages their down rows (ops::MoeExpertSource::split_stream). Null: not split.
     cudaStream_t split_stream = nullptr;
@@ -466,6 +470,7 @@ private:
                std::int32_t stream_mean_first_column = 0, const Tensor* next_norm_weight = nullptr,
                Tensor* next_norm_out = nullptr, Tensor* residual_fp8_scale = nullptr);
     void wait_layer(const ForwardBatch& batch, std::size_t entry);
+    void weights_ahead(std::uint32_t layer, std::int32_t columns);
     void mtp_block(const MtpCall& call, const Tensor& residual);
     [[nodiscard]] ops::ScreenedHeadPolicy screened_policy(bool proposal, const Tensor& x, cudaStream_t s);
     // The dense projections' route flags for the current call: ForwardFastPaths::prefill_routes

@@ -13,6 +13,7 @@
 #include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/inkling2_lora.h"
 #include "infernix/ops/kv_cache_append.h"
+#include "infernix/ops/l2_prefetch.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/lora.h"
@@ -438,6 +439,41 @@ void Forward::wait_layer(const ForwardBatch& batch, std::size_t entry) {
     }
 }
 
+void Forward::weights_ahead(std::uint32_t layer, std::int32_t columns) {
+    if (eager_chunk_ || experts_.weights_ahead == nullptr) { return; }
+    std::vector<ops::L2Span> spans;
+    const auto ask = [&](const LinearParameters& p) {
+        if (!p.is_ggml()) { ops::append_weight(spans, p.weight); }
+    };
+    const auto ask_tensor = [&](const Tensor& t) {
+        if (t.data != nullptr) { spans.push_back({t.data, t.bytes()}); }
+    };
+    const auto ask_mix = [&](const HyperConnectionParameters& p) {
+        ask_tensor(p.norm);
+        ask(p.down);
+        ask(p.up);
+    };
+    constexpr std::int32_t kLargeAlone = 4;
+    const bool chain                   = columns > kLargeAlone;
+    std::visit([&](const auto& m) { ask(m.output); }, parameters_.layers[layer].mixer);
+    if (layer + 1U < config_.num_hidden_layers) {
+        const auto& next = parameters_.layers[layer + 1U];
+        if (chain) { ask_mix(next.attn_hc); }
+        if (const auto* g = std::get_if<GdnParameters>(&next.mixer)) {
+            ask(g->projection);
+            if (chain) {
+                ask(g->control);
+                ask_tensor(g->convolution);
+            }
+        } else {
+            const auto& a = std::get<AttentionParameters>(next.mixer);
+            ask(a.projection);
+            if (chain && a.index_projection) { ask(*a.index_projection); }
+        }
+    }
+    experts_.weights_ahead->ask(spans, device_.stream);
+}
+
 void Forward::run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* tap) {
     run_range(batch, logits, 0, config_.num_hidden_layers, true, true, tap);
 }
@@ -524,6 +560,7 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
               residual_is_fp8 ? &h_scale : nullptr);
         pre_norm = next_norm_out;
     }
+    if (experts_.weights_ahead != nullptr) { experts_.weights_ahead->join(device_.stream); }
     // Invariant: `residual` is freshly allocated per run_range() call and only read by finish()
     // when logit_columns > 0, residual_out is requested or mtp_chunk is active. Any future
     // consumer of `residual` after the layer loop must be added to this dequantize condition.
@@ -563,6 +600,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         }
         return;
     }
+    weights_ahead(layer, T);
     // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
     // sets it when it applies): the call's last draft_features columns go straight into that tap's
     // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
@@ -1854,6 +1892,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     }
     ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/false, planned,
                      /*x_prepared=*/early);
+    if (!eager_chunk_ && experts_.weights_ahead != nullptr) { experts_.weights_ahead->mark(s); }
     if (streaming != nullptr && batch->release_stream) { streaming->after_experts(layer, s); }
     if (ahead) {
         CUDA_CHECK(cudaEventSynchronize(guess_ready_));

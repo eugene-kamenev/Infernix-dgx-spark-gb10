@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "models/host_rows.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -12,14 +13,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace infernix::models::qwen3_5::execution {
 
-// One vision item's merged embeddings, parked in device memory (on integrated UMA) or pinned host
-// memory by an overlay window and re-uploaded into the request transient when prefill consumes the item.
+// One vision item's merged embeddings, parked in device memory (on integrated UMA) or host memory
+// (page-locked when available, else pageable fallback) by an overlay window and re-uploaded into
+// the request transient when prefill consumes the item.
 struct PinnedVisionResult {
-    std::unique_ptr<PinnedHostBuffer> buffer    = nullptr;  // null for prefix-reused or UMA device items
+    std::optional<HostRows> host_rows;                      // nullopt for prefix-reused or UMA device items
     std::unique_ptr<DeviceBuffer> device_buffer = nullptr;  // on integrated UMA
     std::size_t bytes                           = 0;
 };

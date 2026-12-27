@@ -26,6 +26,8 @@
 #include "models/nemochonk/execution/vision_tower.h"
 #include "models/nemochonk/program/vmm_kv_pool.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
+#include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/speculative/draft_length.h"
 
 #include <algorithm>
@@ -1664,10 +1666,13 @@ public:
         std::vector<PreparedVisionImage> images;
         std::vector<ImageTag> image_tags;
         std::vector<std::uint32_t> tap_frontiers;
+        std::vector<runtime::prefix_cache::PlannedTap> planned_taps;
         std::uint8_t* vision_emb_buf = nullptr;
         std::size_t vision_emb_cap   = 0;
         std::vector<std::uint32_t> vision_emb_offsets;
         std::vector<std::uint8_t> vision_img_encoded;
+        std::optional<std::size_t> vision_step_idx;
+        execution::VisionStepProgress vision_step_progress;
         bool vision_layout_ready = false;
         bool vision_encoded      = false;
         std::uint32_t reused_tokens = 0;
@@ -1776,6 +1781,7 @@ public:
         bool dflash_cal_inited = false;
         std::uint32_t dflash_auto_rounds = 0;
         std::uint64_t prefill_ns = 0;  // the prompt calls' wall time
+        std::uint64_t vision_ns  = 0;  // the vision tower's encode wall time
         std::uint64_t decode_ns = 0;   // the decode rounds' wall time
         bool terminal = false;
         std::uint64_t transaction = 0;
@@ -2693,27 +2699,44 @@ public:
         const std::vector<TokenId>& req = rs != nullptr ? rs->tokens : base->impl_->tokens;
         const std::vector<ImageTag>& req_tags = rs != nullptr ? rs->image_tags : base->impl_->image_tags;
         const bool allow_exact = (rs != nullptr);
-        std::uint32_t best_len = 0;
-        bool best_endpoint     = false;
+        std::uint32_t best_len    = 0;
+        std::uint32_t best_common = 0;
+        bool best_endpoint        = false;
+        const std::uint32_t branch_align =
+            options.fast_paths.free_cache_resume ? runtime::prefix_cache::kBlockTokens : kPrefixBlockToks;
         for (const auto& s : prefix_cache) {
             const std::uint32_t slen = static_cast<std::uint32_t>(s.tokens.size());
-            if (slen == 0 || slen <= best_len) continue;
-            if (slen > req.size()) continue;
+            if (slen == 0) continue;
+            const std::uint32_t cmp_len = std::min<std::uint32_t>(slen, static_cast<std::uint32_t>(req.size()));
+            std::uint32_t common        = 0;
+            while (common < cmp_len && s.tokens[common] == req[common]) { ++common; }
+            const std::uint32_t common_blocks = (common / branch_align) * branch_align;
+            if (common_blocks > best_common && common_blocks < req.size() &&
+                !tags_cut_mid_image(req_tags, common_blocks) &&
+                tags_match_prefix(s.image_tags, req_tags, common_blocks)) {
+                best_common = common_blocks;
+            }
+            if (slen <= best_len || slen > req.size()) continue;
             if (!allow_exact && slen == req.size() && s.last_hidden_buf == nullptr) continue;
             if (!options.fast_paths.free_cache_resume && (slen % kPrefixBlockToks) != 0 && !s.is_endpoint) {
                 continue;
             }
             if (tags_cut_mid_image(req_tags, slen)) continue;
-            if (std::equal(s.tokens.begin(), s.tokens.end(), req.begin()) &&
-                tags_match_prefix(s.image_tags, req_tags, slen)) {
+            if (common == slen && tags_match_prefix(s.image_tags, req_tags, slen)) {
                 best_len      = slen;
                 best_endpoint = s.is_endpoint;
             }
         }
+        const auto branch_for = [&](std::uint32_t from) -> std::uint32_t {
+            return best_common >= from + runtime::prefix_cache::kMinimumBranchTokens ? best_common : 0U;
+        };
+        root.cached_block_tokens = best_common;
+        root.branch_tokens       = branch_for(0);
         if (best_len > 0) {
             SourceCandidate hit;
             hit.reused_tokens       = best_len;
-            hit.cached_block_tokens = (best_len / kPrefixBlockToks) * kPrefixBlockToks;
+            hit.cached_block_tokens = std::max(best_common, (best_len / kPrefixBlockToks) * kPrefixBlockToks);
+            hit.branch_tokens       = branch_for(best_len);
             hit.reuse_path = best_endpoint ? PrefixReusePath::HybridEndpoint
                                            : PrefixReusePath::HybridSnapshot;
             return {hit, root};
@@ -2773,6 +2796,62 @@ public:
         lane.seed = b.options.sampling.seed;
         lane.reused_tokens = source.reused_tokens;
         lane.reuse_path    = source.reuse_path;
+        if (options.context_cache_enabled && b.options.allow_prefix_reuse && lane.prompt.size() > 1U) {
+            namespace pc = runtime::prefix_cache;
+            std::vector<pc::TapHint> hints;
+            hints.reserve(lane.tap_frontiers.size());
+            for (const std::uint32_t pos : lane.tap_frontiers) {
+                hints.push_back(pc::TapHint{pos, pc::TapHintKind::Structural});
+            }
+            std::vector<pc::TapExclusion> exclusions;
+            exclusions.reserve(lane.image_tags.size());
+            for (const auto& tag : lane.image_tags) {
+                exclusions.push_back(pc::media_exclusion(tag.first_token, tag.first_token + tag.token_count));
+            }
+            pc::CacheCostModel cost;
+            cost.chunk_tokens = prefill_chunk;
+            if (params.has_offloaded_experts) {
+                cost.chunk_seconds       = 0.75;
+                cost.token_seconds       = 4.6e-5;
+                cost.call_route_fraction = 10.0 / 512.0;
+            } else {
+                // Resident MoE on GB10 UMA: chunk split overhead is modest (~20 ms).
+                cost.chunk_seconds = 0.02;
+                cost.token_seconds = 1.0 / 6000.0;
+            }
+            const std::uint32_t prompt_len = static_cast<std::uint32_t>(lane.prompt.size());
+            const std::uint32_t computed   = rs != nullptr ? std::min(resume->frontier(), prompt_len) : source.reused_tokens;
+            const std::uint32_t step       = std::max<std::uint32_t>(prefill_chunk, 1U);
+            const auto taken               = [step, prompt_len, start = std::max(source.reused_tokens, computed)](
+                                   std::span<const pc::PlannedTap> taps) -> std::size_t {
+                std::size_t snaps  = 0;
+                std::uint32_t pos  = start;
+                std::size_t cursor = 0;
+                while (pos < prompt_len && cursor < taps.size()) {
+                    std::uint32_t end = std::min(prompt_len, pos + step);
+                    for (std::size_t j = cursor; j < taps.size() && taps[j].position < end; ++j) {
+                        if (taps[j].placement == pc::TapPlacement::Exact) {
+                            end = taps[j].position;
+                            break;
+                        }
+                    }
+                    bool took = false;
+                    while (cursor < taps.size() && taps[cursor].position <= end) {
+                        took = true;
+                        ++cursor;
+                    }
+                    if (took) { ++snaps; }
+                    pos = end;
+                }
+                return snaps;
+            };
+            lane.planned_taps = pc::plan_paged_taps(
+                pc::PagedPrompt{.tokens   = prompt_len,
+                                .base     = source.reused_tokens,
+                                .computed = computed,
+                                .cached   = source.branch_tokens},
+                hints, exclusions, pc::TapPlannerConfig{}, cost, taken);
+        }
         bool restored = false;
         if (source.reused_tokens > 0 && !tags_cut_mid_image(lane.image_tags, source.reused_tokens)) {
             for (auto& s : prefix_cache) {
@@ -3020,6 +3099,8 @@ public:
         }
         lane.vision_emb_offsets.clear();
         lane.vision_img_encoded.clear();
+        lane.vision_step_idx.reset();
+        lane.vision_step_progress = {};
         lane.vision_layout_ready = false;
         lane.vision_encoded      = false;
     }
@@ -3078,6 +3159,64 @@ public:
         return count;
     }
 
+    // Interleaved vision encoding beside active decode rounds: encodes one step (vision_step_blocks
+    // Pixtral layers) of the next unencoded image overlapping [begin, begin + count). Returns true
+    // when a step was enqueued and vision work for this chunk is still pending so advance_prefill
+    // yields back to the scheduler for an active decode round.
+    bool step_chunk_vision_images(Lane& lane, std::uint32_t begin, std::uint32_t count) {
+        if (lane.images.empty() || lane.vision_encoded || count == 0U) { return false; }
+        ensure_lane_vision_layout(lane, begin);
+        if (lane.vision_encoded) { return false; }
+        const std::uint32_t end = begin + count;
+        std::optional<std::size_t> target;
+        if (lane.vision_step_idx && *lane.vision_step_idx < lane.images.size() &&
+            lane.vision_img_encoded[*lane.vision_step_idx] == 0U &&
+            lane.vision_emb_offsets[*lane.vision_step_idx] != UINT32_MAX) {
+            target = lane.vision_step_idx;
+        } else {
+            for (std::size_t i = 0; i < lane.images.size(); ++i) {
+                if (lane.vision_emb_offsets[i] == UINT32_MAX || lane.vision_img_encoded[i] != 0U) {
+                    continue;
+                }
+                const auto& img = lane.images[i];
+                if (img.first_token + img.token_count <= begin || img.first_token >= end) { continue; }
+                target = i;
+                break;
+            }
+        }
+        if (!target) { return false; }
+        const std::size_t i     = *target;
+        const std::uint32_t off = lane.vision_emb_offsets[i];
+        const auto& img         = lane.images[i];
+        const std::int32_t nm   = img.merged_tokens();
+        Tensor img_out(lane.vision_emb_buf + static_cast<std::size_t>(off) * H * 2U, DType::BF16,
+                       {H, nm});
+        execution::VisionImageInput input{
+            .patch_height = img.patch_height,
+            .patch_width  = img.patch_width,
+            .patches      = *img.patches,
+        };
+        const std::size_t step_layers =
+            execution::vision_step_blocks(img.patch_height * img.patch_width);
+        lane.vision_step_idx = i;
+        const bool done = execution::encode_vision_image_step(
+            params, config, input, img_out, *arena, lane.vision_step_progress, step_layers, stream);
+        if (done) {
+            lane.vision_img_encoded[i] = 1U;
+            lane.vision_step_idx.reset();
+            lane.vision_step_progress = {};
+            bool all_done             = true;
+            for (std::size_t j = 0; j < lane.images.size(); ++j) {
+                if (lane.vision_emb_offsets[j] != UINT32_MAX && lane.vision_img_encoded[j] == 0U) {
+                    all_done = false;
+                    break;
+                }
+            }
+            if (all_done) { lane.vision_encoded = true; }
+        }
+        return true;
+    }
+
     void encode_chunk_vision_images(Lane& lane, std::uint32_t begin, std::uint32_t count) {
         if (lane.images.empty() || lane.vision_encoded || count == 0U) { return; }
         ensure_lane_vision_layout(lane, begin);
@@ -3100,7 +3239,23 @@ public:
                 .patch_width  = img.patch_width,
                 .patches      = *img.patches,
             };
-            execution::encode_vision_image(params, config, input, img_out, *arena, stream);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (lane.vision_step_idx && *lane.vision_step_idx == i &&
+                lane.vision_step_progress.layers_done > 0) {
+                const std::size_t remain =
+                    params.vision ? params.vision->layers.size() : 30U;
+                (void)execution::encode_vision_image_step(params, config, input, img_out, *arena,
+                                                          lane.vision_step_progress, remain, stream);
+                lane.vision_step_idx.reset();
+                lane.vision_step_progress = {};
+            } else {
+                execution::encode_vision_image(params, config, input, img_out, *arena, stream);
+            }
+            sync_stream("the vision encode timing wait");
+            lane.vision_ns += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count());
             lane.vision_img_encoded[i] = 1U;
         }
         if (all_done) { lane.vision_encoded = true; }
@@ -3301,15 +3456,29 @@ public:
         }
         bool is_structural_tap = false;
         if (options.context_cache_enabled && lane.options && lane.options->allow_prefix_reuse) {
-            for (const std::uint32_t tap : lane.tap_frontiers) {
-                if (tap <= begin || tap >= n || tap > max_cached_tokens) { continue; }
-                if ((tap - begin) < 128U || (tap - begin) >= count) { continue; }
-                if (tags_cut_mid_image(lane.image_tags, tap)) { continue; }
-                if (has_prefix_snapshot_at(lane.prompt, tap, lane.image_tags)) { continue; }
-                count             = tap - begin;
+            namespace pc = runtime::prefix_cache;
+            for (const auto& tap : lane.planned_taps) {
+                if (tap.placement != pc::TapPlacement::Exact) { continue; }
+                if (tap.position <= begin || tap.position >= n || tap.position > max_cached_tokens) { continue; }
+                if ((tap.position - begin) < 128U || (tap.position - begin) >= count) { continue; }
+                if (tags_cut_mid_image(lane.image_tags, tap.position)) { continue; }
+                if (has_prefix_snapshot_at(lane.prompt, tap.position, lane.image_tags)) { continue; }
+                count             = tap.position - begin;
                 is_structural_tap = true;
                 break;
             }
+        }
+        if (other_lane_decoding(idx) && !lane.images.empty() && !lane.vision_encoded &&
+            step_chunk_vision_images(lane, begin, count)) {
+            sync_stream("the interleaved vision step wait");
+            lane.vision_ns += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - prefill_start)
+                    .count());
+            progress.processed_prompt_tokens = 0U;
+            progress.complete                = false;
+            progress.timing                  = timing.finish();
+            return progress;
         }
         const bool is_final = (begin + count >= n);
         if (!ensure_lane_kv(idx, kv_target_for_span(begin + count))) {
@@ -3387,13 +3556,25 @@ public:
             progress.processed_prompt_tokens = count;
             const std::uint8_t* last_col = static_cast<const std::uint8_t*>(hidden_part.data) +
                                            static_cast<std::size_t>(count - 1) * H * 2;
-            // Save prefix snapshot at prompt end or structural tap boundaries (avoid mid-prefill
-            // periodic taps that churn kMaxPrefixEntries and evict live conversations).
+            bool crossed_flexible_tap = false;
+            while (!lane.planned_taps.empty() && lane.planned_taps.front().position <= next_pos) {
+                const auto tap = lane.planned_taps.front();
+                lane.planned_taps.erase(lane.planned_taps.begin());
+                if (tap.placement == runtime::prefix_cache::TapPlacement::Flexible &&
+                    tap.position + 1U < n) {
+                    crossed_flexible_tap = true;
+                }
+            }
+            const bool save_tap =
+                !is_final && (is_structural_tap || crossed_flexible_tap) &&
+                !tags_cut_mid_image(lane.image_tags, next_pos) &&
+                !has_prefix_snapshot_at(lane.prompt, next_pos, lane.image_tags) &&
+                (options.fast_paths.free_cache_resume || (next_pos % kPrefixBlockToks) == 0U);
             if (lane.options && lane.options->allow_prefix_reuse &&
-                next_pos <= max_cached_tokens && (is_final || is_structural_tap)) {
+                next_pos <= max_cached_tokens && (is_final || save_tap)) {
                 std::vector<TokenId> prefix_toks(lane.prompt.begin(),
                                                  lane.prompt.begin() + next_pos);
-                save_prefix_snapshot(idx, prefix_toks, last_col, is_structural_tap);
+                save_prefix_snapshot(idx, prefix_toks, last_col, !is_final);
             }
             if (!is_final) {
                 progress.complete = false;
@@ -6925,6 +7106,7 @@ public:
                                      last_hiddens + static_cast<std::size_t>(idx) * H * 2,
                                      true);
             }
+            row.timings.vision_seconds  = static_cast<double>(lane.vision_ns) * 1e-9;
             row.timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
             row.timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
             row.timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
@@ -6993,6 +7175,7 @@ public:
     }
 
     void lane_timings(const Lane& lane, GenerationTimings& timings) const {
+        timings.vision_seconds  = static_cast<double>(lane.vision_ns) * 1e-9;
         timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
         timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
         timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;

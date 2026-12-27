@@ -319,6 +319,15 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             cudaMemsetAsync(sampling_config.data, 0, sampling_config.bytes(), device.stream));
     }
     device.synchronize();
+    // Enable concurrent L2 weight prefetch only on wide-L2 (> 32 MiB) GPUs; on GB10 (24 MiB L2,
+    // ~246 GB/s UMA) concurrent prefetch competes with saturated LPDDR5X MoE reads and evicts L2.
+    if (ops::default_l2_prefetch_blocks() > 1 &&
+        std::ranges::all_of(parameters.text.layers, [](const auto& block) {
+            return std::holds_alternative<ops::SparseMoeWeights>(block.ffn);
+        })) {
+        weights_ahead    = std::make_unique<WeightsAhead>();
+        io.weights_ahead = weights_ahead.get();
+    }
     if (offload_options != nullptr) {
         // Offloaded experts (design §9.2): the engine after every fixed allocation, its frames sized
         // from what they leave less the graphs' allowance, started before the graphs capture the

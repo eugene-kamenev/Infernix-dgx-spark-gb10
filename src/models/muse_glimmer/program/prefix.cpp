@@ -107,6 +107,13 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     auto match  = usable_prefixes(base, resume);
     if (prefix_->await_extended_capture(match.path, base.prompt->token_ids)) { match = usable_prefixes(base, resume); }
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
+    // Valued on the whole matched path: the blocks other conversations keep are not charged to it.
+    const auto branch = [&](std::uint32_t from) -> std::uint32_t {
+        const std::uint32_t at = root.cached_block_tokens;
+        if (at < from + pc::kMinimumBranchTokens) { return 0; }
+        return index.has_host_image_room(true, index.estimate_priority(from, at, true, match.path)) ? at : 0U;
+    };
+    root.branch_tokens = branch(0);
     if (match.candidates.empty()) { return {root}; }
     const auto chosen = index.choose(match, base.limits.prompt_tokens).candidate;
     if (!chosen) { return {root}; }
@@ -124,6 +131,7 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     SourceCandidate cached{.reused_tokens       = c.frontier,
                            .reuse_path          = PrefixReusePath::HybridSnapshot,
                            .cached_block_tokens = root.cached_block_tokens,
+                           .branch_tokens       = branch(c.frontier),
                            .quote               = std::move(quote)};
     return {std::move(cached), root};
 }
@@ -162,7 +170,7 @@ bool Program::make_room(std::uint32_t pages) {
     return true;
 }
 
-void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target) {
+void Program::plan_prefix(Lane& next, const SourceCandidate& source, std::uint32_t target) {
     next.prefix = {};
     // A resume captures only what its prompt still has to compute.
     if (!prefix_ || !next.source->reusable || !next.options.allow_prefix_reuse || target >= next.prompt) { return; }
@@ -170,14 +178,22 @@ void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target
     p.identity    = next.source;
     p.saves       = saves_;
     p.path.reserve(next.prompt / pc::kBlockTokens);
-    p.taps = pc::plan_taps(next.prompt, reused, next.source->tap_hints, {}, next.source->media_exclusions, prefix_->taps());
-    std::erase_if(p.taps, [&](const pc::PlannedTap& tap) { return tap.position <= target; });
+    p.taps = pc::plan_paged_taps({.tokens   = next.prompt,
+                                  .base     = source.reused_tokens,
+                                  .computed = target,
+                                  .cached   = source.branch_tokens},
+                                 next.source->tap_hints, next.source->media_exclusions, prefix_->taps(),
+                                 prefix_->index().config().cost);
     // Cutting the prompt for a snapshot takes a call more: only for one the Host store has room for or values above what it holds.
-    std::uint32_t last = reused;
+    std::uint32_t last = source.reused_tokens;
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) {
         const bool cuts = tap.placement == pc::TapPlacement::Exact && tap.position + capture_reach() < next.prompt;
         const bool tail = tap.position % pc::kBlockTokens != 0;
-        if (cuts && !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail))) { return true; }
+        // hybrid_sources asked for the branch, on its matched path.
+        if (cuts && tap.position != source.branch_tokens &&
+            !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail))) {
+            return true;
+        }
         last = std::max(last, tap.position);
         return false;
     });
@@ -271,16 +287,21 @@ void Program::publish_prefix(Lane& l, std::uint32_t slot) {
     while (!p.taps.empty() && p.taps.front().position <= end) {
         const pc::PlannedTap tap = p.taps.front();
         p.taps.erase(p.taps.begin());
+        // Taken at the call's end it would leave no room for a later one the call also passed, such as the opener.
+        if (tap.placement == pc::TapPlacement::Flexible && !p.taps.empty() && p.taps.front().position <= end) { continue; }
         const std::uint32_t at = std::min(tap.position + capture_reach() >= end ? tap.position : end, l.prompt - 1);
         if (at <= std::max(p.base, p.captured) || !p.identity->can_restore(at) ||
             (l.gate.cut() && at < pc::kBlockTokens)) { // keyed by its tokens alone
             continue;
         }
-        capture(l, slot, at, tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap);
+        const bool saved = capture(l, slot, at, tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap);
+        if (!saved && tap.placement == pc::TapPlacement::Flexible && !tap.retry) {
+            pc::retry_paged_tap(p.taps, end, l.prompt, plan_.spec.chunk, false, p.identity->media_exclusions);
+        }
     }
 }
 
-void Program::capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, pc::SnapshotKind kind) {
+bool Program::capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, pc::SnapshotKind kind) {
     LanePrefix& p       = l.prefix;
     const std::size_t k = frontier / pc::kBlockTokens;
     paged::PrefixCache::Capture c;
@@ -292,14 +313,15 @@ void Program::capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, pc::S
         c.tail_page = l.pages[k].valid() ? l.pages[k].handle() : prefix_->page(prefix_->index().node(p.path[k]).device_id);
     }
     c.kind       = kind;
-    c.claim      = prefix_->index().estimate_priority(std::max(p.base, p.captured), frontier, !c.tail.empty());
+    c.claim      = prefix_->index().estimate_priority(std::max(p.base, p.captured), frontier, !c.tail.empty(), p.path);
     c.supersedes = p.resume; // the lineage resumes from the newer state
-    if (!prefix_->capture(slot, std::move(c), std::span<const pc::NodeRef>(p.path).first(k), device_.stream)) { return; }
+    if (!prefix_->capture(slot, std::move(c), std::span<const pc::NodeRef>(p.path).first(k), device_.stream)) { return false; }
     p.captured = frontier;
     p.resume.reset();
     p.captures.push_back(id);
     // The lane's next call writes the image's slots: it waits for the copy. The blocks' transfers overlap it.
     for (const cudaEvent_t event : prefix_->capture_events(id)) { CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0)); }
+    return true;
 }
 
 void Program::release_prefix(Lane& l) noexcept {

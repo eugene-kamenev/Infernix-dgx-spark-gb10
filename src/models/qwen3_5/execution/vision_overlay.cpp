@@ -136,7 +136,7 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
             const std::size_t embedding_bytes = output.bytes();
             if (device.props.integrated != 0) {
                 results.push_back(PinnedVisionResult{
-                    .buffer        = nullptr,
+                    .host_rows     = std::nullopt,
                     .device_buffer = std::make_unique<DeviceBuffer>(embedding_bytes),
                     .bytes         = embedding_bytes,
                 });
@@ -144,11 +144,11 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
                                            cudaMemcpyDeviceToDevice, device.stream));
             } else {
                 results.push_back(PinnedVisionResult{
-                    .buffer        = std::make_unique<PinnedHostBuffer>(embedding_bytes),
+                    .host_rows     = HostRows(embedding_bytes),
                     .device_buffer = nullptr,
                     .bytes         = embedding_bytes,
                 });
-                CUDA_CHECK(cudaMemcpyAsync(results.back().buffer->data(), output.data, embedding_bytes,
+                CUDA_CHECK(cudaMemcpyAsync(results.back().host_rows->data(), output.data, embedding_bytes,
                                            cudaMemcpyDeviceToHost, device.stream));
             }
         }

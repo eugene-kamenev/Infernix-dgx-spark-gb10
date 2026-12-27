@@ -231,6 +231,30 @@ int main() {
 
         std::vector<__nv_bfloat16> h_out(static_cast<std::size_t>(out_h) * nm);
         CUDA_CHECK(cudaMemcpy(h_out.data(), out_dev.data, h_out.size() * 2, cudaMemcpyDeviceToHost));
+
+        // Verify interleaved step-wise encoding produces bit-identical output to whole encoding.
+        {
+            Tensor step_dev = arena.alloc(DType::BF16, {out_h, nm});
+            CUDA_CHECK(cudaMemsetAsync(step_dev.data, 0, step_dev.bytes(), device.stream));
+            execution::VisionStepProgress prog;
+            int steps = 0;
+            while (!execution::encode_vision_image_step(parameters, model->config(), v_in, step_dev,
+                                                        arena, prog, 4, device.stream)) {
+                CUDA_CHECK(cudaStreamSynchronize(device.stream));
+                ++steps;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            ++steps;
+            std::vector<__nv_bfloat16> h_step(h_out.size());
+            CUDA_CHECK(cudaMemcpy(h_step.data(), step_dev.data, h_step.size() * 2,
+                                  cudaMemcpyDeviceToHost));
+            if (steps <= 1 || std::memcmp(h_out.data(), h_step.data(), h_out.size() * 2) != 0) {
+                std::fprintf(stderr, "FAIL: stepped Pixtral vision encoding differed from whole (steps=%d)\n",
+                             steps);
+                return 1;
+            }
+            std::printf("stepped_vision_parity: PASS (%d steps, bit-identical)\n", steps);
+        }
         double norm_sq = 0.0;
         std::vector<float> f_out(h_out.size());
         for (std::size_t i = 0; i < h_out.size(); ++i) {

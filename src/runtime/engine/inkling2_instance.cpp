@@ -517,6 +517,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         cache.hybrid.device_snapshot_slots = 0U;
     }
     SpeculativeOptions& spec = options.speculative;
+    const bool backend_was_auto = spec.backend_auto;
     if (spec.backend_auto) {
         // As the Qwen families' --spec auto: the choice follows the drafter's --draft-tokens auto calibration.
         if (!spec.draft_tokens_auto) { throw std::invalid_argument("--spec auto chooses the drafter: it takes --draft-tokens auto"); }
@@ -571,10 +572,15 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     } else {
         spec.draft_model.clear();
     }
-    if (spec.ngram_draft_tokens_auto) {
+    const bool auto_found_drafter =
+        backend_was_auto && options.purpose == EnginePurpose::Generation && !options.lossless &&
+        !options.reference &&
+        (spec.backend == SpeculativeBackend::DSpark || spec.backend == SpeculativeBackend::DFlash2);
+    if (spec.ngram_draft_tokens_auto ||
+        (auto_found_drafter && !spec.ngram_draft_tokens_set && spec.ngram_draft_tokens == 0)) {
         spec.ngram_draft_tokens_auto = false;
         spec.ngram_draft_tokens      = 15U;
-        report(options, "Inkling 2: --ngram-draft-tokens auto: copy proposals of up to 15 drafts, minimum match " +
+        report(options, "Inkling 2: copy proposals of up to 15 drafts beside the drafter, minimum match " +
                             std::to_string(spec.ngram_min_match));
     } else if (spec.ngram_draft_tokens > 15U) {
         throw std::invalid_argument(

@@ -17,6 +17,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/execution/offloaded_moe.h"
+#include "models/weights_ahead.h"
 
 #include <array>
 #include <cstddef>
@@ -233,6 +234,7 @@ private:
         return active_sequence_batch_ != 0 ? active_sequence_width_ : columns;
     }
     void run_layers(Tensor& x, Phase phase);
+    void weights_ahead(const TextParameters& text, std::size_t layer);
     // The lossless route's layers (execution/lossless.h) over x, the window form for a null cache, else
     // the cache form with each layer's KV cache and state pools filled in; each layer first waits for its
     // restored state (set_layer_ready).
@@ -337,6 +339,7 @@ private:
     std::span<const cudaEvent_t> layer_ready_;
     OffloadedExperts* offloaded_experts_ = nullptr;
     OffloadedCall offloaded_prefill_;
+    WeightsAhead* ahead_ = nullptr;
 
     const Weight* embed_                        = nullptr;
     const Tensor* final_norm_                   = nullptr;

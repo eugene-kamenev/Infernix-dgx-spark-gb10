@@ -1,8 +1,7 @@
 #include "media/decode/decode.h"
 #include "media/decode/jpeg_decode.h"
-#ifdef INFERNIX_MEDIA_NATIVE_PNG
 #include "media/decode/png_decode.h"
-#endif
+#include "media/decode/round_even.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -11,6 +10,7 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -25,9 +25,12 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -85,6 +88,8 @@ void validate_input(std::span<const std::uint8_t> bytes, const Policy& policy) {
 }
 
 constexpr std::string_view kRawRgbMagic = "IFXRGB24";
+// The longest side the reader accepts, so the writer must refuse more (RX-624).
+constexpr std::uint32_t kRawRgbMaxSide = 65'536;
 
 bool is_raw_rgb(std::span<const std::uint8_t> bytes) noexcept {
     return bytes.size() >= kRawRgbHeaderBytes &&
@@ -100,7 +105,7 @@ std::uint32_t read_le32(std::span<const std::uint8_t> bytes, std::size_t offset)
 ImageInfo raw_rgb_info(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels) {
     const std::uint32_t width  = read_le32(bytes, 8);
     const std::uint32_t height = read_le32(bytes, 12);
-    if (width == 0 || height == 0 || width > 65'536 || height > 65'536) {
+    if (width == 0 || height == 0 || width > kRawRgbMaxSide || height > kRawRgbMaxSide) {
         throw_invalid_media("raw RGB image has invalid dimensions");
     }
     const std::uint64_t pixels = std::uint64_t{width} * height;
@@ -109,66 +114,97 @@ ImageInfo raw_rgb_info(std::span<const std::uint8_t> bytes, std::uint64_t max_de
     return ImageInfo{.width = static_cast<int>(width), .height = static_cast<int>(height)};
 }
 
-int exif_orientation(std::span<const std::uint8_t> bytes) {
-    constexpr std::size_t limit = 1ULL << 20;
-    bytes                       = bytes.first(std::min(limit, bytes.size()));
-    if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return 1; }
-    auto be16 = [&](std::size_t offset) {
-        return static_cast<std::uint16_t>((bytes[offset] << 8U) | bytes[offset + 1]);
+// The Orientation (1..8, 1 when absent or invalid) of IFD0 in a TIFF stream (the payload of a JPEG's Exif APP1 after
+// "Exif\0\0", or of a PNG's eXIf chunk).
+int tiff_orientation(std::span<const std::uint8_t> tiff) {
+    if (tiff.size() < 8) { return 1; }
+    const bool little = tiff[0] == 'I' && tiff[1] == 'I';
+    const bool big    = tiff[0] == 'M' && tiff[1] == 'M';
+    if (!little && !big) { return 1; }
+    auto u16 = [&](std::size_t offset) -> std::uint16_t {
+        if (offset + 2 > tiff.size()) { return 0; }
+        return little ? static_cast<std::uint16_t>(tiff[offset] | tiff[offset + 1] << 8U)
+                      : static_cast<std::uint16_t>(tiff[offset] << 8U | tiff[offset + 1]);
     };
-    std::size_t marker = 2;
-    while (marker + 4 <= bytes.size()) {
-        if (bytes[marker] != 0xff) { break; }
-        const std::uint8_t kind = bytes[marker + 1];
-        if (kind == 0xda || kind == 0xd9) { break; }
-        const std::uint16_t length = be16(marker + 2);
-        if (length < 2 || marker + 2 + length > bytes.size()) { break; }
-        const std::size_t payload      = marker + 4;
-        const std::size_t payload_size = length - 2;
-        if (kind == 0xe1 && payload_size >= 14 &&
-            std::memcmp(bytes.data() + payload, "Exif\0\0", 6) == 0) {
-            const std::size_t tiff = payload + 6;
-            const bool little      = bytes[tiff] == 'I' && bytes[tiff + 1] == 'I';
-            const bool big         = bytes[tiff] == 'M' && bytes[tiff + 1] == 'M';
-            if (!little && !big) { return 1; }
-            auto u16 = [&](std::size_t offset) -> std::uint16_t {
-                if (offset + 2 > bytes.size()) { return 0; }
-                return little ? static_cast<std::uint16_t>(bytes[offset] | bytes[offset + 1] << 8U)
-                              : static_cast<std::uint16_t>(bytes[offset] << 8U | bytes[offset + 1]);
-            };
-            auto u32 = [&](std::size_t offset) -> std::uint32_t {
-                if (offset + 4 > bytes.size()) { return 0; }
-                if (little) {
-                    return static_cast<std::uint32_t>(bytes[offset]) |
-                           static_cast<std::uint32_t>(bytes[offset + 1]) << 8U |
-                           static_cast<std::uint32_t>(bytes[offset + 2]) << 16U |
-                           static_cast<std::uint32_t>(bytes[offset + 3]) << 24U;
-                }
-                return static_cast<std::uint32_t>(bytes[offset]) << 24U |
-                       static_cast<std::uint32_t>(bytes[offset + 1]) << 16U |
-                       static_cast<std::uint32_t>(bytes[offset + 2]) << 8U |
-                       static_cast<std::uint32_t>(bytes[offset + 3]);
-            };
-            if (u16(tiff + 2) != 42) { return 1; }
-            const std::size_t ifd = tiff + u32(tiff + 4);
-            if (ifd + 2 > bytes.size()) { return 1; }
-            const std::uint16_t count = u16(ifd);
-            for (std::uint16_t i = 0; i < count; ++i) {
-                const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
-                if (entry + 12 > bytes.size()) { return 1; }
-                if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
-                    const int orientation = u16(entry + 8);
-                    return orientation >= 1 && orientation <= 8 ? orientation : 1;
-                }
-            }
-            return 1;
+    auto u32 = [&](std::size_t offset) -> std::uint32_t {
+        if (offset + 4 > tiff.size()) { return 0; }
+        if (little) {
+            return static_cast<std::uint32_t>(tiff[offset]) | static_cast<std::uint32_t>(tiff[offset + 1]) << 8U |
+                   static_cast<std::uint32_t>(tiff[offset + 2]) << 16U |
+                   static_cast<std::uint32_t>(tiff[offset + 3]) << 24U;
         }
-        marker += 2 + length;
+        return static_cast<std::uint32_t>(tiff[offset]) << 24U | static_cast<std::uint32_t>(tiff[offset + 1]) << 16U |
+               static_cast<std::uint32_t>(tiff[offset + 2]) << 8U | static_cast<std::uint32_t>(tiff[offset + 3]);
+    };
+    if (u16(2) != 42) { return 1; }
+    const std::size_t ifd = u32(4);
+    if (ifd + 2 > tiff.size()) { return 1; }
+    const std::uint16_t count = u16(ifd);
+    for (std::uint16_t i = 0; i < count; ++i) {
+        const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
+        if (entry + 12 > tiff.size()) { return 1; }
+        if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
+            const int orientation = u16(entry + 8);
+            return orientation >= 1 && orientation <= 8 ? orientation : 1;
+        }
     }
     return 1;
 }
 
-Image apply_orientation(Image image, int orientation) {
+// The payload of the first EXIF chunk of a RIFF WebP (an "Exif\0\0" prefix some writers add is skipped), empty when the
+// file has none or its chunk list is malformed. FFmpeg's WebP decoder attaches it to a frame, after the geometry is
+// needed, so it is read from the container (DR-193).
+std::span<const std::uint8_t> webp_exif_payload(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WEBP", 4) != 0) {
+        return {};
+    }
+    std::size_t offset = 12;
+    while (offset + 8 <= bytes.size()) {
+        const std::size_t length = read_le32(bytes, offset + 4);
+        if (length > bytes.size() - offset - 8) { return {}; }
+        if (std::memcmp(bytes.data() + offset, "EXIF", 4) == 0) {
+            auto payload = bytes.subspan(offset + 8, length);
+            if (payload.size() >= 6 && std::memcmp(payload.data(), "Exif\0\0", 6) == 0) { payload = payload.subspan(6); }
+            return payload;
+        }
+        offset += 8 + length + (length & 1U);
+    }
+    return {};
+}
+
+// The EXIF orientation of a still JPEG, PNG or WebP, 1 for other input or none.
+int exif_orientation(std::span<const std::uint8_t> bytes, const std::function<void()>& checkpoint = {}) {
+    if (is_png(bytes)) { return tiff_orientation(png_exif_payload(bytes)); }
+    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0) { return tiff_orientation(webp_exif_payload(bytes)); }
+    // The header segments are skipped by their lengths, however many bytes the earlier ones hold (DR-976); the marker
+    // count bounds the walk and the checkpoint is polled along it.
+    constexpr std::size_t kMaxMarkers = 1U << 16U;
+    std::size_t markers               = 0;
+    if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return 1; }
+    std::size_t position = 2;
+    while (position < bytes.size()) {
+        if (++markers > kMaxMarkers) { break; }
+        if (checkpoint && (markers & 1023U) == 0) { checkpoint(); }
+        if (bytes[position] != 0xff) { break; }
+        // Any number of 0xff fill bytes may precede a marker's kind byte.
+        while (position < bytes.size() && bytes[position] == 0xff) { ++position; }
+        if (position >= bytes.size()) { break; }
+        const std::uint8_t kind = bytes[position++];
+        if (kind == 0xda || kind == 0xd9) { break; }
+        if (kind == 0x01 || (kind >= 0xd0 && kind <= 0xd7)) { continue; } // markers without a length
+        if (position + 2 > bytes.size()) { break; }
+        const std::size_t length = static_cast<std::size_t>(bytes[position] << 8U | bytes[position + 1]);
+        if (length < 2 || position + length > bytes.size()) { break; }
+        const auto payload = bytes.subspan(position + 2, length - 2);
+        if (kind == 0xe1 && payload.size() >= 6 && std::memcmp(payload.data(), "Exif\0\0", 6) == 0) {
+            return tiff_orientation(payload.subspan(6));
+        }
+        position += length;
+    }
+    return 1;
+}
+
+Image apply_orientation(Image image, int orientation, const std::function<void()>& checkpoint = {}) {
     if (orientation == 1) { return image; }
     const int width  = image.width;
     const int height = image.height;
@@ -180,6 +216,7 @@ Image apply_orientation(Image image, int orientation) {
     rotated.alpha.resize(image.alpha.size());
     const bool alpha = !image.alpha.empty();
     for (int y = 0; y < height; ++y) {
+        if (checkpoint && (y & 15) == 0) { checkpoint(); }
         for (int x = 0; x < width; ++x) {
             int rx = 0;
             int ry = 0;
@@ -334,10 +371,41 @@ std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
     return static_cast<std::int64_t>(cursor.offset);
 }
 
+// A named matrix the converter has no coefficients for (constant luminance, YCgCo, ICtCp, derived): its samples
+// converted as BT.601 would be the wrong colors, so the media is refused (DR-285). Any other tag passes.
+void refuse_unsupported_matrix(AVColorSpace space) {
+    switch (space) {
+        case AVCOL_SPC_BT2020_CL:
+        case AVCOL_SPC_SMPTE2085:
+        case AVCOL_SPC_CHROMA_DERIVED_NCL:
+        case AVCOL_SPC_CHROMA_DERIVED_CL:
+        case AVCOL_SPC_ICTCP:
+        case AVCOL_SPC_YCGCO:
+            throw Error(ErrorKind::InvalidInput, std::string("media color matrix ") +
+                                                     (av_color_space_name(space) != nullptr ? av_color_space_name(space)
+                                                                                            : "unknown") +
+                                                     " is not supported");
+        default: break;
+    }
+}
+
+// The formats a request's bytes may be in: those that hold their own pixels. FFmpeg also reads texts that name other files or
+// addresses (concat, hls, dash, sdp, rtsp, image2, imf and more), and would open them for whoever sent the request. A name this
+// build lacks is ignored.
+constexpr const char* kSelfContainedFormats =
+    // pictures
+    "apng,bmp_pipe,dds_pipe,exr_pipe,gif,gif_pipe,hdr_pipe,ico,j2k_pipe,jpeg_pipe,jpegls_pipe,jpegxl_anim,jpegxl_pipe,mjpeg,"
+    "pam_pipe,pbm_pipe,pcx_pipe,pfm_pipe,pgm_pipe,pgmyuv_pipe,phm_pipe,png_pipe,ppm_pipe,psd_pipe,qoi_pipe,sgi_pipe,sunrast_pipe,"
+    "tiff_pipe,webp_anim,webp_pipe,"
+    // videos (mov also reads HEIC and AVIF)
+    "asf,asf_o,av1,avi,dirac,dv,flic,flv,gxf,h261,h263,h264,hevc,ivf,live_flv,m4v,matroska,mov,mpeg,mpegts,mpegvideo,mxf,nut,obu,ogg,"
+    "rm,vc1,vvc,webm,wtv,yuv4mpegpipe";
+
 class Decoder {
 public:
-    Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels)
-        : max_decoded_pixels_(max_decoded_pixels) {
+    Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels,
+            const std::function<void()>* checkpoint = nullptr)
+        : max_decoded_pixels_(max_decoded_pixels), checkpoint_(checkpoint) {
         try {
             format_ = avformat_alloc_context();
             if (format_ == nullptr) { throw std::bad_alloc(); }
@@ -352,18 +420,30 @@ public:
             }
             format_->pb = io_;
             format_->flags |= AVFMT_FLAG_CUSTOM_IO;
+            // Probing and demuxing poll the request checkpoint too (DR-258); what it throws is kept, FFmpeg abandons the
+            // call, and the exception is rethrown here, never through FFmpeg's frames.
+            format_->interrupt_callback = AVIOInterruptCB{&Decoder::interrupt, this};
+            // The bytes come through io_ alone: no other format, and no protocol at all for what a format would open itself.
+            int rc = av_opt_set(format_, "format_whitelist", kSelfContainedFormats, 0);
+            if (rc >= 0) { rc = av_opt_set(format_, "protocol_whitelist", "none", 0); }
+            if (rc < 0) { throw std::runtime_error("failed to limit the media formats: " + av_error(rc)); }
             AVFormatContext* raw = format_;
-            int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
+            rc                   = avformat_open_input(&raw, nullptr, nullptr, nullptr);
             format_              = raw;
+            throw_if_interrupted();
             if (rc < 0) { throw_invalid_media("failed to open media: " + av_error(rc)); }
-            if ((rc = avformat_find_stream_info(format_, nullptr)) < 0) {
+            rc = avformat_find_stream_info(format_, nullptr);
+            throw_if_interrupted();
+            if (rc < 0) {
                 throw_invalid_media("failed to inspect media: " + av_error(rc));
             }
-            stream_index_ = av_find_best_stream(format_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-            if (stream_index_ < 0) { throw_invalid_media("media has no decodable video stream"); }
-            stream_              = format_->streams[stream_index_];
-            const AVCodec* codec = avcodec_find_decoder(stream_->codecpar->codec_id);
-            if (codec == nullptr) { throw_invalid_media("media codec is not supported"); }
+            // The best video stream that has a decoder here: a preferred stream this build cannot decode must not
+            // hide a decodable one (DR-284).
+            const AVCodec* codec = nullptr;
+            stream_index_ = av_find_best_stream(format_, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+            if (stream_index_ == AVERROR_DECODER_NOT_FOUND) { throw_invalid_media("media codec is not supported"); }
+            if (stream_index_ < 0 || codec == nullptr) { throw_invalid_media("media has no decodable video stream"); }
+            stream_ = format_->streams[stream_index_];
             // The pixel budget before the decoder allocates a frame: the declared size here, and the decoder's own
             // limit for a frame larger than declared (a 16383 x 16383 WebP would otherwise be allocated first).
             if (const AVCodecParameters* parameters = stream_->codecpar;
@@ -393,16 +473,64 @@ public:
 
     ~Decoder() { cleanup(); }
 
+    // FFmpeg's interrupt callback: polls the request checkpoint (throttled), keeps what it throws, and asks FFmpeg to stop.
+    static int interrupt(void* opaque) {
+        auto* self = static_cast<Decoder*>(opaque);
+        if (self->interrupted_) { return 1; }
+        if (self->checkpoint_ == nullptr || !*self->checkpoint_ || (++self->interrupt_polls_ & 63U) != 0) { return 0; }
+        try {
+            (*self->checkpoint_)();
+        } catch (...) {
+            self->interrupted_ = std::current_exception();
+            return 1;
+        }
+        return 0;
+    }
+
+    void throw_if_interrupted() {
+        if (interrupted_) { std::rethrow_exception(std::exchange(interrupted_, nullptr)); }
+    }
+
     Decoder(const Decoder&)            = delete;
     Decoder& operator=(const Decoder&) = delete;
 
     [[nodiscard]] AVStream* stream() const noexcept { return stream_; }
+    // The stream's packets read so far that the container hides from the presentation (an MP4 edit list): the decoder reads
+    // them and delivers no frame for them.
+    [[nodiscard]] int hidden_packets() const noexcept { return hidden_packets_; }
+
+    // The decoder reads one still image: its frame keeps the coded geometry and takes the high byte of a 16-bit RGB
+    // sample, as the native PNG path and Pillow do (RX-1426, RX-1416).
+    void still() noexcept { still_ = true; }
+
+    // The color matrix a YUV frame is tagged with must be one the conversion has coefficients for: the refusal
+    // conversion makes, without converting a pixel (so the SDK's count refuses what generation would; RX-1371).
+    static void require_supported_colorspace(const AVFrame* frame) {
+        const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+        if (descriptor == nullptr || (descriptor->flags & AV_PIX_FMT_FLAG_RGB) != 0 ||
+            (descriptor->flags & AV_PIX_FMT_FLAG_PAL) != 0) {
+            return;
+        }
+        refuse_unsupported_matrix(frame->colorspace);
+    }
 
     [[nodiscard]] double duration_seconds() const noexcept {
         if (stream_->duration > 0) {
             return static_cast<double>(stream_->duration) * av_q2d(stream_->time_base);
         }
-        if (format_->duration > 0) { return static_cast<double>(format_->duration) / AV_TIME_BASE; }
+        // The container's duration is evidence for the video only when no other stream (a longer audio track, or a longer
+        // alternate video track) can have set it (DR-473, RX-827). A cover picture attached to the file has no timeline.
+        std::size_t tracks = 0;
+        bool only_video    = true;
+        for (unsigned i = 0; i < format_->nb_streams; ++i) {
+            const AVStream* s = format_->streams[i];
+            if ((s->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) { continue; }
+            if (s->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) { only_video = false; }
+            ++tracks;
+        }
+        if (only_video && tracks == 1 && format_->duration > 0) {
+            return static_cast<double>(format_->duration) / AV_TIME_BASE;
+        }
         return 0.0;
     }
 
@@ -418,7 +546,7 @@ public:
                 }
                 if (frame_->crop_top != 0 || frame_->crop_bottom != 0 || frame_->crop_left != 0 ||
                     frame_->crop_right != 0) {
-                    const int crop = av_frame_apply_cropping(frame_, 0);
+                    const int crop = av_frame_apply_cropping(frame_, AV_FRAME_CROP_UNALIGNED); // exact rectangle, never widened for alignment
                     if (crop < 0) {
                         throw_invalid_media("failed to apply media display crop: " +
                                             av_error(crop));
@@ -430,10 +558,13 @@ public:
             }
         };
         while (true) {
+            if (checkpoint_ && *checkpoint_) { (*checkpoint_)(); } // every packet, selected or not
             const int rc = av_read_frame(format_, packet_);
+            throw_if_interrupted();
             if (rc == AVERROR_EOF) { break; }
             if (rc < 0) { throw_invalid_media("failed while reading media: " + av_error(rc)); }
             if (packet_->stream_index == stream_index_) {
+                if ((packet_->flags & AV_PKT_FLAG_DISCARD) != 0) { ++hidden_packets_; }
                 const int send = avcodec_send_packet(codec_, packet_);
                 if (send < 0 && send != AVERROR(EAGAIN)) {
                     av_packet_unref(packet_);
@@ -453,17 +584,57 @@ public:
         (void)receive();
     }
 
-    // composite_alpha (video): alpha over white. keep_alpha (an image for a processor that composites it): the colour
-    // samples as stored and the alpha plane beside them.
-    Image rgb(const AVFrame* frame, int orientation, bool composite_alpha = false, bool keep_alpha = false) {
+    // The geometry a viewer shows: the decoded size widened (or heightened) by the sample aspect ratio, the stream's or
+    // the frame's (an anamorphic video stores 32 x 32 coded pixels that display 2:1; candidates RX-269). Checked
+    // against the pixel budget, before orientation.
+    ImageInfo display_size(const AVFrame* frame) const {
         const int width  = frame->width;
         const int height = frame->height;
-        if (width <= 0 || height <= 0) {
-            throw_invalid_media("decoded media dimensions are invalid");
+        if (width <= 0 || height <= 0) { throw_invalid_media("decoded media dimensions are invalid"); }
+        ImageInfo info{.width = width, .height = height};
+        // A still image keeps its coded geometry (the native PNG path ignores pHYs as well; RX-1426): only a video's
+        // sample aspect ratio is part of what a viewer shows.
+        const AVRational sar = still_ ? AVRational{0, 1}
+                                      : av_guess_sample_aspect_ratio(format_, stream_, const_cast<AVFrame*>(frame));
+        if (sar.num > 0 && sar.den > 0 && sar.num != sar.den) {
+            constexpr double kMaxSide = static_cast<double>(std::numeric_limits<int>::max());
+            if (sar.num > sar.den) {
+                const double scaled = round_half_even(static_cast<double>(width) * sar.num / sar.den);
+                if (scaled > kMaxSide) { throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit"); }
+                info.width = static_cast<int>(scaled);
+            } else {
+                const double scaled = round_half_even(static_cast<double>(height) * sar.den / sar.num);
+                if (scaled > kMaxSide) { throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit"); }
+                info.height = static_cast<int>(scaled);
+            }
         }
-        if (static_cast<std::uint64_t>(width) * height > max_decoded_pixels_) {
+        if (static_cast<std::uint64_t>(info.width) * static_cast<std::uint64_t>(info.height) > max_decoded_pixels_) {
             throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
         }
+        return info;
+    }
+
+    // The display geometry after the stream's orientation.
+    ImageInfo oriented_size(const AVFrame* frame, int orientation) const {
+        const ImageInfo info = display_size(frame);
+        return orientation >= 5 ? ImageInfo{.width = info.height, .height = info.width} : info;
+    }
+
+    // Presentation time of a decoded frame in the stream's time base (AV_NOPTS_VALUE when the container has none).
+    static std::int64_t presentation_time(const AVFrame* frame) { return frame->best_effort_timestamp; }
+
+    double time_base_seconds() const { return av_q2d(stream_->time_base); }
+
+    // composite_alpha (video): alpha over white. keep_alpha (an image for a processor that composites it): the colour
+    // samples as stored and the alpha plane beside them. stored_transparent (a GIF still): the colour the file stores for
+    // its transparent index, which the decoder replaces with white; transparent pixels take it back, as Pillow's and the
+    // native PNG path's stored colour (RX-1414). Only the colour changes: opaque pixels convert as before.
+    Image rgb(const AVFrame* frame, int orientation, bool composite_alpha = false, bool keep_alpha = false,
+              const std::function<void()>& checkpoint = {},
+              const std::array<std::uint8_t, 3>* stored_transparent = nullptr) {
+        const ImageInfo display = display_size(frame);
+        const int width         = display.width;
+        const int height        = display.height;
         Image out;
         out.width  = width;
         out.height = height;
@@ -472,16 +643,26 @@ public:
         const bool has_alpha = descriptor != nullptr && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         const bool alpha     = composite_alpha && has_alpha;
         const bool keep      = keep_alpha && has_alpha && !composite_alpha;
+        // The converted frame carries its alpha plane when the caller keeps it or a stored colour is put back.
+        const bool restore   = stored_transparent != nullptr && has_alpha && !composite_alpha;
         const std::size_t pixels = static_cast<std::size_t>(width) * height;
         const bool lossy_webp =
-            webp_codec(codec_->codec_id) &&
+            webp_codec(codec_->codec_id) && width == frame->width && height == frame->height &&
             (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVA420P);
+        // The request's checkpoint is polled between the library's indivisible calls and along the rows this code owns,
+        // so a cancelled image or frame stops before its conversion finishes (RX-1171).
+        const auto poll = [&checkpoint](int row) {
+            if (checkpoint && (row & 15) == 0) { checkpoint(); }
+        };
+        if (checkpoint) { checkpoint(); }
         if (lossy_webp) {
             out.rgb.resize(pixels * 3);
             webp_rgb(frame, out.rgb.data());
+            if (checkpoint) { checkpoint(); }
             if (keep && frame->format == AV_PIX_FMT_YUVA420P) {
                 out.alpha.resize(pixels);
                 for (int y = 0; y < height; ++y) {
+                    poll(y);
                     std::memcpy(out.alpha.data() + static_cast<std::size_t>(y) * width,
                                 frame->data[3] + static_cast<std::ptrdiff_t>(y) * frame->linesize[3],
                                 static_cast<std::size_t>(width));
@@ -489,6 +670,7 @@ public:
             }
             if (alpha) {
                 for (int y = 0; y < height; ++y) {
+                    poll(y);
                     const std::uint8_t* a_row =
                         frame->data[3] + static_cast<std::ptrdiff_t>(y) * frame->linesize[3];
                     std::uint8_t* row = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
@@ -501,24 +683,74 @@ public:
                     }
                 }
             }
-            return apply_orientation(std::move(out), orientation);
+            if (checkpoint) { checkpoint(); }
+            return apply_orientation(std::move(out), orientation, checkpoint);
         }
-        const AVPixelFormat destination_format = alpha || keep ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+        // A still image's 16-bit samples keep their high byte (the native PNG decoder's and Pillow's reduction), where
+        // swscale would round them (RX-1416). Alpha is dropped unless the caller keeps it, as everywhere else.
+        const bool rgb16_big    = frame->format == AV_PIX_FMT_RGB48BE || frame->format == AV_PIX_FMT_RGBA64BE;
+        const bool rgb16_alpha  = frame->format == AV_PIX_FMT_RGBA64LE || frame->format == AV_PIX_FMT_RGBA64BE;
+        if (still_ && !alpha && width == frame->width && height == frame->height &&
+            (rgb16_alpha || frame->format == AV_PIX_FMT_RGB48LE || frame->format == AV_PIX_FMT_RGB48BE)) {
+            const std::size_t high   = rgb16_big ? 0 : 1; // the high byte of a sample
+            const std::size_t stride = rgb16_alpha ? 8 : 6;
+            out.rgb.resize(pixels * 3);
+            if (keep) { out.alpha.resize(pixels); }
+            for (int y = 0; y < height; ++y) {
+                poll(y);
+                const std::uint8_t* source = frame->data[0] + static_cast<std::ptrdiff_t>(y) * frame->linesize[0];
+                std::uint8_t* destination  = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
+                for (int x = 0; x < width; ++x) {
+                    const std::uint8_t* pixel = source + stride * static_cast<std::size_t>(x);
+                    destination[3 * x]     = pixel[high];
+                    destination[3 * x + 1] = pixel[2 + high];
+                    destination[3 * x + 2] = pixel[4 + high];
+                    if (keep) { out.alpha[static_cast<std::size_t>(y) * width + x] = pixel[6 + high]; }
+                }
+            }
+            if (checkpoint) { checkpoint(); }
+            return apply_orientation(std::move(out), orientation, checkpoint);
+        }
+        const AVPixelFormat destination_format = alpha || keep || restore ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
         AvImageBuffer converted(width, height, destination_format);
         // Subsampled chroma is interpolated to every pixel and rounded accurately, as libjpeg's
         // fancy upsampling does for JPEG images, instead of repeating the nearest chroma sample.
-        constexpr int conversion_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
-        sws_ = sws_getCachedContext(sws_, width, height, static_cast<AVPixelFormat>(frame->format),
+        // A sample aspect ratio other than 1 resamples the picture to its display size.
+        const bool resample = width != frame->width || height != frame->height;
+        const int conversion_flags =
+            (resample ? SWS_BICUBIC : SWS_BILINEAR) | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+        sws_ = sws_getCachedContext(sws_, frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
                                     width, height, destination_format, conversion_flags, nullptr,
                                     nullptr, nullptr);
         if (sws_ == nullptr) { throw std::runtime_error("failed to create media color converter"); }
-        const int rows = sws_scale(sws_, frame->data, frame->linesize, 0, height, converted.data(),
+        set_yuv_colorspace(frame, descriptor,
+                           {frame->width, frame->height, frame->format, width, height, static_cast<int>(destination_format),
+                            conversion_flags});
+        const int rows = sws_scale(sws_, frame->data, frame->linesize, 0, frame->height, converted.data(),
                                    converted.linesize());
         if (rows != height) { throw std::runtime_error("failed to convert media frame to RGB"); }
+        if (checkpoint) { checkpoint(); }
         out.rgb.resize(pixels * 3);
-        if (keep) {
+        if (restore) {
+            // A still GIF: the transparent pixels carry the stored palette colour, the alpha plane stays only when kept.
+            if (keep) { out.alpha.resize(pixels); }
+            for (int y = 0; y < height; ++y) {
+                poll(y);
+                const std::uint8_t* source =
+                    converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
+                std::uint8_t* destination = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
+                for (int x = 0; x < width; ++x) {
+                    const bool transparent = source[4 * x + 3] == 0;
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        destination[3 * x + c] = transparent ? (*stored_transparent)[c] : source[4 * x + c];
+                    }
+                    if (keep) { out.alpha[static_cast<std::size_t>(y) * width + x] = source[4 * x + 3]; }
+                }
+            }
+        } else if (keep) {
             out.alpha.resize(pixels);
             for (int y = 0; y < height; ++y) {
+                poll(y);
                 const std::uint8_t* source =
                     converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
                 std::uint8_t* destination = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
@@ -533,6 +765,7 @@ public:
         } else if (!alpha) {
             const std::size_t row_bytes = static_cast<std::size_t>(width) * 3;
             for (int y = 0; y < height; ++y) {
+                poll(y);
                 std::memcpy(out.rgb.data() + static_cast<std::size_t>(y) * row_bytes,
                             converted.data()[0] +
                                 static_cast<std::size_t>(y) * converted.linesize()[0],
@@ -540,6 +773,7 @@ public:
             }
         } else {
             for (int y = 0; y < height; ++y) {
+                poll(y);
                 const std::uint8_t* source =
                     converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
                 std::uint8_t* destination =
@@ -553,10 +787,63 @@ public:
                 }
             }
         }
-        return apply_orientation(std::move(out), orientation);
+        if (checkpoint) { checkpoint(); }
+        return apply_orientation(std::move(out), orientation, checkpoint);
     }
 
 private:
+    // A YUV frame converts with the matrix and range it is tagged with (BT.709 and SMPTE 170M pictures of the same
+    // samples differ); swscale's default (BT.601) and the pixel format's range stay where the frame carries no tag, as
+    // FFmpeg's own converter does (candidates RX-287).
+    void set_yuv_colorspace(const AVFrame* frame, const AVPixFmtDescriptor* descriptor, const std::array<int, 7>& key) {
+        if (descriptor == nullptr || (descriptor->flags & AV_PIX_FMT_FLAG_RGB) != 0 ||
+            (descriptor->flags & AV_PIX_FMT_FLAG_PAL) != 0) {
+            return;
+        }
+        int matrix = -1;
+        switch (frame->colorspace) {
+            case AVCOL_SPC_BT709: matrix = SWS_CS_ITU709; break;
+            case AVCOL_SPC_FCC: matrix = SWS_CS_FCC; break;
+            case AVCOL_SPC_BT470BG:
+            case AVCOL_SPC_SMPTE170M: matrix = SWS_CS_ITU601; break;
+            case AVCOL_SPC_SMPTE240M: matrix = SWS_CS_SMPTE240M; break;
+            case AVCOL_SPC_BT2020_NCL: matrix = SWS_CS_BT2020; break;
+            default: refuse_unsupported_matrix(frame->colorspace); break;
+        }
+        // The cached context keeps what the previous frame set, so every frame starts from the defaults of a fresh
+        // context (captured once per context): an untagged frame after a tagged one must not inherit its tags (RX-606).
+        if (key != sws_key_) {
+            sws_key_ = key;
+            int* inverse = nullptr;
+            int* forward = nullptr;
+            sws_defaults_valid_ =
+                sws_getColorspaceDetails(sws_, &inverse, &sws_default_.source_range, &forward,
+                                         &sws_default_.destination_range, &sws_default_.brightness,
+                                         &sws_default_.contrast, &sws_default_.saturation) >= 0;
+            if (sws_defaults_valid_) {
+                std::copy_n(inverse, 4, sws_default_.inverse_table.begin());
+                std::copy_n(forward, 4, sws_default_.table.begin());
+            }
+        }
+        if (!sws_defaults_valid_) { return; }
+        int* inverse_table = sws_default_.inverse_table.data();
+        int* table         = sws_default_.table.data();
+        int source_range = sws_default_.source_range, destination_range = sws_default_.destination_range;
+        const int brightness = sws_default_.brightness, contrast = sws_default_.contrast,
+                  saturation = sws_default_.saturation;
+        if (matrix >= 0) { inverse_table = const_cast<int*>(sws_getCoefficients(matrix)); }
+        if (frame->color_range == AVCOL_RANGE_JPEG) { source_range = 1; }
+        if (frame->color_range == AVCOL_RANGE_MPEG) { source_range = 0; }
+        const bool tagged = matrix >= 0 || frame->color_range == AVCOL_RANGE_JPEG || frame->color_range == AVCOL_RANGE_MPEG;
+        // A frame's tags the converter refused would convert it with the defaults instead (DR-285); an untagged frame
+        // keeps the defaults it had either way.
+        if (sws_setColorspaceDetails(sws_, inverse_table, source_range, table, destination_range, brightness, contrast,
+                                     saturation) < 0 &&
+            tagged) {
+            throw std::runtime_error("failed to set the media frame's color matrix and range");
+        }
+    }
+
     // Every constructor failure and the destructor end here. A custom AVIOContext's buffer stays
     // the caller's: neither avformat_close_input (AVFMT_FLAG_CUSTOM_IO) nor avio_context_free
     // frees it, and FFmpeg may have replaced the one passed in, so the context's current buffer is
@@ -578,52 +865,168 @@ private:
     AVIOContext* io_         = nullptr;
     AVCodecContext* codec_   = nullptr;
     AVPacket* packet_        = nullptr;
+    int hidden_packets_      = 0;
     AVFrame* frame_          = nullptr;
     AVStream* stream_        = nullptr;
     SwsContext* sws_         = nullptr;
+    // The colourspace details a fresh conversion context starts with, and the conversion they belong to.
+    struct SwsDefaults {
+        std::array<int, 4> inverse_table{};
+        std::array<int, 4> table{};
+        int source_range      = 0;
+        int destination_range = 0;
+        int brightness        = 0;
+        int contrast          = 0;
+        int saturation        = 0;
+    };
+    SwsDefaults sws_default_;
+    std::array<int, 7> sws_key_{};
+    bool sws_defaults_valid_ = false;
+    bool still_              = false;
     BufferCursor cursor_;
     int stream_index_                 = -1;
     std::uint64_t max_decoded_pixels_ = 0;
+    const std::function<void()>* checkpoint_ = nullptr;
+    std::exception_ptr interrupted_;
+    unsigned interrupt_polls_ = 0;
 };
 
-int rotation_of(const AVStream* stream) {
-    int rotation                 = 0;
+// The stream's orientation as an EXIF value (1-8): the display matrix's rotation and reflection (an MP4 flip is a
+// matrix with a negative determinant, not a rotation; candidates RX-288), else the legacy "rotate" tag.
+// A display matrix's orientation as an EXIF value, or `fallback` for a degenerate matrix. A rotation that is not a
+// quarter turn (within 2 degrees) cannot be shown by a right-angle transform: the media is refused rather than shown
+// in its stored orientation (DR-700).
+int matrix_orientation(const std::int32_t* matrix, int fallback) {
+    // The matrix maps a stored point (x, y) to a = m[0], b = m[1], c = m[3], d = m[4]: x' = a x + c y, y' = b x + d y
+    // (y down). A negative determinant is a reflection: the horizontal flip is undone first, and the rest is the
+    // clockwise rotation theta.
+    const double a = matrix[0], b = matrix[1], c = matrix[3], d = matrix[4];
+    const double determinant = a * d - b * c;
+    if (determinant == 0.0 || !std::isfinite(determinant)) { return fallback; }
+    // Only a rotation or reflection (a turn, with any uniform scale) maps onto an EXIF orientation: the images of the
+    // two axes must be perpendicular and of one length. A shear or a non-uniform scale would be shown as a plain
+    // rotation, so it is refused (RX-883). The tolerance covers a rotation stored in 16.16 fixed point.
+    const double x_length = std::hypot(a, b), y_length = std::hypot(c, d);
+    constexpr double kTolerance = 1.0 / 128.0;
+    if (std::fabs(a * c + b * d) > kTolerance * x_length * y_length ||
+        std::fabs(x_length - y_length) > kTolerance * std::max(x_length, y_length)) {
+        throw Error(ErrorKind::InvalidInput,
+                    "media display matrix is not a rotation or reflection (a shear or non-uniform scale is not supported)");
+    }
+    const bool reflected = determinant < 0.0;
+    const double theta   = reflected ? std::atan2(-b, -a) : std::atan2(b, a);
+    double degrees       = theta * 180.0 / 3.14159265358979323846;
+    if (degrees < 0.0) { degrees += 360.0; }
+    const int quarter = static_cast<int>(round_half_even(degrees / 90.0)) % 4;
+    if (std::fabs(degrees - 90.0 * round_half_even(degrees / 90.0)) > 2.0) {
+        throw Error(ErrorKind::InvalidInput, "media display rotation of " + std::to_string(std::lround(degrees)) +
+                                                 " degrees is not supported (only quarter turns)");
+    }
+    //                          theta: 0  90  180 270
+    constexpr int kRotation[4]   = {1, 6, 3, 8};
+    constexpr int kReflection[4] = {2, 7, 4, 5};
+    return reflected ? kReflection[quarter] : kRotation[quarter];
+}
+
+// A stream's legacy "rotate" tag as an EXIF orientation (1 when it has none).
+int legacy_rotate_orientation(const AVStream* stream) {
+    int orientation              = 1;
     const AVDictionaryEntry* tag = av_dict_get(stream->metadata, "rotate", nullptr, 0);
     if (tag != nullptr) {
-        rotation = static_cast<int>(std::nearbyint(std::strtod(tag->value, nullptr)));
+        int rotation = static_cast<int>(round_half_even(std::strtod(tag->value, nullptr))) % 360;
+        if (rotation < 0) { rotation += 360; }
+        if (rotation == 89 || rotation == 91) { rotation = 90; }
+        if (rotation == 179 || rotation == 181) { rotation = 180; }
+        if (rotation == 269 || rotation == 271) { rotation = 270; }
+        if (rotation % 90 != 0 && rotation != 1 && rotation != 359) {
+            throw Error(ErrorKind::InvalidInput, "media display rotation of " + std::to_string(rotation) +
+                                                     " degrees is not supported (only quarter turns)");
+        }
+        orientation = rotation == 90 ? 6 : rotation == 180 ? 3 : rotation == 270 ? 8 : 1;
     }
+    return orientation;
+}
+
+// The stream's display matrix when it has a usable one: a remuxed file whose matrix was corrected may keep an obsolete
+// "rotate" tag, which then decides nothing and is not even read (RX-882).
+int orientation_of(const AVStream* stream) {
     const AVPacketSideData* side =
         av_packet_side_data_get(stream->codecpar->coded_side_data,
                                 stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
     if (side != nullptr && side->size >= 9 * sizeof(std::int32_t)) {
-        rotation = static_cast<int>(std::nearbyint(
-            -av_display_rotation_get(reinterpret_cast<const std::int32_t*>(side->data))));
+        const auto* matrix       = reinterpret_cast<const std::int32_t*>(side->data);
+        const double determinant = static_cast<double>(matrix[0]) * matrix[4] - static_cast<double>(matrix[1]) * matrix[3];
+        if (determinant != 0.0 && std::isfinite(determinant)) { return matrix_orientation(matrix, 1); }
     }
-    rotation %= 360;
-    if (rotation < 0) { rotation += 360; }
-    if (rotation == 89 || rotation == 91) { rotation = 90; }
-    if (rotation == 179 || rotation == 181) { rotation = 180; }
-    if (rotation == 269 || rotation == 271) { rotation = 270; }
-    return rotation == 90 || rotation == 180 || rotation == 270 ? rotation : 0;
+    return legacy_rotate_orientation(stream);
 }
 
-int orientation_from_rotation(int rotation) {
-    if (rotation == 90) { return 6; }
-    if (rotation == 180) { return 3; }
-    if (rotation == 270) { return 8; }
-    return 1;
+// A decoded frame's orientation: its own display matrix (an H.264 display-orientation SEI, exported on the frame and
+// not the stream, DR-834) where it has one, else the stream's.
+int frame_orientation(const AVFrame* frame, int stream_orientation) {
+    const AVFrameSideData* side = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
+    if (side == nullptr || side->size < 9 * sizeof(std::int32_t)) { return stream_orientation; }
+    return matrix_orientation(reinterpret_cast<const std::int32_t*>(side->data), stream_orientation);
 }
 
-ImageInfo frame_info(const AVFrame* frame, int orientation, std::uint64_t max_decoded_pixels) {
-    const int width  = frame->width;
-    const int height = frame->height;
-    if (width <= 0 || height <= 0) { throw_invalid_media("decoded media dimensions are invalid"); }
-    if (static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) >
-        max_decoded_pixels) {
-        throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
+// A still image's orientation on the FFmpeg path: a PNG's from its eXIf chunk (FFmpeg reports it on the decoded frame,
+// not the stream, or not at all in older releases; candidates RX-371), any other format's from its stream.
+int still_orientation(std::span<const std::uint8_t> bytes, const Decoder& decoder) {
+    if (is_png(bytes)) { return tiff_orientation(png_exif_payload(bytes)); }
+    if (const auto webp = webp_exif_payload(bytes); !webp.empty()) { return tiff_orientation(webp); }
+    return orientation_of(decoder.stream());
+}
+
+// The colour a GIF stores for its first image's transparent index: the first image's graphic control extension names
+// the index, its local colour table (else the global one) holds the colour. FFmpeg's GIF decoder replaces that colour
+// with white before the frame reaches this file, while Pillow, which the processors' pixels follow, keeps it and drops
+// the alpha (RX-1414). Empty when the input is no GIF, has no transparent index, or is malformed (the decoder then
+// reports it).
+std::optional<std::array<std::uint8_t, 3>> gif_transparent_colour(std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t kHeader = 13; // signature, version and the logical screen descriptor
+    if (bytes.size() < kHeader || std::memcmp(bytes.data(), "GIF8", 4) != 0 ||
+        (bytes[4] != '7' && bytes[4] != '9') || bytes[5] != 'a') {
+        return std::nullopt;
     }
-    const bool swap = orientation >= 5;
-    return ImageInfo{.width = swap ? height : width, .height = swap ? width : height};
+    const auto table_bytes = [](std::uint8_t packed) -> std::size_t {
+        return (packed & 0x80U) != 0 ? std::size_t{3} << ((packed & 7U) + 1U) : 0;
+    };
+    const std::size_t global_bytes = table_bytes(bytes[10]);
+    const std::size_t global_at    = kHeader;
+    std::size_t at                 = global_at + global_bytes;
+    int transparent                = -1;
+    while (at < bytes.size()) {
+        const std::uint8_t introducer = bytes[at++];
+        if (introducer == 0x21) { // an extension: a label, then data sub-blocks
+            if (at >= bytes.size()) { return std::nullopt; }
+            const std::uint8_t label = bytes[at++];
+            bool first_block         = true;
+            while (at < bytes.size() && bytes[at] != 0) {
+                const std::size_t size = bytes[at];
+                if (at + 1 + size > bytes.size()) { return std::nullopt; }
+                if (first_block && label == 0xF9 && size >= 4) {
+                    transparent = (bytes[at + 1] & 1U) != 0 ? static_cast<int>(bytes[at + 4]) : -1;
+                }
+                first_block = false;
+                at += 1 + size;
+            }
+            ++at; // the block terminator
+        } else if (introducer == 0x2C) { // the first image's descriptor
+            if (transparent < 0 || at + 9 > bytes.size()) { return std::nullopt; }
+            const std::uint8_t packed = bytes[at + 8];
+            const std::size_t local   = table_bytes(packed);
+            const std::size_t palette = local != 0 ? at + 9 : global_at;
+            const std::size_t length  = local != 0 ? local : global_bytes;
+            const std::size_t entry   = palette + 3 * static_cast<std::size_t>(transparent);
+            if (3 * static_cast<std::size_t>(transparent) + 3 > length || entry + 3 > bytes.size()) {
+                return std::nullopt;
+            }
+            return std::array<std::uint8_t, 3>{bytes[entry], bytes[entry + 1], bytes[entry + 2]};
+        } else {
+            return std::nullopt; // the trailer or garbage: no image
+        }
+    }
+    return std::nullopt;
 }
 
 double fps_of(const AVStream* stream) {
@@ -633,7 +1036,7 @@ double fps_of(const AVStream* stream) {
 }
 
 int count_frames(std::span<const std::uint8_t> input, const Policy& policy) {
-    Decoder decoder(input, policy.max_decoded_pixels);
+    Decoder decoder(input, policy.max_decoded_pixels, &policy.checkpoint);
     int count = 0;
     decoder.frames([&](int index, const AVFrame*) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -664,23 +1067,53 @@ std::vector<int> sample_indices(int total, double source_fps, double target_fps,
     }
     for (int i = 0; i < count; ++i) {
         const double value                   = static_cast<double>(i) * (total - 1) / (count - 1);
-        indices[static_cast<std::size_t>(i)] = static_cast<int>(std::nearbyint(value));
+        indices[static_cast<std::size_t>(i)] = static_cast<int>(round_half_even(value));
     }
     return indices;
 }
 
 struct VideoPlan {
-    int total_frames   = 0;
-    int minimum_frames = 0;
-    double fps         = 0.0;
-    double duration    = 0.0;
-    int orientation    = 1;
+    int total_frames = 0;
+    // total_frames came from the container's duration and nominal frame rate, not from a stored or counted number of
+    // frames: provisional until the decoder has reached the end (candidates RX-267).
+    bool estimated             = false;
+    bool hidden_removed        = false; // total_frames leaves out the frames the container hides
+    int minimum_frames         = 0;
+    double fps                 = 0.0;
+    double duration            = 0.0;
+    int orientation            = 1;
+    double target_fps          = 0.0;
+    int min_frames             = 0;
+    int max_frames             = 0;
+    const VideoFrameSelection* exact_selection = nullptr;
+    const VideoFit* fit                        = nullptr;
     std::vector<int> indices;
+    // Presentation time in seconds of each retained frame, from the first decoded one; filled by the scan.
+    std::vector<double> timestamps;
 };
 
+void plan_indices(VideoPlan& plan) {
+    if (plan.exact_selection != nullptr) {
+        plan.indices = (*plan.exact_selection)(plan.total_frames, plan.fps);
+        if (plan.indices.empty() || plan.indices.size() > static_cast<std::size_t>(plan.max_frames) ||
+                plan.indices.front() < 0 || plan.indices.back() >= plan.total_frames ||
+                !std::is_sorted(plan.indices.begin(), plan.indices.end()) ||
+                std::adjacent_find(plan.indices.begin(), plan.indices.end()) != plan.indices.end()) {
+            throw std::invalid_argument("invalid custom video frame selection");
+        }
+    } else {
+        plan.indices = sample_indices(plan.total_frames, plan.fps, plan.target_fps, plan.min_frames, plan.max_frames);
+    }
+    // The scan holds the frames it retains to the pixel limit by their own displayed size: a stream whose size changes
+    // has no coded-area lower bound to refuse on before decoding (DR-598; candidates RX-422).
+    plan.minimum_frames = plan.exact_selection == nullptr ? std::min(plan.min_frames, plan.total_frames)
+                                                          : static_cast<int>(plan.indices.size());
+}
+
 VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& policy,
-                          double target_fps, int min_frames, int max_frames) {
-    Decoder probe(bytes, policy.max_decoded_pixels);
+                          double target_fps, int min_frames, int max_frames,
+                          const VideoFrameSelection* exact_selection = nullptr) {
+    Decoder probe(bytes, policy.max_decoded_pixels, &policy.checkpoint);
     VideoPlan plan;
     plan.fps          = fps_of(probe.stream());
     plan.total_frames = probe.stream()->nb_frames > 0 &&
@@ -689,75 +1122,187 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
                             : 0;
     plan.duration     = probe.duration_seconds();
     // The duration limit first, and a frame estimate the int holds: a container's huge duration or frame rate made
-    // the cast undefined. An estimate past int's range is past every frame limit too.
+    // the cast undefined.
     if (plan.duration > policy.max_video_duration_seconds) {
         throw Error(ErrorKind::BudgetExceeded, "video duration exceeds processor limit");
     }
     if (plan.total_frames == 0 && plan.duration > 0.0) {
-        const double frames = std::nearbyint(plan.duration * plan.fps);
+        const double frames = round_half_even(plan.duration * plan.fps);
         plan.total_frames   = frames < static_cast<double>(std::numeric_limits<int>::max()) ? static_cast<int>(frames)
                                                                                            : std::numeric_limits<int>::max();
+        plan.estimated      = plan.total_frames > 0;
     }
     if (plan.total_frames == 0) { plan.total_frames = count_frames(bytes, policy); }
     if (plan.total_frames == 0) { throw_invalid_media("video contains no decoded frame"); }
-    if (plan.total_frames > policy.max_video_source_frames) {
+    // A stored or counted number is held to the frame limit now. An estimate is not (a variable-rate clip's exceeds
+    // its real count); the scan holds the frames it decodes to the limit.
+    if (!plan.estimated && plan.total_frames > policy.max_video_source_frames) {
         throw Error(ErrorKind::BudgetExceeded, "video source frame count exceeds processor limit");
     }
-    plan.indices = sample_indices(plan.total_frames, plan.fps, target_fps, min_frames, max_frames);
-    const std::uint64_t coded_pixels =
-        static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->width, 0)) *
-        static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->height, 0));
-    if (coded_pixels != 0 && plan.indices.size() > policy.max_decoded_video_pixels / coded_pixels) {
-        throw Error(ErrorKind::BudgetExceeded,
-                    "sampled source video pixels exceed processor limit");
-    }
-    plan.minimum_frames = std::min(min_frames, plan.total_frames);
-    plan.orientation    = orientation_from_rotation(rotation_of(probe.stream()));
+    plan.target_fps   = target_fps;
+    plan.min_frames   = min_frames;
+    plan.max_frames   = max_frames;
+    plan.exact_selection = exact_selection;
+    plan_indices(plan);
+    plan.orientation = orientation_of(probe.stream());
     return plan;
 }
 
 struct VideoScan {
     ImageInfo first_frame;
+    ImageInfo fitted; // the kept frames' size under the plan's fit
     int sampled_frames = 0;
+    int decoded_frames = 0;
+    // Frames the stream holds and the container hides (an MP4 trimmed by a stream copy keeps them behind its edit list);
+    // whole once the scan reached the end.
+    int hidden_frames = 0;
+    // The decoder ran to the end of the stream (the scan did not stop on its last wanted index).
+    bool reached_end = false;
 };
 
+// Whether the scan showed the planned frame count to be wrong for a reason that is no damage: an estimate the stream does
+// not have, or a stored count that includes the frames the container hides. A stream cut short is neither.
+bool replans(const VideoPlan& plan, const VideoScan& scan) {
+    if (!scan.reached_end || scan.decoded_frames == plan.total_frames) { return false; }
+    return plan.estimated || (!plan.hidden_removed && scan.hidden_frames > 0 && scan.hidden_frames < plan.total_frames);
+}
+
+// One pass over the decoder's frames, retaining the planned ones. A suffix it never reaches is accepted once the
+// minimum is kept (a container longer than its video, as with a longer audio track).
 template <typename Retain>
-VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                     const VideoPlan& plan, Retain&& retain) {
-    Decoder decoder(bytes, policy.max_decoded_pixels);
+VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, VideoPlan& plan, Retain& retain) {
+    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
     VideoScan scan;
     std::size_t wanted            = 0;
-    int decoded                   = 0;
     std::uint64_t retained_pixels = 0;
+    std::int64_t origin           = AV_NOPTS_VALUE;
+    bool real_times               = true;
+    bool over_budget              = false;
+    std::exception_ptr unfit; // the fit refused an estimated number of frames
+    std::vector<double> times;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
-        decoded = index + 1;
+        scan.decoded_frames = index + 1;
+        if (scan.decoded_frames > policy.max_video_source_frames) {
+            throw Error(ErrorKind::BudgetExceeded, "video source frame count exceeds processor limit");
+        }
+        const std::int64_t pts = Decoder::presentation_time(frame);
+        if (index == 0) { origin = pts; }
+        // The stamped span is evidence of the duration when the container declared none (DR-090).
+        if (pts != AV_NOPTS_VALUE && origin != AV_NOPTS_VALUE &&
+            static_cast<double>(pts - origin) * decoder.time_base_seconds() > policy.max_video_duration_seconds) {
+            throw Error(ErrorKind::BudgetExceeded, "video duration exceeds processor limit");
+        }
         if (wanted < plan.indices.size() && index == plan.indices[wanted]) {
-            const ImageInfo info = frame_info(frame, plan.orientation, policy.max_decoded_pixels);
-            const std::uint64_t pixels = static_cast<std::uint64_t>(frame->width) *
-                                         static_cast<std::uint64_t>(frame->height);
+            // The frame's own display matrix where it has one (DR-834): its size, budget and pixels all follow it.
+            const int orientation = frame_orientation(frame, plan.orientation);
+            const ImageInfo info  = decoder.oriented_size(frame, orientation);
+            if (plan.fit != nullptr && wanted == 0) {
+                try {
+                    scan.fitted = plan.fit->size(static_cast<int>(plan.indices.size()), info);
+                } catch (...) {
+                    if (!plan.estimated) { throw; }
+                    unfit = std::current_exception(); // as over_budget: the replan on the real count decides
+                    return true;
+                }
+            }
+            const ImageInfo& kept = plan.fit != nullptr ? scan.fitted : info;
+            // A fit that rounds a small frame up costs it no more of the budget than the frame itself.
+            const auto area = [](const ImageInfo& size) { return static_cast<std::uint64_t>(size.width) * static_cast<std::uint64_t>(size.height); };
+            const std::uint64_t pixels = std::min(area(info), area(kept));
             if (retained_pixels > policy.max_decoded_video_pixels ||
                 pixels > policy.max_decoded_video_pixels - retained_pixels) {
-                throw Error(ErrorKind::BudgetExceeded,
-                            "sampled source video pixels exceed processor limit");
+                if (!plan.estimated) {
+                    throw Error(ErrorKind::BudgetExceeded,
+                                "sampled source video pixels exceed processor limit");
+                }
+                // An estimated plan may sample more frames than the stream has: stop retaining and count on, so the
+                // replan on the real count decides (candidates RX-422).
+                over_budget = true;
+                return true;
             }
             retained_pixels += pixels;
             if (wanted == 0) { scan.first_frame = info; }
-            retain(decoder, frame, plan.orientation);
+            // Real presentation times need every retained frame stamped and in order; one without keeps the whole
+            // clip on the frame-rate fallback (a mixed list would place frames inconsistently).
+            const bool stamped   = pts != AV_NOPTS_VALUE && origin != AV_NOPTS_VALUE;
+            const double seconds = stamped ? static_cast<double>(pts - origin) * decoder.time_base_seconds() : 0.0;
+            if (!stamped || (!times.empty() && seconds < times.back())) { real_times = false; }
+            times.push_back(seconds);
+            retain(decoder, frame, orientation, kept);
             ++wanted;
         }
-        return wanted != plan.indices.size();
+        // An estimated count is verified against the real one: the scan continues past the last wanted frame to the end
+        // (RX-588), so an estimate below the real count is replanned too.
+        return plan.estimated || wanted != plan.indices.size();
     });
+    scan.reached_end = plan.estimated || wanted != plan.indices.size();
+    scan.hidden_frames = decoder.hidden_packets();
+    // An estimated count the stream fell short of, or a stored one that counts hidden frames, is replanned by scan_video,
+    // not judged here.
+    if (replans(plan, scan)) { return scan; }
+    if (unfit) { std::rethrow_exception(unfit); }
+    if (over_budget) {
+        throw Error(ErrorKind::BudgetExceeded, "sampled source video pixels exceed processor limit");
+    }
     if (wanted < static_cast<std::size_t>(plan.minimum_frames)) {
         throw_invalid_media("video decoder produced fewer than the minimum sampled frames");
     }
     for (std::size_t index = wanted; index < plan.indices.size(); ++index) {
-        if (plan.indices[index] < decoded) {
+        if (plan.indices[index] < scan.decoded_frames) {
             throw_invalid_media("video decoder skipped a requested internal frame");
         }
     }
     scan.sampled_frames = static_cast<int>(wanted);
+    // Cut to the frames kept, so every caller's timestamps describe the pictures actually sampled (candidates RX-81:
+    // a five-frame clip with a 3.5 s audio track kept 5 of 7 planned indices).
+    plan.indices.resize(wanted);
+    if (real_times) {
+        plan.timestamps = std::move(times);
+    } else {
+        // No usable presentation times: the frame's index over the nominal rate.
+        plan.timestamps.clear();
+        for (const int index : plan.indices) { plan.timestamps.push_back(static_cast<double>(index) / plan.fps); }
+    }
     return scan;
+}
+
+// Scans the stream for the planned frames. A frame count that was only estimated (the container stores none) is
+// replaced by the decoder's own once the stream ends short of it, and the sampling is planned again on the real count
+// (candidates RX-267: a five-frame variable-rate clip estimated at 91 frames kept one of its seven planned targets). A
+// stored count that includes hidden frames is planned again without them; what is then missing is damage.
+// `reset` discards what `retain` collected before the second pass.
+template <typename Retain, typename Reset>
+VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy, VideoPlan& plan, Retain&& retain,
+                     Reset&& reset) {
+    VideoScan scan = scan_once(bytes, policy, plan, retain);
+    if (replans(plan, scan)) {
+        if (scan.decoded_frames == 0) { throw_invalid_media("video contains no decoded frame"); }
+        plan.total_frames   = plan.estimated ? scan.decoded_frames : plan.total_frames - scan.hidden_frames;
+        plan.estimated      = false;
+        plan.hidden_removed = true;
+        plan_indices(plan);
+        reset();
+        scan = scan_once(bytes, policy, plan, retain);
+    }
+    // The stream ended before the planned frames, and fewer of them have another size: once more, for the kept ones.
+    if (plan.fit != nullptr && scan.sampled_frames != 0) {
+        const ImageInfo size = plan.fit->size(scan.sampled_frames, scan.first_frame);
+        if (size.width != scan.fitted.width || size.height != scan.fitted.height) {
+            plan.minimum_frames = scan.sampled_frames;
+            reset();
+            scan = scan_once(bytes, policy, plan, retain);
+        }
+    }
+    return scan;
+}
+
+// The duration a video reports: the container's, else the frame count over the nominal rate, and never less than the
+// presentation time of a frame the scan selected (a sparse variable-rate clip's nominal-rate estimate can fall short of
+// it; RX-921). Call after the scan, which fills the timestamps.
+double reported_duration(const VideoPlan& plan) {
+    const double stated = plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
+    return plan.timestamps.empty() ? stated : std::max(stated, plan.timestamps.back());
 }
 
 std::mutex library_log_mutex;
@@ -808,8 +1353,11 @@ void forward_library_log(void* context, int level, const char* format, std::va_l
         const int length = std::vsnprintf(buffer.data(), buffer.size(), format, measured);
         va_end(measured);
         if (length < 0) { return; }
+        // The callback's own source and level. A fragment started by an earlier callback keeps its source and the more
+        // severe level for the line it completes; the lines that follow in this callback are this callback's (RX-611).
+        const std::string current_source(library_log_source(context));
         if (pending.text.empty()) {
-            pending.source = library_log_source(context);
+            pending.source = current_source;
             pending.level  = severity_level;
         } else {
             pending.level = std::min(pending.level, severity_level);
@@ -827,10 +1375,16 @@ void forward_library_log(void* context, int level, const char* format, std::va_l
              start = end + 1, end = pending.text.find('\n', start)) {
             std::string_view message(pending.text.data() + start, end - start);
             if (message.ends_with('\r')) { message.remove_suffix(1); }
+            const bool first = start == 0;
             if (message.empty()) { continue; }
-            (*handler)(LibraryLogLine{.severity = library_log_severity(pending.level),
-                                      .source   = pending.source,
+            (*handler)(LibraryLogLine{.severity = library_log_severity(first ? pending.level : severity_level),
+                                      .source   = first ? std::string_view(pending.source) : std::string_view(current_source),
                                       .message  = message});
+        }
+        if (start != 0) {
+            // What remains began in this callback.
+            pending.source = current_source;
+            pending.level  = severity_level;
         }
         pending.text.erase(0, start);
     } catch (...) {
@@ -853,21 +1407,26 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
     refuse_unsupported_animated_webp(bytes);
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
     if (is_png(bytes)) {
-        return png_image_info(bytes, policy.max_decoded_pixels);
+        ImageInfo result = png_image_info(bytes, policy.max_decoded_pixels, policy.checkpoint);
+        if (exif_orientation(bytes, policy.checkpoint) >= 5) { std::swap(result.width, result.height); }
+        return result;
     }
 #endif
     if (is_jpeg(bytes)) {
         ImageInfo result = inspect_jpeg(bytes, policy);
-        if (exif_orientation(bytes) >= 5) { std::swap(result.width, result.height); }
+        if (exif_orientation(bytes, policy.checkpoint) >= 5) { std::swap(result.width, result.height); }
         return result;
     }
-    Decoder decoder(bytes, policy.max_decoded_pixels);
-    const int orientation = orientation_from_rotation(rotation_of(decoder.stream()));
+    const std::vector<std::uint8_t> poster = png_poster_without_animation(bytes);
+    if (!poster.empty()) { bytes = poster; }
+    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
+    decoder.still();
+    const int orientation = still_orientation(bytes, decoder);
     ImageInfo result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
         if (index == 0) {
-            result = frame_info(frame, orientation, policy.max_decoded_pixels);
+            result = decoder.oriented_size(frame, orientation);
             return false;
         }
         return true;
@@ -878,21 +1437,65 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
     return result;
 }
 
+std::optional<ImageInfo> read_image_size(std::span<const std::uint8_t> bytes) {
+    std::uint32_t width = 0, height = 0;
+    if (is_png(bytes)) {
+        // The IHDR chunk comes first: its length and type, then the width and the height, big-endian.
+        constexpr std::size_t kSize = 16;
+        if (bytes.size() < kSize + 8 || std::memcmp(bytes.data() + 12, "IHDR", 4) != 0) { return std::nullopt; }
+        const auto be32 = [&](std::size_t at) {
+            return std::uint32_t{bytes[at]} << 24U | std::uint32_t{bytes[at + 1]} << 16U |
+                   std::uint32_t{bytes[at + 2]} << 8U | std::uint32_t{bytes[at + 3]};
+        };
+        width  = be32(kSize);
+        height = be32(kSize + 4);
+    } else if (is_jpeg(bytes)) {
+        // The first frame header (SOFn), past the segments before it by their lengths.
+        for (std::size_t position = 2; position + 1 < bytes.size() && bytes[position] == 0xff;) {
+            const std::uint8_t kind = bytes[position + 1];
+            if (kind == 0xff) { // a fill byte before the marker
+                ++position;
+                continue;
+            }
+            position += 2;
+            if (kind == 0x01 || (kind >= 0xd0 && kind <= 0xd7)) { continue; } // markers without a length
+            if (kind == 0xd9 || kind == 0xda || position + 2 > bytes.size()) { break; }
+            const std::size_t length = std::size_t{bytes[position]} << 8U | bytes[position + 1];
+            if (length < 2 || length > bytes.size() - position) { break; }
+            const bool frame = kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc;
+            if (frame) {
+                if (length < 7) { break; }
+                height = std::uint32_t{bytes[position + 3]} << 8U | bytes[position + 4];
+                width  = std::uint32_t{bytes[position + 5]} << 8U | bytes[position + 6];
+                break;
+            }
+            position += length;
+        }
+    }
+    constexpr auto kLargest = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    if (width == 0 || height == 0 || width > kLargest || height > kLargest) { return std::nullopt; }
+    if (exif_orientation(bytes) >= 5) { std::swap(width, height); }
+    return ImageInfo{.width = static_cast<int>(width), .height = static_cast<int>(height)};
+}
+
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                        double target_fps, int min_frames, int max_frames) {
+                        double target_fps, int min_frames, int max_frames, const VideoFit* fit) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
     VideoPlan plan       = make_video_plan(bytes, policy, target_fps, min_frames, max_frames);
-    const VideoScan scan = scan_video(bytes, policy, plan, [](Decoder&, const AVFrame*, int) {});
+    plan.fit             = fit;
+    const VideoScan scan = scan_video(
+        bytes, policy, plan,
+        [](Decoder&, const AVFrame* frame, int, const ImageInfo&) { Decoder::require_supported_colorspace(frame); }, [] {});
     VideoInfo out;
     out.width          = scan.first_frame.width;
     out.height         = scan.first_frame.height;
     out.total_frames   = plan.total_frames;
     out.sampled_frames = scan.sampled_frames;
     out.fps            = plan.fps;
-    out.duration =
-        plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
-    out.indices = std::move(plan.indices);
+    out.duration       = reported_duration(plan);
+    out.indices    = std::move(plan.indices);
+    out.timestamps = std::move(plan.timestamps);
     return out;
 }
 
@@ -910,21 +1513,27 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     // native path decodes png directly so those builds accept png images too.
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
     if (is_png(bytes)) {
-        return decode_png(bytes, policy.max_decoded_pixels, policy.keep_alpha);
+        return apply_orientation(decode_png(bytes, policy.max_decoded_pixels, policy.keep_alpha, policy.checkpoint),
+                                 exif_orientation(bytes, policy.checkpoint), policy.checkpoint);
     }
 #endif
     // JPEG through libjpeg with Pillow's settings, so the pixels equal the reference processors';
     // other formats through FFmpeg.
     if (is_jpeg(bytes)) {
-        return apply_orientation(decode_jpeg(bytes, policy), exif_orientation(bytes));
+        return apply_orientation(decode_jpeg(bytes, policy), exif_orientation(bytes, policy.checkpoint), policy.checkpoint);
     }
-    Decoder decoder(bytes, policy.max_decoded_pixels);
-    const int orientation = orientation_from_rotation(rotation_of(decoder.stream()));
+    const std::vector<std::uint8_t> poster = png_poster_without_animation(bytes);
+    if (!poster.empty()) { bytes = poster; }
+    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
+    decoder.still();
+    const int orientation = still_orientation(bytes, decoder);
     Image result;
+    const auto gif_transparent = gif_transparent_colour(bytes);
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
         if (index == 0) {
-            result = decoder.rgb(frame, orientation, false, policy.keep_alpha);
+            result = decoder.rgb(frame, orientation, false, policy.keep_alpha, policy.checkpoint,
+                                 gif_transparent ? &*gif_transparent : nullptr);
             return false;
         }
         return true;
@@ -933,29 +1542,53 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     return result;
 }
 
-Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames) {
+namespace {
+
+Video decode_video_with_plan(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
+                             int min_frames, int max_frames, const VideoFrameSelection* exact_selection,
+                             const VideoFit* fit) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
-    VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames);
+    VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames, exact_selection);
+    plan.fit       = fit;
     Video out;
-    out.total_frames = plan.total_frames;
-    out.fps          = plan.fps;
-    out.duration =
-        plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
     out.frames.reserve(plan.indices.size());
     const VideoScan scan = scan_video(
-        bytes, policy, plan, [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-            out.frames.push_back(decoder.rgb(frame, orientation, true));
-        });
-    out.width   = scan.first_frame.width;
-    out.height  = scan.first_frame.height;
-    out.indices = std::move(plan.indices);
+        bytes, policy, plan,
+        [&](Decoder& decoder, const AVFrame* frame, int orientation, const ImageInfo& size) {
+            Image image = decoder.rgb(frame, orientation, true, false, policy.checkpoint);
+            if (fit != nullptr) { fit->resize(image, size); }
+            out.frames.push_back(std::move(image));
+        },
+        [&] { out.frames.clear(); });
+    out.total_frames = plan.total_frames;
+    out.fps          = plan.fps;
+    out.duration     = reported_duration(plan);
+    out.width      = scan.first_frame.width;
+    out.height     = scan.first_frame.height;
+    out.indices    = std::move(plan.indices);
+    out.timestamps = std::move(plan.timestamps);
     return out;
 }
 
+} // namespace
+
+Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
+                   int min_frames, int max_frames, const VideoFit* fit) {
+    return decode_video_with_plan(bytes, policy, target_fps, min_frames, max_frames, nullptr, fit);
+}
+
+Video decode_selected_video(std::span<const std::uint8_t> bytes, const Policy& policy,
+                            const VideoFrameSelection& select, int max_frames, const VideoFit* fit) {
+    if (!select || max_frames < 1 || max_frames > policy.max_video_source_frames) {
+        throw std::invalid_argument("invalid custom video frame-selection budget");
+    }
+    return decode_video_with_plan(bytes, policy, 0.0, 1, max_frames, &select, fit);
+}
+
 std::vector<std::uint8_t> encode_raw_rgb(int width, int height, std::span<const std::uint8_t> rgb) {
-    if (width <= 0 || height <= 0 ||
+    if (width <= 0 || height <= 0 || static_cast<std::uint32_t>(width) > kRawRgbMaxSide ||
+        static_cast<std::uint32_t>(height) > kRawRgbMaxSide ||
         rgb.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U) {
         throw std::invalid_argument("raw RGB pixels do not match their dimensions");
     }

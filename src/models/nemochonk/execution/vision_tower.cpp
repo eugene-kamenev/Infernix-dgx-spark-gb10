@@ -28,6 +28,16 @@ void run_linear(const Tensor& x, const LinearParameters& p, Tensor& out, Workspa
 
 } // namespace
 
+std::size_t vision_step_blocks(std::int32_t num_patches) noexcept {
+    // Match upstream Mistral 5 Nano step scaling: 1 block at max 110x110 (12,100 patches),
+    // proportionally more blocks for smaller images so each step bounds active decode latency.
+    constexpr double kH    = 1024.0;
+    const auto work        = [&](double p) { return p * (p + 6.5 * kH); };
+    const double patches   = static_cast<double>(std::max<std::int32_t>(num_patches, 1));
+    const double blocks    = std::max(1.0, work(4.0 * 55.0 * 55.0) / work(patches));
+    return static_cast<std::size_t>(std::min(blocks, 30.0));
+}
+
 std::uint64_t vision_workspace_bytes(const Config& config, std::int32_t max_patches) {
     if (!config.vision.has_value() || max_patches <= 0) { return 0; }
     const VisionConfig& v    = *config.vision;
@@ -50,11 +60,15 @@ std::uint64_t vision_workspace_bytes(const Config& config, std::int32_t max_patc
     return base + std::max({patch_pk, attn_pk, ffn_pk, proj_pk}) + linear_ws;
 }
 
-void encode_vision_image(const Parameters& params, const Config& config,
-                         const VisionImageInput& image, Tensor& out, WorkspaceArena& arena,
-                         cudaStream_t stream) {
+bool encode_vision_image_step(const Parameters& params, const Config& config,
+                              const VisionImageInput& image, Tensor& out, WorkspaceArena& arena,
+                              VisionStepProgress& progress, std::size_t max_layers,
+                              cudaStream_t stream) {
     if (!params.vision.has_value() || !config.vision.has_value()) {
         throw std::logic_error("nemochonk vision: vision parameters are not loaded");
+    }
+    if (max_layers == 0) {
+        throw std::invalid_argument("nemochonk vision: max_layers must be positive");
     }
     const VisionConfig& vc     = *config.vision;
     const VisionParameters& vp = *params.vision;
@@ -83,25 +97,36 @@ void encode_vision_image(const Parameters& params, const Config& config,
         throw std::invalid_argument("nemochonk vision: invalid output embedding tensor");
     }
 
+    const std::size_t total_layers = vp.layers.size();
+    const std::size_t first        = progress.layers_done;
+    const std::size_t end          = std::min(total_layers, first + max_layers);
+
     auto scope = arena.scope();
     Tensor x   = arena.alloc(DType::BF16, {hv, np});
     Tensor h   = arena.alloc(DType::BF16, {hv, np});
 
-    // 1. Patch convolution (zero-copy 2D [hv, C*p*p] linear) + pre-norm (RMSNorm, eps=1e-5).
-    {
-        auto pscope        = arena.scope();
-        Tensor patches_dev = arena.alloc(DType::BF16, {patch_feat, np});
-        CUDA_CHECK(cudaMemcpyAsync(patches_dev.data, image.patches.data(), patches_dev.bytes(),
+    // 1. Patch convolution + pre-norm on step 0, or restore saved hidden state on subsequent steps.
+    if (first == 0) {
+        {
+            auto pscope        = arena.scope();
+            Tensor patches_dev = arena.alloc(DType::BF16, {patch_feat, np});
+            CUDA_CHECK(cudaMemcpyAsync(patches_dev.data, image.patches.data(), patches_dev.bytes(),
+                                       cudaMemcpyHostToDevice, stream));
+            run_linear(patches_dev, vp.patch_conv, h, arena, stream);
+        }
+        ops::rmsnorm(h, vp.ln_pre, 1.0e-5F, false, x, stream);
+    } else {
+        if (!progress.saved_x || progress.saved_x->size() != x.bytes()) {
+            throw std::logic_error("nemochonk vision: missing saved hidden state for step");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(x.data, progress.saved_x->data(), x.bytes(),
                                    cudaMemcpyHostToDevice, stream));
-        run_linear(patches_dev, vp.patch_conv, h, arena, stream);
     }
-    ops::rmsnorm(h, vp.ln_pre, 1.0e-5F, false, x, stream);
 
-    // 2. 30x Pixtral Transformer layers (pre-RMSNorm, 2D complex-interleaved RoPE, full
-    //    bidirectional BF16 flash attention, SwiGLU MLP).
+    // 2. Pixtral Transformer layers [first, end).
     const float attn_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
     const ops::AttentionHeadGeometry geom{head_dim, heads, heads};
-    for (std::size_t li = 0; li < vp.layers.size(); ++li) {
+    for (std::size_t li = first; li < end; ++li) {
         const VisionLayerParameters& l = vp.layers[li];
         // Self-attention branch
         {
@@ -144,6 +169,16 @@ void encode_vision_image(const Parameters& params, const Config& config,
         }
     }
 
+    progress.layers_done = end;
+    if (end < total_layers) {
+        if (!progress.saved_x || progress.saved_x->size() != x.bytes()) {
+            progress.saved_x.emplace(x.bytes());
+        }
+        CUDA_CHECK(cudaMemcpyAsync(progress.saved_x->data(), x.data, x.bytes(),
+                                   cudaMemcpyDeviceToHost, stream));
+        return false;
+    }
+
     // 3. Multimodal projector: pre_mm_projector_norm -> channel-outer 2x2 F.unfold ->
     //    patch_merger -> adapter_in -> GELU -> adapter_out.
     {
@@ -163,6 +198,19 @@ void encode_vision_image(const Parameters& params, const Config& config,
                   stream);
         run_linear(a_mid, vp.adapter_out, out, arena, stream);
     }
+    progress = {};
+    return true;
+}
+
+void encode_vision_image(const Parameters& params, const Config& config,
+                         const VisionImageInput& image, Tensor& out, WorkspaceArena& arena,
+                         cudaStream_t stream) {
+    if (!params.vision.has_value()) {
+        throw std::logic_error("nemochonk vision: vision parameters are not loaded");
+    }
+    VisionStepProgress whole;
+    (void)encode_vision_image_step(params, config, image, out, arena, whole,
+                                   std::max<std::size_t>(1U, params.vision->layers.size()), stream);
 }
 
 } // namespace infernix::models::nemochonk::execution

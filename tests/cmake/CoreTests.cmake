@@ -92,6 +92,14 @@ infernix_add_test(infernix_copy_batch_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_copy_batch.cpp"
   LIBRARIES infernix_core)
 
+infernix_add_test(infernix_host_rows_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_host_rows.cpp"
+  LIBRARIES infernix_model_runtime)
+
+infernix_add_test(infernix_encoded_runs_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_encoded_runs.cpp"
+  LIBRARIES infernix_model_runtime)
+
 infernix_add_test(infernix_block_copy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_block_copy.cpp"
   LIBRARIES infernix_core)

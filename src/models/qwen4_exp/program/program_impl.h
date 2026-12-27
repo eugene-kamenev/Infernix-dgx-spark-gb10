@@ -1543,6 +1543,17 @@ public:
         for (auto& event : overlap_.shared_events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
         experts.shared_stream = overlap_.shared_stream;
         experts.shared_events = overlap_.shared_events;
+        // Concurrent L2 prefetch helps wide-L2 discrete GPUs (> 32 MiB L2) when memory idles during
+        // MoE, but regresses GB10 (24 MiB L2, saturated LPDDR5X UMA: -32.8% plain / -9.6% DFlash2).
+        // Default on only when L2 > 32 MiB; INFERNIX_QWEN4_WEIGHTS_AHEAD=0/1 overrides.
+        const char* ahead_env = std::getenv("INFERNIX_QWEN4_WEIGHTS_AHEAD");
+        const bool default_ahead = ops::default_l2_prefetch_blocks() > 1;
+        const bool want_ahead = options_.device_experts && !c_.lossless &&
+                                (ahead_env != nullptr ? std::string_view(ahead_env) != "0" : default_ahead);
+        if (want_ahead) {
+            weights_ahead_        = std::make_unique<WeightsAhead>();
+            experts.weights_ahead = weights_ahead_.get();
+        }
         // The branch a graphed DFlash2 commit runs its fold, tails and PLE commit on, beside the
         // drafter's context (commit_body; device-resident experts only).
         if (options_.device_experts) {
@@ -9505,6 +9516,7 @@ private:
         std::array<cudaEvent_t, 4> dspine2_events{};
     };
     OverlapResources overlap_;
+    std::unique_ptr<WeightsAhead> weights_ahead_;
     std::unique_ptr<execution::Forward> forward_;
     std::array<DecodeGraph, kMaximumConcurrency> graphs_;
     std::vector<DecodeGraph> mtp_draft_graphs_; // (batch - 1) * mtp_k_ + steps - 1

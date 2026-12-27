@@ -490,9 +490,11 @@ public:
     [[nodiscard]] std::optional<std::uint32_t>
     acquire_device_slot(double claim = std::numeric_limits<double>::infinity());
     // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path
-    // is at `base_frontier` and which alone keeps the blocks between them (§9.3).
+    // is at `base_frontier` and whose blocks past it not kept by another retained snapshot (`path`,
+    // root first) are its own (§9.3).
     [[nodiscard]] double estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail) const noexcept;
+                                           bool tail,
+                                           std::span<const NodeRef> path = {}) const noexcept;
     void release_device_slot(std::uint32_t slot);
     // Publishes a snapshot whose image is in staging slot `device_slot`. frontier must equal
     // 64 * (anchor depth + 1) + tail.size() (tail.size() for the root anchor). A tail requires
@@ -1018,6 +1020,8 @@ private:
     void set_device(Node& node, CopyState state) noexcept;
     void set_slot(std::uint32_t slot, SlotState state) noexcept;
     void update_priority(std::uint32_t snapshot);
+    [[nodiscard]] double new_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail,
+                                      std::uint32_t deepest) const noexcept;
 
     PrefixIndexConfig config_;
     PrefixIndexBackend* backend_ = nullptr;
