@@ -462,7 +462,7 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
             }
             const PinnedVisionResult& ready = preencoded_[active->prepared_item_index];
             const std::size_t output_bytes  = output.bytes();
-            if ((ready.buffer == nullptr && ready.device_buffer == nullptr) || ready.bytes != output_bytes) {
+            if ((!ready.host_rows && ready.device_buffer == nullptr) || ready.bytes != output_bytes) {
                 throw std::logic_error("preencoded vision embeddings do not match the item");
             }
             handoff_.owner_ = nullptr;
@@ -470,10 +470,14 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
             if (ready.device_buffer != nullptr) {
                 CUDA_CHECK(cudaMemcpyAsync(output.data, ready.device_buffer->p, ready.bytes,
                                            cudaMemcpyDeviceToDevice, device_.stream));
-            } else {
+            } else if (ready.host_rows->page_locked()) {
                 // Pinned and read by the SMs, so another request's image never waits on the copy engine
                 // behind expert transfers (W7).
-                upload_pinned(output.data, ready.buffer->data(), ready.bytes, device_.stream);
+                upload_pinned(output.data, ready.host_rows->data(), ready.bytes, device_.stream);
+            } else {
+                // Pageable memory fallback when page-locking was refused (IC-D342).
+                CUDA_CHECK(cudaMemcpyAsync(output.data, ready.host_rows->data(), ready.bytes,
+                                           cudaMemcpyHostToDevice, device_.stream));
             }
         } else {
             const auto& payload = prompt_.media_payloads[active->prepared_item_index];
