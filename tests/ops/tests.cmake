@@ -634,6 +634,10 @@ infernix_add_family_op_test(infernix_latent_attention_test FAMILY attention
 infernix_add_family_op_test(infernix_latent_attention_golden_test FAMILY attention
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_attention.cpp"
   LIBRARIES infernix_ops infernix::json)
+# DFly2.1's drafted block: group lists, fusion, the gated sum, one slot's logits and confidence.
+infernix_add_family_op_test(infernix_drafted_block_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_drafted_block.cpp"
+  LIBRARIES infernix_ops)
 infernix_add_family_op_test(infernix_latent_experts_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_experts.cpp"
   LIBRARIES infernix_ops)
