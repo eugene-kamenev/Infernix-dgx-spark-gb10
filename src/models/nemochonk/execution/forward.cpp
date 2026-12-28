@@ -1573,10 +1573,12 @@ void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32
         reallocated = true;
     }
     const std::int32_t total_toks  = std::max<std::int32_t>(lanes * tokens_per_lane, 1);
-    const std::int32_t need_scores = capacity * total_toks;
+    const std::size_t need_scores =
+        static_cast<std::size_t>(std::max<std::int32_t>(capacity, 1)) *
+        static_cast<std::size_t>(total_toks);
     if (d_scores == nullptr || scores_cap < need_scores) {
         if (d_scores != nullptr) { cudaFree(d_scores); d_scores = nullptr; }
-        if (cudaMalloc(&d_scores, static_cast<std::size_t>(need_scores) * sizeof(float)) != cudaSuccess) {
+        if (cudaMalloc(&d_scores, need_scores * sizeof(float)) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: d_scores alloc failed");
         }
         scores_cap  = need_scores;
@@ -1608,10 +1610,12 @@ void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t cap
                               std::int32_t lanes) {
     if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(16ULL << 20); }
     if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(4ULL << 20); }
-    const std::int32_t need_scores = capacity * std::max<std::int32_t>(lanes, 1);
+    const std::size_t need_scores =
+        static_cast<std::size_t>(std::max<std::int32_t>(capacity, 1)) *
+        static_cast<std::size_t>(std::max<std::int32_t>(lanes, 1));
     if (g.d_scores == nullptr || g.scores_cap < need_scores) {
         if (g.d_scores != nullptr) { cudaFree(g.d_scores); g.d_scores = nullptr; }
-        if (cudaMalloc(&g.d_scores, static_cast<std::size_t>(need_scores) * sizeof(float)) != cudaSuccess) {
+        if (cudaMalloc(&g.d_scores, need_scores * sizeof(float)) != cudaSuccess) {
             throw std::runtime_error("nemochonk mtp graph: d_scores alloc failed");
         }
         g.scores_cap = need_scores;
@@ -1704,7 +1708,11 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
                          : ((max_n <= 49152) ? 49152
                             : ((max_n <= 65536) ? 65536
                                : ((max_n <= 98304) ? 98304
-                                  : ((max_n <= 131072) ? 131072 : 262144))));
+                                  : ((max_n <= 131072) ? 131072
+                                     : ((max_n <= 262144) ? 262144
+                                        : static_cast<std::int32_t>(
+                                              ((static_cast<std::int64_t>(max_n) + 65535) / 65536) *
+                                              65536))))));
 
     // Mode 2: Hierarchical QsaHier64_16
     if (!has_tree_masks && fast.qsa_hier64_16 && tokens_per_lane <= 8 && top_k > 16 &&

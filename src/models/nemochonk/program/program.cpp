@@ -24,6 +24,7 @@
 #include "models/nemochonk/execution/forward.h"
 #include "models/nemochonk/execution/lossless.h"
 #include "models/nemochonk/execution/vision_tower.h"
+#include "models/nemochonk/program/dry_prefix.h"
 #include "models/nemochonk/program/vmm_kv_pool.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "runtime/contract/sampling.h"
@@ -1696,6 +1697,7 @@ public:
         std::uint64_t epoch = 0;
         std::vector<TokenId> prompt;
         std::vector<TokenId> history_tokens;
+        std::vector<TokenId> dry_prompt_prefix;
         std::vector<PreparedVisionImage> images;
         std::vector<ImageTag> image_tags;
         std::vector<std::uint32_t> tap_frontiers;
@@ -2109,19 +2111,40 @@ public:
         bool nonempty             = false;
     };
 
-    // Single-column DRY list for the lane's committed output history, or empty when DRY is
-    // inactive or finds no repeated n-gram continuation (avoiding H2D transfer and compact guards).
+    void build_dry_seq(const Lane& lane, std::size_t hist_size) {
+        const std::size_t begin   = std::min(lane.prompt.size(), hist_size);
+        const std::size_t out_len = hist_size - begin;
+        const std::int32_t last_n = lane.options->sampling.dry_penalty_last_n;
+        dry_seq_.clear();
+        if (!lane.dry_prompt_prefix.empty()) {
+            std::size_t keep = lane.dry_prompt_prefix.size();
+            if (last_n > 0) {
+                const std::size_t cap = static_cast<std::size_t>(last_n);
+                keep                  = out_len < cap ? std::min(keep, cap - out_len) : 0U;
+            }
+            if (keep > 0U) {
+                const std::size_t off = lane.dry_prompt_prefix.size() - keep;
+                dry_seq_.insert(dry_seq_.end(),
+                                lane.dry_prompt_prefix.begin() + static_cast<std::ptrdiff_t>(off),
+                                lane.dry_prompt_prefix.end());
+            }
+        }
+        dry_seq_.insert(dry_seq_.end(), lane.history_tokens.data() + begin,
+                        lane.history_tokens.data() + hist_size);
+    }
+
+    // Single-column DRY list for the lane's recent assistant history + committed output, or empty
+    // when DRY is inactive or finds no repeated n-gram continuation (avoiding H2D transfer and
+    // compact guards).
     DrySpec lane_dry_list(std::uint32_t lane_index) {
         const Lane& lane = lanes[lane_index];
         if (!lane.options || !runtime::dry_active(lane.options->sampling)) { return {}; }
         const std::size_t hist_size = lane.history_tokens.size();
         if (!dry_memo_valid_[lane_index] || dry_memo_epoch_[lane_index] != lane.epoch ||
             dry_memo_size_[lane_index] != hist_size) {
-            const std::size_t begin = std::min(lane.prompt.size(), hist_size);
-            const std::span<const TokenId> output(lane.history_tokens.data() + begin,
-                                                  hist_size - begin);
+            build_dry_seq(lane, hist_size);
             const auto& s = lane.options->sampling;
-            runtime::dry_penalties(output, s.dry_penalty_last_n, s.dry_allowed_length, s.dry_base,
+            runtime::dry_penalties(dry_seq_, s.dry_penalty_last_n, s.dry_allowed_length, s.dry_base,
                                    s.dry_multiplier, dry_breakers_, dry_scratch_, dry_out_);
             const std::size_t count = dry_out_.size();
             if (1U + 2U * count > dry_stride) {
@@ -2160,8 +2183,7 @@ public:
         if (!lane.options || !runtime::dry_active(lane.options->sampling)) { return {}; }
         if (drafts.empty()) { return lane_dry_list(lane_index); }
         const std::size_t hist_size = lane.history_tokens.size();
-        const std::size_t begin     = std::min(lane.prompt.size(), hist_size);
-        dry_seq_.assign(lane.history_tokens.data() + begin, lane.history_tokens.data() + hist_size);
+        build_dry_seq(lane, hist_size);
 
         const auto& s          = lane.options->sampling;
         const std::size_t cols = 1U + drafts.size();
@@ -2927,6 +2949,12 @@ public:
         lane.tap_frontiers = b.tap_frontiers;
         lane.options = b.options;
         lane.seed = b.options.sampling.seed;
+        if (runtime::dry_active(b.options.sampling)) {
+            const std::int32_t last_n = b.options.sampling.dry_penalty_last_n;
+            const std::size_t cap =
+                last_n > 0 ? static_cast<std::size_t>(last_n) : static_cast<std::size_t>(2048U);
+            lane.dry_prompt_prefix = extract_assistant_dry_prefix(lane.prompt, options.controls, cap);
+        }
         lane.reused_tokens = source.reused_tokens;
         lane.reuse_path    = source.reuse_path;
         bool restored = false;
@@ -6269,9 +6297,9 @@ public:
         const std::uint32_t K_cap      = std::min({ngram_draft_tokens, max_fit, budget_fit});
         if (K_cap == 0U || lane.history_tokens.empty()) { return false; }
 
-        // If DRY is actively penalizing a repeated output continuation at step 0, do not let
+        // If DRY is actively penalizing a repeated continuation at step 0, do not let
         // SuffixAutomaton copy-drafting attempt to accelerate the exact loop DRY is breaking.
-        // Prompt-only copies (paths, code, tool outputs) leave output-only DRY empty and stay fast.
+        // Prompt-only copies from system/user/tool outputs leave assistant/output DRY empty and stay fast.
         const bool row_dry = runtime::dry_active(lane.options->sampling);
         if (row_dry && lane_dry_list(idx).nonempty) { return false; }
 

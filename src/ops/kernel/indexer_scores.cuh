@@ -1076,8 +1076,9 @@ __global__ void __launch_bounds__(256, 4)
     const std::int32_t tok_base = static_cast<std::int32_t>(blockIdx.x) * 64;
     const std::int32_t b        = static_cast<std::int32_t>(blockIdx.z);
     if (b >= lanes) return;
-    const std::int32_t n = kUseCoarse ? d_desc->n_coarse[b] : d_desc->n[b];
-    if (tok_base >= n) return;
+    const std::int32_t n     = kUseCoarse ? d_desc->n_coarse[b] : d_desc->n[b];
+    const std::int32_t limit = min(n, out_stride);
+    if (tok_base >= limit) return;
     const void* k_raw     = kUseCoarse ? d_desc->ik_coarse_ptr[b] : d_desc->ik_ptr[b];
     const float* k_scales = kUseCoarse ? nullptr : d_desc->iks_ptr[b];
 
@@ -1089,7 +1090,7 @@ __global__ void __launch_bounds__(256, 4)
     const std::int32_t tid        = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t warp       = tid >> 5;
     const std::int32_t lane       = tid & 31;
-    const std::int32_t tile_valid = min(64, n - tok_base);
+    const std::int32_t tile_valid = min(64, limit - tok_base);
 
     if (warp < 4) {
         uint4* q_dst = reinterpret_cast<uint4*>(&s_q[warp * 136]);
@@ -1401,8 +1402,9 @@ __global__ void __launch_bounds__(256, 4)
     const std::int32_t t_base   = static_cast<std::int32_t>(blockIdx.y) * 4;
     const std::int32_t b        = static_cast<std::int32_t>(blockIdx.z);
     if (b >= lanes || t_base >= tokens_per_lane) return;
-    const std::int32_t n = d_desc->n[b];
-    if (tok_base >= n) return;
+    const std::int32_t n     = d_desc->n[b];
+    const std::int32_t limit = min(n, out_stride);
+    if (tok_base >= limit) return;
     const void* k_raw     = d_desc->ik_ptr[b];
     const float* k_scales = d_desc->iks_ptr[b];
 
@@ -1414,7 +1416,7 @@ __global__ void __launch_bounds__(256, 4)
     const std::int32_t tid        = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t warp       = tid >> 5;
     const std::int32_t lane       = tid & 31;
-    const std::int32_t tile_valid = min(64, n - tok_base);
+    const std::int32_t tile_valid = min(64, limit - tok_base);
     const std::int32_t col_base   = b * tokens_per_lane;
 
 #pragma unroll
@@ -1561,7 +1563,7 @@ static __global__ void __launch_bounds__(32)
     if (tree_masks != nullptr && c < tokens_per_lane) {
         const std::int32_t n   = d_desc->n[b];
         const std::int32_t pos = start_pos + c;
-        if (pos >= 0 && pos < n) {
+        if (pos >= 0 && pos < n && pos < out_stride) {
             const std::uint32_t mask = static_cast<std::uint32_t>(tree_masks[col_idx]);
             if (((mask >> c) & 1U) == 0U) {
                 scores[static_cast<std::int64_t>(col_idx) * out_stride + pos] =

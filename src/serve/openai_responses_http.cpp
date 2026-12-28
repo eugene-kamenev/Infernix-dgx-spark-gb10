@@ -85,7 +85,7 @@ void run_openai_response(GenerationBackend& service, const OpenAIResponsesCreate
                          ResponseRounds& state, PreparedRequest& prepared, const StreamSink* sink,
                          const std::function<bool()>& is_cancelled,
                          const ContinuationPreparer& prepare_next, const RoundWriter& on_round,
-                         const HostedSearchId& hosted_search_id) {
+                         const HostedSearchId& hosted_search_id, bool omit_looped_reasoning) {
     const bool hosted = request.prompt.tool_search && request.prompt.tool_search->server;
     const std::string search_name(kToolSearchFunctionName);
     for (;;) {
@@ -123,7 +123,7 @@ void run_openai_response(GenerationBackend& service, const OpenAIResponsesCreate
         std::optional<PreparedRequest> next;
         if (continues) {
             GenerationRequest extended = state.continuation;
-            append_server_round(extended, round, std::span(&search_name, 1));
+            append_server_round(extended, round, std::span(&search_name, 1), omit_looped_reasoning);
             if (extended.max_tokens <= 0) {
                 continues = false;
                 finish    = infernix::FinishReason::OutputLimit;
@@ -214,33 +214,52 @@ struct RememberedReasoning {
     std::string reasoning;
 };
 
-std::vector<RememberedReasoning>
-extract_output_reasoning(std::span<const ChatTurn> output_history,
-                         std::span<const OpenAIResponsesRound> rounds) {
-    std::vector<RememberedReasoning> entries;
+struct ExtractedOutputReasoning {
+    std::vector<RememberedReasoning> clean;
+    std::vector<std::vector<std::string>> looped_call_ids;
+};
+
+ExtractedOutputReasoning
+extract_output_reasoning(std::vector<ChatTurn>& output_history,
+                         std::span<const OpenAIResponsesRound> rounds,
+                         bool strip_looped_history) {
+    ExtractedOutputReasoning out;
     std::size_t round_index = 0;
-    for (const ChatTurn& turn : output_history) {
+    for (ChatTurn& turn : output_history) {
         if (turn.role != ChatRole::Assistant) { continue; }
         const bool loop_detected = round_index < rounds.size() &&
                                    rounds[round_index].outcome != nullptr &&
                                    rounds[round_index].outcome->thinking.loop_detected;
         ++round_index;
-        if (loop_detected || turn.tool_calls.empty() || turn.reasoning_content.empty()) {
+        if (loop_detected) {
+            if (!turn.tool_calls.empty()) {
+                std::vector<std::string> ids;
+                ids.reserve(turn.tool_calls.size());
+                for (const ToolCall& call : turn.tool_calls) { ids.push_back(call.id); }
+                out.looped_call_ids.push_back(std::move(ids));
+            }
+            if (strip_looped_history) { turn.reasoning_content.clear(); }
             continue;
         }
+        if (turn.tool_calls.empty() || turn.reasoning_content.empty()) { continue; }
         RememberedReasoning entry;
         entry.call_ids.reserve(turn.tool_calls.size());
         for (const ToolCall& call : turn.tool_calls) { entry.call_ids.push_back(call.id); }
         entry.reasoning = turn.reasoning_content;
-        entries.push_back(std::move(entry));
+        out.clean.push_back(std::move(entry));
     }
-    return entries;
+    return out;
 }
 
-void remember_output_reasoning(ReasoningStore& store,
-                               std::span<const RememberedReasoning> entries) {
-    for (const RememberedReasoning& entry : entries) {
-        store.remember(entry.call_ids, entry.reasoning);
+void remember_output_reasoning(ReasoningStore& store, const ExtractedOutputReasoning& extracted,
+                               bool remember_clean, bool mark_looped) {
+    if (mark_looped) {
+        for (const auto& ids : extracted.looped_call_ids) { store.mark_looped(ids); }
+    }
+    if (remember_clean) {
+        for (const RememberedReasoning& entry : extracted.clean) {
+            store.remember(entry.call_ids, entry.reasoning);
+        }
     }
 }
 
@@ -428,19 +447,44 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         return;
     }
     // Tool-call turns sent back without their reasoning: counted, and with --restore-tool-reasoning
-    // given the reasoning this server generated for them.
-    const ReasoningRestore reasoning =
+    // given the reasoning this server generated for them. When the reasoning-loop guard is active,
+    // also strip any client-echoed reasoning_content that previously looped or clones an earlier turn.
+    std::vector<std::size_t> restored_indices;
+    ReasoningRestore reasoning =
         options_.restore_tool_reasoning
-            ? reasoning_store_.restore(resolved.generation.messages)
+            ? reasoning_store_.restore(resolved.generation.messages, &restored_indices)
             : ReasoningRestore{.missing = count_missing_reasoning(resolved.generation.messages)};
-    metrics_.reasoning(reasoning.missing, reasoning.restored);
-    if (options_.restore_tool_reasoning && request.store) {
-        (void)reasoning_store_.restore(request.prompt.input_turns);
-    }
-    const auto remember_reasoning = [this](std::span<const RememberedReasoning> entries) {
-        if (options_.restore_tool_reasoning) {
-            remember_output_reasoning(reasoning_store_, entries);
+    const bool scrub_loops = options_.reasoning_loop != infernix::ReasoningLoopAction::Off;
+    if (scrub_loops) {
+        (void)reasoning_store_.strip_looped(resolved.generation.messages);
+        (void)strip_looped_reasoning(resolved.generation.messages);
+        for (const std::size_t idx : restored_indices) {
+            if (resolved.generation.messages[idx].reasoning_content.empty() && reasoning.restored > 0) {
+                --reasoning.restored;
+            }
         }
+    }
+    metrics_.reasoning(reasoning.missing, reasoning.restored);
+    if (request.store) {
+        if (options_.restore_tool_reasoning) {
+            (void)reasoning_store_.restore(request.prompt.input_turns);
+        }
+        if (scrub_loops) {
+            std::vector<ChatTurn> prior_context;
+            if (request.prompt.previous_response_id) {
+                prior_context = flatten_openai_response_context(resolved.parent);
+                if (options_.restore_tool_reasoning) {
+                    (void)reasoning_store_.restore(prior_context);
+                }
+                (void)reasoning_store_.strip_looped(prior_context);
+            }
+            (void)reasoning_store_.strip_looped(request.prompt.input_turns);
+            (void)strip_looped_reasoning(request.prompt.input_turns, prior_context);
+        }
+    }
+    const auto remember_reasoning = [this, scrub_loops](const ExtractedOutputReasoning& extracted) {
+        remember_output_reasoning(reasoning_store_, extracted, options_.restore_tool_reasoning,
+                                  scrub_loops);
     };
 
     const std::uint64_t req_id = ++request_seq_;
@@ -512,7 +556,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         try {
             run_openai_response(*service_, request, rounds, prepared, nullptr, cancelled,
                                 continuation_preparer(cancelled), {},
-                                [](std::size_t) { return new_openai_response_item_id("tsc"); });
+                                [](std::size_t) { return new_openai_response_item_id("tsc"); },
+                                scrub_loops);
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
             lifecycle->failure(make_generation_request_failure(error));
@@ -546,10 +591,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             return;
         }
 
-        const std::vector<RememberedReasoning> remembered =
-            options_.restore_tool_reasoning
-                ? extract_output_reasoning(response->output_history, all_rounds)
-                : std::vector<RememberedReasoning>{};
+        const ExtractedOutputReasoning remembered =
+            (options_.restore_tool_reasoning || scrub_loops)
+                ? extract_output_reasoning(response->output_history, all_rounds, scrub_loops)
+                : ExtractedOutputReasoning{};
         PendingResponseStorage storage;
         storage.input_turns      = std::move(request.prompt.input_turns);
         storage.input_items      = std::move(request.prompt.input_items);
@@ -675,7 +720,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                             render_and_write(transport,
                                              [&] { return stream->encoder->round(round); });
                         },
-                        [&](std::size_t index) { return stream->encoder->hosted_search_id(index); });
+                        [&](std::size_t index) { return stream->encoder->hosted_search_id(index); },
+                        options_.reasoning_loop != infernix::ReasoningLoopAction::Off);
                 } catch (const ClientDisconnected&) {
                     lifecycle->failure(
                         make_client_disconnected_failure(RequestFailurePhase::Transport));
@@ -721,10 +767,13 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     return send_failed(error);
                 }
 
-                const std::vector<RememberedReasoning> remembered =
-                    options_.restore_tool_reasoning
-                        ? extract_output_reasoning(finished->response.output_history, all_rounds)
-                        : std::vector<RememberedReasoning>{};
+                const ExtractedOutputReasoning remembered =
+                    (options_.restore_tool_reasoning ||
+                     options_.reasoning_loop != infernix::ReasoningLoopAction::Off)
+                        ? extract_output_reasoning(
+                              finished->response.output_history, all_rounds,
+                              options_.reasoning_loop != infernix::ReasoningLoopAction::Off)
+                        : ExtractedOutputReasoning{};
                 try {
                     commit_stored_response(openai_responses_store_, std::move(stream->storage), id,
                                            finished->response.body,
@@ -794,6 +843,10 @@ void HttpServer::handle_response_input_tokens(const httplib::Request& req, httpl
             resolve_openai_responses_prompt(request, openai_responses_store_);
         if (options_.restore_tool_reasoning) {
             (void)reasoning_store_.restore(resolved.generation.messages);
+        }
+        if (options_.reasoning_loop != infernix::ReasoningLoopAction::Off) {
+            (void)reasoning_store_.strip_looped(resolved.generation.messages);
+            (void)strip_looped_reasoning(resolved.generation.messages);
         }
         const int tokens = service_->count_prompt_tokens(
             resolved.generation, [&req] { return client_disconnected(req); });

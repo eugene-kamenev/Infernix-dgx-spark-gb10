@@ -1,5 +1,5 @@
 # NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 fast GB10 serving recipe (DFlash2 companion drafter):
-# 8 lanes at 262,144 max context sharing one dynamic 2,097,152-token VMM KV pool (main FP8 DSA +
+# 8 lanes at 524,288 max context sharing one dynamic 2,097,152-token VMM KV pool (main FP8 DSA +
 # DFlash2 full-attention layer 4; prefix cache bounded separately by INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB,
 # default 8192 MiB), 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
 # Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
@@ -26,7 +26,7 @@ min-p = 0.005
 # Keep DRY off on the DFlash2 fastest recipe so Tree-DFlash2 and zero-sync proposal stay active;
 # `reasoning-loop = "conclude"` guards against runaway thinking loops.
 dry-multiplier = 0
-max-context = 262144
+max-context = 524288
 max-concurrency = 8
 max-pending-requests = 7
 pending-timeout-ms = 60000

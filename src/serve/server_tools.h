@@ -40,8 +40,11 @@ struct ServerToolRound {
 // Extends `request` with `round` — the assistant turn (reasoning, text and calls) followed by the
 // result turns — so the next generation continues after them. The round's output tokens leave the
 // response's budget, and a tool choice that forced a call was satisfied by it: the continuation's
-// choice becomes automatic, and a selection that named only server tools is lifted.
+// choice becomes automatic, and a selection that named only server tools is lifted. When
+// `omit_looped_reasoning` is true and the round's thinking hit a loop, its reasoning is omitted
+// from the continuation prompt so the next round does not replay a looped trace.
 void append_server_round(GenerationRequest& request, const ServerToolRound& round,
-                         std::span<const std::string> server_tool_names);
+                         std::span<const std::string> server_tool_names,
+                         bool omit_looped_reasoning = false);
 
 } // namespace infernix::serve

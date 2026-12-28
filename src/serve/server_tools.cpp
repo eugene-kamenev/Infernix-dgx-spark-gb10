@@ -50,8 +50,10 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
 }
 
 void append_server_round(GenerationRequest& request, const ServerToolRound& round,
-                         std::span<const std::string> server_tool_names) {
+                         std::span<const std::string> server_tool_names,
+                         bool omit_looped_reasoning) {
     const GenerationOutcome& outcome = round.outcome;
+    const bool drop_reasoning        = omit_looped_reasoning && outcome.thinking.loop_detected;
     ContentPart text;
     text.kind     = ContentKind::Text;
     text.type_raw = "text";
@@ -63,14 +65,18 @@ void append_server_round(GenerationRequest& request, const ServerToolRound& roun
                            request.messages.back().role == ChatRole::Assistant;
     if (continued) {
         ChatTurn& assistant = request.messages.back();
-        assistant.reasoning_content += outcome.reasoning;
+        if (drop_reasoning) {
+            assistant.reasoning_content.clear();
+        } else {
+            assistant.reasoning_content += outcome.reasoning;
+        }
         if (!text.text.empty()) { assistant.content.push_back(std::move(text)); }
         assistant.tool_calls.insert(assistant.tool_calls.end(), round.calls.begin(),
                                     round.calls.end());
     } else {
         ChatTurn assistant;
-        assistant.role              = ChatRole::Assistant;
-        assistant.reasoning_content = outcome.reasoning;
+        assistant.role = ChatRole::Assistant;
+        if (!drop_reasoning) { assistant.reasoning_content = outcome.reasoning; }
         if (!text.text.empty()) { assistant.content.push_back(std::move(text)); }
         assistant.tool_calls = round.calls;
         request.messages.push_back(std::move(assistant));

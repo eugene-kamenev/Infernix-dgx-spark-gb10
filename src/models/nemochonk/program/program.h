@@ -307,6 +307,7 @@ struct ProgramOptions {
     std::uint32_t expert_cache_frames = 0;
     execution::ForwardFastPaths fast_paths;
     std::shared_ptr<const text::Tokenizer> tokenizer;
+    ControlTokens controls;
     DiagnosticObserver diagnostics;
 };
 

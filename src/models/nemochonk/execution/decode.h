@@ -119,7 +119,7 @@ struct BatchGraphSharedScratch {
     ops::DsaGraphLayerDesc* d_dsa_descs = nullptr; // device [dsa_layers]
     std::int32_t dsa_layers             = 0;
     float* d_scores           = nullptr; // [capacity * lanes * tokens_per_lane] FP32
-    std::int32_t scores_cap   = 0;
+    std::size_t scores_cap    = 0;
     std::int32_t* d_lens      = nullptr; // [max(16, lanes * tokens_per_lane)] I32
     std::int32_t lens_cap     = 0;
     std::int32_t* d_idx       = nullptr; // [top_k * lanes * tokens_per_lane] I32
@@ -179,7 +179,7 @@ struct BatchDecodeGraph {
     ops::DsaGraphLayerDesc* d_dsa_descs = nullptr; // device [dsa_layers]
     std::int32_t dsa_layers             = 0;
     float* d_scores           = nullptr; // [capacity * lanes * tokens_per_lane] FP32
-    std::int32_t scores_cap   = 0;
+    std::size_t scores_cap    = 0;
     std::int32_t* d_lens      = nullptr; // [max(16, lanes * tokens_per_lane)] I32
     std::int32_t lens_cap     = 0;
     std::int32_t* d_idx       = nullptr; // [top_k * lanes * tokens_per_lane] I32
@@ -225,7 +225,7 @@ struct MtpStepGraph {
     std::unique_ptr<DeviceArena> graph_arena;
     std::unique_ptr<DeviceArena> dsa_arena;
     float* d_scores         = nullptr;
-    std::int32_t scores_cap = 0;
+    std::size_t scores_cap  = 0;
     std::int32_t* d_lens    = nullptr;
     std::int32_t* d_idx     = nullptr;
     std::int32_t idx_cap    = 0;

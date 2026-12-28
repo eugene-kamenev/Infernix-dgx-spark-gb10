@@ -426,8 +426,27 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
         }
     }
     auto control = std::make_shared<std::vector<TokenId>>();
-    if (!impl_->options.thinking_budget_message.empty()) {
-        const auto message = tokenize_text(impl_->options.thinking_budget_message);
+    constexpr std::string_view kDefaultThinkingControl =
+        "\n\nI must stop overthinking or repeating myself and directly take the next concrete "
+        "action or answer the user.\n";
+    constexpr std::string_view kCloseMarker = "[/THINK]";
+    std::string_view control_text =
+        impl_->options.thinking_budget_message.empty()
+            ? kDefaultThinkingControl
+            : std::string_view(impl_->options.thinking_budget_message);
+    const std::size_t last_close = control_text.rfind(kCloseMarker);
+    if (last_close != std::string_view::npos &&
+        control_text.find_first_not_of(" \t\r\n", last_close + kCloseMarker.size()) ==
+            std::string_view::npos) {
+        std::size_t cut = last_close;
+        if (cut > 0 && control_text[cut - 1] == '\n') {
+            --cut;
+            if (cut > 0 && control_text[cut - 1] == '\r') { --cut; }
+        }
+        control_text = control_text.substr(0, cut);
+    }
+    if (!control_text.empty()) {
+        const auto message = tokenize_text(control_text);
         control->insert(control->end(), message.begin(), message.end());
     }
     control->push_back(impl_->resources.controls.end_think);
