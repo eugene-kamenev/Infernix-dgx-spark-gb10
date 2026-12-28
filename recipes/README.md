@@ -154,6 +154,18 @@ Set `dry-multiplier = 0` to allow speculation without DRY. The n-gram table (~19
 KV, no speculation or n-gram drafts, `reproducible = true`, 16-bit expert activations, and the launcher
 exports `INFERNIX_DRAFT_EXPERT_PRUNE=0` for it.
 
+## Hy4.1 Flash recipe
+
+`hy4.1-flash-128k.toml` serves an artifact you [convert yourself](../docs/hy4_1-flash.md#convert); none is published.
+
+| File | Window | Lanes | Kept conversations | KV dtype | Prefill chunk | Planned memory |
+|---|---|---|---|---|---|---|
+| `hy4.1-flash-128k.toml` | 131,072 | 1 | 3 (`kv-capacity` 393,216) | bf16 | 4,096 | 98.6 GiB, 99.5 with the drafter; 8 GiB more stay free |
+
+The model runs one lane whatever `max-concurrency` says. `kv-capacity` counts whole conversations of `max-context` tokens.
+Thinking is off by default (`reasoning-effort = "none"`), because with it on some tool calls are written as text; a request can
+ask for `"reasoning_effort": "high"`. The recipe names no drafter: the server uses `<artifact>.dfly` when that file is there. Measured speed and limits are in the [guide](../docs/hy4_1-flash.md#performance).
+
 ## Qwen3.8 common profile
 
 All recipes keep the fast-path MTP + n-gram draft profile (`spec = "mtp"`, `draft-tokens = "auto"`,
