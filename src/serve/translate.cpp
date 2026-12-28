@@ -205,7 +205,10 @@ std::vector<std::string> tool_declaration_params(const GenerationRequest& reques
 }
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& request,
-                                                 const ServeOptions& server) {
+                                                 const ServeOptions& server,
+                                                 std::string_view architecture) {
+    // Hy4.1's chat template has names of its own for two of these settings.
+    const bool hy4_names = architecture == kHy4FlashArchitecture;
     using Json  = RequestJson;
     Json kwargs = request.chat_template_kwargs_json.empty()
                       ? Json::object()
@@ -235,8 +238,8 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         if (!kwargs["reasoning_effort"].is_string())
             invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
                                   "invalid_template_option");
-        const auto nested =
-            parse_requested_reasoning_effort(kwargs["reasoning_effort"].get<std::string>());
+        const auto name   = kwargs["reasoning_effort"].get<std::string>();
+        const auto nested = parse_requested_reasoning_effort(hy4_names && name == "no_think" ? "none" : name);
         if (!nested)
             invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
                                   "invalid_template_option");
@@ -252,11 +255,15 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     // resolution concrete is what makes the assistant-continuation guard in the template layer
     // authoritative: a trailing-assistant request that would open a new thinking turn is
     // refused as invalid_prompt instead of being rendered as a mid-turn continuation.
+    // Where a request says preserved_thinking, Hy4.1's name for it, the frontend reads it from the kwargs, and the
+    // server's default, which only fills a gap, must not contradict it.
+    const bool preserve_named = preserve || (hy4_names && kwargs.contains("preserved_thinking") &&
+                                             !kwargs["preserved_thinking"].is_null());
     const bool default_thinking = server.enable_thinking.value_or(
         server.reasoning_effort != infernix::ReasoningEffort::None);
     ResolvedPromptSemantics result{
         .enable_thinking           = thinking ? thinking : default_thinking,
-        .preserve_thinking         = preserve ? preserve : server.preserve_thinking,
+        .preserve_thinking         = preserve_named ? preserve : server.preserve_thinking,
         .chat_template_kwargs_json = kwargs.dump(),
     };
     if (effort) {
@@ -464,6 +471,7 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
     // Qwen's Automatic mode uses a lazy tool grammar even for loose parallel auto calls, and
     // NemoChonk parses [TOOL_CALLS]/[ARGS] directly by token ID while filtering unhandled Tekken
     // special tokens out of visible reasoning/content unless preserve_special_tokens is requested.
+    // Hy4.1 Flash does the same with its own markers.
     // GenerationRequest classifies only request-driven constraints: Inkling's equivalent mode is
     // genuinely unconstrained and relies on preserve_special_tokens for tool markers. Use the loaded
     // architecture, never the public alias.
@@ -472,6 +480,7 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
          architecture == "Qwen3_5MoeForCausalLM" || architecture == "Qwen4ExpForCausalLM");
     options.output.preserve_special_tokens = !request.constraint && !request.constrains_tools() &&
                                              !qwen_lazy_tools && !nemochonk_always_thinks &&
+                                             architecture != kHy4FlashArchitecture &&
                                              (request.uses_tools() || request.has_tool_history());
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
     options.output.tolerant_tool_calls  = server.tolerant_tool_calls;

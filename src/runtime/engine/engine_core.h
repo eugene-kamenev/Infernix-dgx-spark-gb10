@@ -1482,8 +1482,11 @@ private:
                     };
                     continue;
                 }
+                // Control text may follow any token of a round on a Program that says so; the tokens behind it are dropped.
+                constexpr bool kControlCutsRound = requires { instance_.program->control_cuts_round(); };
                 if (decision.accepted_tokens == 0 || decision.accepted_tokens > count ||
-                    (!decision.finished() && decision.accepted_tokens != count) ||
+                    (!decision.finished() && decision.accepted_tokens != count &&
+                     !(kControlCutsRound && decision.continuation == ContinuationAction::ApplyTargetControl)) ||
                     (decision.finished() && decision.continuation != ContinuationAction::Decode) ||
                     (decision.prefix_execution_split_after &&
                      (*decision.prefix_execution_split_after == 0 ||
@@ -2175,11 +2178,26 @@ private:
                     if (request->admission_generation == admission_generation_) { continue; }
                     request->admission_generation = admission_generation_;
                 }
-                ensure_base_plan(request);
-                std::vector<SourceCandidate> sources = resources_.candidates(
-                    *instance_.program, *request->base_plan,
-                    restoring ? request->suspended->frontier() : UINT32_MAX,
-                    restoring && request->suspended ? &*request->suspended : nullptr);
+                std::vector<SourceCandidate> sources;
+                const auto plan = [&] {
+                    ensure_base_plan(request);
+                    sources = resources_.candidates(
+                        *instance_.program, *request->base_plan,
+                        restoring ? request->suspended->frontier() : UINT32_MAX,
+                        restoring && request->suspended ? &*request->suspended : nullptr);
+                };
+                if constexpr (requires { instance_.program->recover_after_any_error(); }) {
+                    // A plan changes nothing of the Program, and the request is still queued: left
+                    // there, it would fail again in every pass.
+                    try {
+                        plan();
+                    } catch (...) {
+                        fail_unadmittable(request, restoring, std::current_exception());
+                        return true;
+                    }
+                } else {
+                    plan();
+                }
                 // An idle-time pass whose history the cache already holds ends before any binding
                 // (an agent turn that echoed the reply resumes from its endpoint anyway, §7.9).
                 if (request->background && !restoring && next_turn_covered(*request, sources)) {
@@ -2644,7 +2662,11 @@ private:
     // it, the Program discards their state, and queued requests keep waiting. False when this state
     // is not one it handles (a binding or materialization in flight) or the Program's cleanup
     // failed; the caller then fails everything, as for any other worker error.
-    bool recover_locked(const std::exception_ptr& error) noexcept {
+    // A Program with recover_after_any_error() (one lane, state it can empty) is asked the same after
+    // any other error; without it such an error stops the Engine.
+    bool recover_locked(const std::exception_ptr& error, bool any = false) noexcept {
+        constexpr bool kFromAny = requires { instance_.program->recover_after_any_error(); };
+        if (any && !kFromAny) { return false; }
         if constexpr (!requires { instance_.program->recover_after_failure(); }) {
             return false;
         } else {
@@ -2660,7 +2682,12 @@ private:
                     ++failed;
                 }
                 paused_.clear();
-                if (!instance_.program->recover_after_failure()) { return false; }
+                if constexpr (kFromAny) {
+                    if (any ? !instance_.program->recover_after_any_error()
+                            : !instance_.program->recover_after_failure()) { return false; }
+                } else if (!instance_.program->recover_after_failure()) {
+                    return false;
+                }
                 admission_decision_.reset();
                 for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                     if (slots_[lane] == nullptr) { continue; }
@@ -3281,8 +3308,11 @@ private:
                 executed = true;
             } catch (...) {
                 auto error = std::current_exception();
-                fail_all_locked(error);
-                return;
+                if (!recover_locked(error, true)) {
+                    fail_all_locked(error);
+                    return;
+                }
+                executed = true;
             }
             execution_lock.unlock();
             if (!executed) {

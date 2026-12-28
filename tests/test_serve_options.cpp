@@ -590,6 +590,23 @@ int main() {
                       "--max-pending-requests did not reach serving options");
     failures += check(configured.pending_timeout_ms == 2500,
                       "--pending-timeout-ms did not reach serving options");
+    failures += check(configured.pending_timeout_explicit && !defaults.pending_timeout_explicit &&
+                          infernix::serve::to_engine_options(configured).pending_timeout_explicit,
+                      "a given --pending-timeout-ms is not told from the default");
+    // Other models leave the Engine's wait as given: the header stays that of --pending-timeout-ms.
+    for (const auto& [wait_ms, seconds] :
+         {std::pair{1U, 1U}, {1000U, 1U}, {1001U, 2U}, {2500U, 3U}, {30000U, 30U}}) {
+        infernix::serve::ServeOptions options = configured;
+        options.pending_timeout_ms            = wait_ms;
+        const auto wait = infernix::serve::admission_wait(options, infernix::serve::to_engine_options(options));
+        failures += check(wait.milliseconds == wait_ms && wait.retry_after_seconds() == seconds,
+                          "the wait or Retry-After is not that of --pending-timeout-ms");
+    }
+    infernix::EngineOptions longer = infernix::serve::to_engine_options(defaults);
+    longer.pending_timeout_ms      = 600000;
+    const auto longer_wait         = infernix::serve::admission_wait(defaults, longer);
+    failures += check(longer_wait.milliseconds == 600000 && longer_wait.retry_after_seconds() == 600,
+                      "Retry-After does not follow the longer wait a model asks for");
     failures += check(configured.log_stats_interval_ms == 0,
                       "--log-stats-interval-ms did not disable periodic reporting");
     failures += check(!configured.log_stats_panel &&
@@ -1047,6 +1064,44 @@ int main() {
             !to_request_options(tool_hist_req, defaults, hist_sem, true, "NemoChonkForCausalLM")
                  .output.preserve_special_tokens,
             "NemoChonk post-tool history request set preserve_special_tokens=true (disabling Tekken filter)");
+        // Hy4.1 Flash too reads its call markers by token id; the flag would only show its special tokens and turn off
+        // the grammar that keeps calls well formed.
+        for (const auto* tool_request : {&auto_tool_req, &tool_hist_req}) {
+            failures += check(
+                !to_request_options(*tool_request, defaults, tool_sem, true, "HYV4FlashForCausalLM")
+                     .output.preserve_special_tokens,
+                "Hy4.1 Flash tool request set preserve_special_tokens=true");
+        }
+    }
+    // Hy4.1's template has names of its own. They mean something for that model only: for another, a request's words
+    // are what they were.
+    {
+        constexpr std::string_view kQwen = "Qwen3_5ForConditionalGeneration";
+        ServeOptions preserving          = defaults;
+        preserving.preserve_thinking     = true;
+        GenerationRequest alias;
+        alias.chat_template_kwargs_json = R"({"preserved_thinking":false})";
+        const auto own = resolve_prompt_semantics(alias, preserving, "HYV4FlashForCausalLM");
+        failures += check(!own.preserve_thinking && own.chat_template_kwargs_json == alias.chat_template_kwargs_json,
+                          "the server default contradicts a Hy4.1 request's preserved_thinking");
+        for (const std::string_view other : {std::string_view{}, kQwen}) {
+            failures += check(resolve_prompt_semantics(alias, preserving, other).preserve_thinking == true,
+                              "Hy4.1's preserved_thinking changed another model's server default");
+        }
+        alias.chat_template_kwargs_json = R"({"preserved_thinking":null})";
+        failures += check(resolve_prompt_semantics(alias, preserving, "HYV4FlashForCausalLM").preserve_thinking == true,
+                          "a null preserved_thinking lost the server default");
+
+        alias.chat_template_kwargs_json = R"({"reasoning_effort":"no_think"})";
+        const auto silent = resolve_prompt_semantics(alias, defaults, "HYV4FlashForCausalLM");
+        failures += check(silent.enable_thinking == false && silent.reasoning_effort == infernix::ReasoningEffort::None,
+                          "Hy4.1's no_think did not turn thinking off");
+        bool refused = false;
+        try {
+            (void)resolve_prompt_semantics(alias, defaults, kQwen);
+        } catch (const ApiException&) { refused = true; }
+        failures += check(refused && !infernix::serve::parse_requested_reasoning_effort("no_think"),
+                          "Hy4.1's no_think was accepted as another model's reasoning effort");
     }
     request.enable_thinking.reset();
     request.reasoning_effort   = RequestedReasoningEffort::Low;

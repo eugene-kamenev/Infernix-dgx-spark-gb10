@@ -439,6 +439,7 @@ infernix_add_family_op_test(infernix_ihc_golden_test FAMILY elementwise
 infernix_add_family_op_test(infernix_engram_gate_golden_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/hy4_flash/test_engram_gate.cpp"
   LIBRARIES infernix_ops)
+
 # hyper_connection_stream_mean (DFlash2's target features) against the FP64 stream mean.
 infernix_add_family_op_test(infernix_hyper_connection_stream_mean_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hyper_connection_stream_mean.cpp"

@@ -451,6 +451,8 @@ struct SpeculativeOptions {
     // bundled. Without one the Engine decodes plain. Engine::options() then reports false and the
     // chosen backend.
     bool backend_auto = false;
+    // --spec off, said rather than left out: a model that drafts by default (Hy4.1 Flash) then does not.
+    bool backend_off = false;
     // Startup-fixed K: MTP 1..7 (Qwen3.5/3.6 1..5); DFlash and DFlash2 1..15 (query width K+1).
     // With draft_tokens_auto it is the most a round may draft; 0 there takes the model's most
     // (Qwen3.8-Flash-Next 7, Qwen3.5/3.6 5), which Engine::options() reports.
@@ -775,6 +777,9 @@ struct EngineOptions {
     std::uint32_t decision_lanes       = 0;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
+    // pending_timeout_ms was asked for. Without it a model that answers one request at a time may wait longer
+    // than the default (Hy4.1 Flash: 600,000).
+    bool pending_timeout_explicit      = false;
     // Decode share between a long prompt's prefill units and the other lanes' decode (runtime/engine/
     // scheduler.h): after an ordinary prefill unit of wall time P that leaves at least
     // decode_share_min_remaining_tokens of its prompt while another lane waits to decode, prefill

@@ -345,6 +345,12 @@ int main() {
             "req#7 started | openai-chat non-stream | 2 messages | max output 4,096 | thinking "
             "xhigh, budget 256 | media 1, prepared 120 ms | preserve thinking",
         "pretty request-start record mismatch");
+    prepared.announce_seed = true;
+    failures += check(render_request_start(make_request_log_context(7, "openai_chat_completions", request,
+                                                                    metadata, prepared))
+                              .message == pretty_start.message + " | seed 7632647173703958409",
+                      "a seed the server is to announce is not logged");
+    prepared.announce_seed = false;
     RequestLogContext default_thinking = context;
     default_thinking.requested_reasoning_effort.reset();
     default_thinking.thinking_budget.reset();
@@ -565,6 +571,7 @@ int main() {
                   done.at("result").at("tool_call_parse").at("structured_call_count") == 0 &&
                   done.at("result").at("tool_call_parse").at("empty_arguments_omitted") == 0 &&
                   done.at("result").at("tool_call_parse").at("schema_mismatch_arguments") == 0 &&
+                  !done.at("result").at("tool_call_parse").contains("native_markers_in_arguments") &&
                   done.at("result").at("tool_call_parse").at("fallback_reason") == "none",
               "default tool-call parse diagnostics missing");
     failures += check(done.at("timings_seconds").at("decode").get<double>() ==

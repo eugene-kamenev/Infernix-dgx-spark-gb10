@@ -5,6 +5,7 @@
 //    concurrent sibling continues to completion and the Engine keeps serving.
 // 3. Deferred first output flushing (flush_deferred_first_output) throwing RequestOutputError fails
 //    only the deferred row while the queued tail-prefill sibling finishes cleanly.
+// 4. A request whose plan throws fails alone, once, on a Program that recovers after any error.
 
 #include "core/device.h"
 #include "infernix/types.h"
@@ -19,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -600,6 +602,55 @@ struct MockInstance {
 
 using TestCore = runtime::EngineCore<MockInstance>;
 
+// A Program that can empty its state after any error (Hy4.1 Flash), and fails to plan some prompts.
+struct PlanFailure {
+    static constexpr int kMostPlans = 3;
+    int plans = 0;
+
+    void plan(const std::string& tag) {
+        if (tag != "bad") { return; }
+        if (++plans > kMostPlans) {
+            std::cerr << "FAIL: a request that cannot be planned is planned again and again\n";
+            std::_Exit(1); // the worker would never answer it
+        }
+        throw std::invalid_argument("no plan for this prompt");
+    }
+};
+
+struct RecoveringProgram : MockProgram, PlanFailure {
+    using MockProgram::MockProgram;
+    [[nodiscard]] MockRequestBasePlan plan_request(MockPreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& exec) {
+        plan(prompt.mode_tag);
+        return MockProgram::plan_request(std::move(prompt), exec);
+    }
+    [[nodiscard]] std::vector<MockSourceCandidate> hybrid_sources(const MockRequestBasePlan& base, std::uint32_t resume) {
+        if (base.mode_tag == "bad-sources") { throw std::logic_error("no sources for this plan"); }
+        return MockProgram::hybrid_sources(base, resume);
+    }
+    [[nodiscard]] bool recover_after_failure() noexcept { return true; }
+    [[nodiscard]] bool recover_after_any_error() noexcept { return true; }
+};
+
+struct StoppingProgram : MockProgram, PlanFailure {
+    using MockProgram::MockProgram;
+    [[nodiscard]] MockRequestBasePlan plan_request(MockPreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& exec) {
+        plan(prompt.mode_tag);
+        return MockProgram::plan_request(std::move(prompt), exec);
+    }
+};
+
+template <class TheProgram>
+struct PlanningInstance {
+    struct ModelContract : MockModelContract {
+        using Program = TheProgram;
+    };
+
+    MockFrontend frontend;
+    runtime::KvCapacityResolution kv_capacity_resolution;
+    std::uint32_t capacity = 1024;
+    std::unique_ptr<TheProgram> program;
+};
+
 int fail(std::string_view message) {
     std::cerr << "FAIL: " << message << '\n';
     return 1;
@@ -974,6 +1025,42 @@ int test_decode_share_positive_interleaves_decode_during_multichunk_prefill(Devi
 
 } // namespace
 
+template <class Core>
+std::string run_any(Core& core, std::string tag) { // the reply, or the error
+    MockPreparedPrompt prompt;
+    prompt.mode_tag = std::move(tag);
+    try {
+        auto sub = core.submit(std::move(prompt), make_summary(), 0.0, make_options(), OutputConsumerMode::Aggregate, {}, {});
+        return sub.wait(nullptr, CancellationView{}).content;
+    } catch (const std::exception& error) { return error.what(); }
+}
+
+int test_plan_error_fails_only_its_request(DeviceContext& device) {
+    int failures = 0;
+    EngineOptions opts;
+    opts.max_context     = 256;
+    opts.max_concurrency = 1;
+    {
+        PlanningInstance<RecoveringProgram> instance;
+        instance.program = std::make_unique<RecoveringProgram>(ScenarioBehavior{});
+        runtime::EngineCore<PlanningInstance<RecoveringProgram>> core(instance, device, opts);
+        failures += check(run_any(core, "bad") == "no plan for this prompt", "a failing plan's own error did not reach its request");
+        failures += check(run_any(core, "good") == "aok", "a good request after a failing plan was not served");
+        failures += check(run_any(core, "bad-sources") == "no sources for this plan", "a failing source search did not fail its request");
+        failures += check(run_any(core, "good") == "aok", "a good request after a failing source search was not served");
+        failures += check(instance.program->plans == 1, "a failing plan was tried again");
+        failures += check(core.is_available() && !core.has_failed(), "a failing plan took the engine down");
+    }
+    { // Without recover_after_any_error() the error stops the Engine, as before.
+        PlanningInstance<StoppingProgram> instance;
+        instance.program = std::make_unique<StoppingProgram>(ScenarioBehavior{});
+        runtime::EngineCore<PlanningInstance<StoppingProgram>> core(instance, device, opts);
+        failures += check(run_any(core, "bad") == "no plan for this prompt", "the stopping engine's error did not reach the request");
+        failures += check(core.has_failed(), "an engine without recovery went on after a failing plan");
+    }
+    return failures;
+}
+
 int main() {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
@@ -987,6 +1074,7 @@ int main() {
     failures += test_deferred_first_output_error_preserves_sibling(device);
     failures += test_decode_share_zero_defers_decode_across_multichunk_prefill(device);
     failures += test_decode_share_positive_interleaves_decode_during_multichunk_prefill(device);
+    failures += test_plan_error_fails_only_its_request(device);
     if (failures == 0) { std::cout << "engine output error containment tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

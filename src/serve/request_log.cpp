@@ -74,7 +74,7 @@ std::string cuda_uuid_string(const cudaUUID_t& uuid) {
 }
 
 Json tool_call_parse_json(const infernix::ToolCallParseDiagnostics& diagnostics) {
-    return Json{{"marker_seen", diagnostics.marker_seen},
+    Json out{{"marker_seen", diagnostics.marker_seen},
                 {"structured_call_count", diagnostics.structured_call_count},
                 {"empty_arguments_omitted", diagnostics.empty_arguments_omitted},
                 {"schema_mismatch_arguments", diagnostics.schema_mismatch_arguments},
@@ -83,6 +83,11 @@ Json tool_call_parse_json(const infernix::ToolCallParseDiagnostics& diagnostics)
                  infernix::tool_call_parse_fallback_reason_name(diagnostics.fallback_reason)},
                 {"tolerant_recovered", diagnostics.tolerant_recovered},
                 {"recovered_from_reasoning", diagnostics.recovered_from_reasoning}};
+    // Only Hy4.1 Flash counts these; other models' records keep their fields.
+    if (diagnostics.native_markers_in_arguments != 0) {
+        out["native_markers_in_arguments"] = diagnostics.native_markers_in_arguments;
+    }
+    return out;
 }
 
 std::string tool_choice_name(const ToolChoice& choice) {

@@ -15,6 +15,7 @@
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
+#include "runtime/engine/hy4_flash_instance.h"
 #include "runtime/engine/nemochonk_instance.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/model_instance.h"
@@ -74,7 +75,11 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             architecture = models::Architecture::NemoChonk;
             return runtime::normalize_nemochonk_options(std::move(engine_options));
         }
+        if (models::hy4_flash::is_hy4_flash(reader)) { architecture = models::Architecture::Hy4Flash; }
     } catch (const std::exception&) {}
+    if (architecture == models::Architecture::Hy4Flash) {
+        return runtime::normalize_hy4_flash_options(std::move(engine_options));
+    }
     try {
         const artifact::Reader reader(engine_options.artifact_path);
         inkling2         = runtime::artifact_is_inkling2(reader);
@@ -207,7 +212,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 class PreparedPrompt::Impl {
 public:
     using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt,
-                              models::nemochonk::PreparedPrompt>;
+                              models::nemochonk::PreparedPrompt, models::hy4_flash::EnginePrompt>;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
@@ -332,15 +337,20 @@ public:
     // NemoChonk (Mistral 5 Nano): the common cores over its own frontend and Program.
     using NemoChonkCore        = runtime::EngineCore<runtime::NemoChonkInstance>;
     using NemoChonkScoringCore = runtime::CausalScoreCore<runtime::NemoChonkInstance>;
+    // Hy4.1 Flash: the common cores over its own frontend and Program.
+    using Hy4FlashCore        = runtime::EngineCore<runtime::Hy4FlashInstance>;
+    using Hy4FlashScoringCore = runtime::CausalScoreCore<runtime::Hy4FlashInstance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Qwen4ExpScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
-                              std::unique_ptr<NemoChonkCore>, std::unique_ptr<NemoChonkScoringCore>>;
+                              std::unique_ptr<NemoChonkCore>, std::unique_ptr<NemoChonkScoringCore>,
+                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Hy4FlashScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<NemoChonkScoringCore>>;
+                                     std::is_same_v<CoreState, std::unique_ptr<NemoChonkScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<Hy4FlashScoringCore>>;
 
     template <class CoreState>
     static auto take_prompt(PreparedPrompt::Impl::Value& value) {
@@ -360,6 +370,23 @@ public:
         if (options.lossless) {
             ops::lossless_set_noise(options.lossless_noise_seed, options.lossless_noise_units,
                                     options.lossless_noise_scale);
+        }
+        if (architecture == models::Architecture::Hy4Flash) {
+            auto constructed    = runtime::construct_hy4_flash(options, device);
+            options             = std::move(constructed.options);
+            hy4_flash           = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            model_metadata      = std::move(constructed.model_metadata);
+            load.cuda_sync_mode = device.sync_mode();
+            sampling_defaults   = hy4_flash->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<Hy4FlashScoringCore>(*hy4_flash, device);
+            } else {
+                core = std::make_unique<Hy4FlashCore>(*hy4_flash, device, options);
+            }
+            finalize_phase.complete();
+            return;
         }
         if (architecture == models::Architecture::NemoChonk) {
             auto constructed    = runtime::construct_nemochonk(options, device);
@@ -486,8 +513,8 @@ public:
         try {
             if (inkling) {
                 report_prefix_cache_save(inkling->program->prefix_shutdown_save());
-            } else if (nemochonk) {
-                // NemoChonk has no persisted prefix cache.
+            } else if (nemochonk || hy4_flash) {
+                // Neither has a persisted prefix cache.
             } else if (qwen4) {
                 report_prefix_cache_save(qwen4->program->prefix_shutdown_save());
             } else {
@@ -525,12 +552,14 @@ public:
     decltype(auto) with_frontend(F&& f) const {
         if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
         if (nemochonk != nullptr) { return std::forward<F>(f)(nemochonk->frontend); }
+        if (hy4_flash != nullptr) { return std::forward<F>(f)(hy4_flash->frontend); }
         return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
         if (inkling != nullptr) { return inkling->capacity; }
         if (nemochonk != nullptr) { return nemochonk->capacity; }
+        if (hy4_flash != nullptr) { return hy4_flash->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
 
@@ -541,6 +570,7 @@ public:
     std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     std::unique_ptr<runtime::NemoChonkInstance> nemochonk;
+    std::unique_ptr<runtime::Hy4FlashInstance> hy4_flash;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
@@ -602,6 +632,10 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     EngineOptions options             = normalize_options(std::move(engine_options), architecture);
     DeviceContext device              = initialize_device(options);
     EnginePlan plan;
+    if (architecture == models::Architecture::Hy4Flash) {
+        (void)runtime::construct_hy4_flash(options, device, &plan);
+        return plan;
+    }
     if (architecture == models::Architecture::NemoChonk) {
         (void)runtime::construct_nemochonk(options, device, &plan);
         return plan;
@@ -795,6 +829,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
     if (runtime::dry_active(resolved_sampling) && !impl_->qwen4) {
         throw std::invalid_argument("DRY sampling requires a Qwen4Exp model");
+    }
+    // Refused here: an exception out of the Engine's worker would end the server.
+    if (impl_->hy4_flash && (!resolved_options.execution.readout_tokens.empty() ||
+                             !resolved_options.execution.constraint.empty())) {
+        throw std::invalid_argument("Hy4.1 Flash has no prompt readouts or token constraints");
     }
     const auto in_domain = [&](TokenId id) {
         return id >= 0 && static_cast<std::uint64_t>(id) < impl_->model_metadata.vocab_size;

@@ -193,6 +193,8 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
     }
     if (context.tool_count != 0) { append_counted_clause(out, "tools", context.tool_count); }
     if (context.preserve_thinking == true) { append_clause(out, "preserve thinking"); }
+    // Without it a reply to a request that named no seed could not be repeated.
+    if (context.seed_chosen_by_server) { out << " | seed " << context.sampling.seed; }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 
@@ -343,6 +345,17 @@ std::optional<OperationalRecord> render_tool_call_fallback(const RequestLogConte
             .message  = "req#" + std::to_string(context.id) +
                         " tool calls recovered from unclosed thinking | calls=" +
                         std::to_string(outcome.tool_call_parse.structured_call_count),
+        };
+    }
+    // The calls ran as written; an argument with protocol markers in it is probably not what the
+    // model meant (Hy4.1 inserts them into code).
+    if (const std::uint32_t markers = outcome.tool_call_parse.native_markers_in_arguments; markers != 0) {
+        return OperationalRecord{
+            .severity = OperationalSeverity::Warning,
+            .message  = "req#" + std::to_string(context.id) + " tool arguments contain the model's own markers | markers=" +
+                        std::to_string(markers) + " | calls=" +
+                        std::to_string(outcome.tool_call_parse.structured_call_count) + " | " +
+                        pretty_code(infernix::tool_call_parse_fallback_reason_name(reason)),
         };
     }
     if (!outcome.tool_call_parse.marker_seen ||

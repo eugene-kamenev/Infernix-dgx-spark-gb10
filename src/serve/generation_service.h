@@ -135,6 +135,8 @@ struct PreparedRequest {
     std::optional<std::uint32_t> thinking_budget;
     std::optional<infernix::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    // The operational log names the seed the server drew: Hy4.1 Flash, for a request that named none.
+    bool announce_seed = false;
     std::shared_ptr<RequestLifetime> lifetime;
     // With the request JSONL: the prompt's token 4-grams (hashed, sorted, unique), for the outcome's
     // output-overlap figure, and its token ids, for the prefix-miss record; empty otherwise.
@@ -300,10 +302,11 @@ private:
                      DeadlinePolicy deadline_policy, const char* full_message,
                      bool admitted = false) const;
 
-    // The Retry-After of a queue-pressure answer: the admission window (--pending-timeout-ms), at
-    // least 1 s.
+    [[nodiscard]] AdmissionWait wait() const noexcept {
+        return admission_wait(options_, engine_->options());
+    }
     [[nodiscard]] std::uint32_t queue_retry_after_seconds() const noexcept {
-        return std::max<std::uint32_t>(1, (options_.pending_timeout_ms + 999U) / 1000U);
+        return wait().retry_after_seconds();
     }
 
     ServeOptions options_;

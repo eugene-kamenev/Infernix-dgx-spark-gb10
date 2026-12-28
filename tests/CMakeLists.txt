@@ -10,6 +10,8 @@ include(models/inkling2/tests.cmake)
 include(models/qwen3_5/tests.cmake)
 include(models/qwen4_exp/tests.cmake)
 include(models/nemochonk/tests.cmake)
+include(models/hy4_flash/tests.cmake)
+include(models/hy4_flash/frontend_tests.cmake)
 include(ops/tests.cmake)
 # Machine probes of the Qwen3.8-Flash-Next memory track, built beside the tests.
 include(${PROJECT_SOURCE_DIR}/tools/flash_next_probe/probes.cmake)
@@ -38,6 +40,7 @@ foreach(test_name IN LISTS infernix_registered_tests)
     endif()
   endif()
 endforeach()
+include(models/hy4_flash/label.cmake)
 
 # The server scenarios (tests/server, the layout llama.cpp uses in tools/server/tests): pytest
 # against a running infernix-serve. The suite skips (77) when INFERNIX_SERVER_URL is unset or no

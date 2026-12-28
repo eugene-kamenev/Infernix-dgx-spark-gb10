@@ -4,6 +4,7 @@
 #include "product/logging/logging.h"
 #include "serve/request.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -68,6 +69,7 @@ struct ServeOptions {
     std::uint32_t max_concurrency      = 4;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
+    bool pending_timeout_explicit      = false; // EngineOptions::pending_timeout_explicit
     // --decode-share S: EngineOptions::decode_share, the clock share a long prompt's prefill gives
     // the other lanes' decode. Unset: 0.5 when max_concurrency > 1 (measured on GB10: a 22k-token
     // prompt otherwise freezes resident decoders for its whole prefill), 0 otherwise.
@@ -174,6 +176,19 @@ struct ServeOptions {
 ServeOptions parse_serve_options(int argc, char** argv);
 // Lowers ServeOptions to the EngineOptions used by both --plan and Engine startup.
 [[nodiscard]] infernix::EngineOptions to_engine_options(const ServeOptions& options);
+// How long a request may wait for preparation and admission, and the Retry-After of a queue-pressure
+// answer: that wait, at least 1 s. A model may ask for a longer wait than --pending-timeout-ms.
+struct AdmissionWait {
+    std::uint32_t milliseconds = 0;
+
+    [[nodiscard]] std::uint32_t retry_after_seconds() const noexcept {
+        return std::max<std::uint32_t>(1, (milliseconds + 999U) / 1000U);
+    }
+};
+[[nodiscard]] inline AdmissionWait admission_wait(const ServeOptions& serve,
+                                                  const infernix::EngineOptions& engine) noexcept {
+    return {std::max(serve.pending_timeout_ms, engine.pending_timeout_ms)};
+}
 // Renders an EnginePlan (per-component device/host/reserve bytes and fit status) for --plan.
 [[nodiscard]] std::string format_engine_plan(const infernix::EnginePlan& plan);
 // "off", "stop" or "conclude".
