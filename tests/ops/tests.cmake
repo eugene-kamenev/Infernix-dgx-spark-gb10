@@ -634,6 +634,22 @@ infernix_add_family_op_test(infernix_latent_attention_test FAMILY attention
 infernix_add_family_op_test(infernix_latent_attention_golden_test FAMILY attention
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_attention.cpp"
   LIBRARIES infernix_ops infernix::json)
+infernix_add_family_op_test(infernix_latent_experts_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_experts.cpp"
+  LIBRARIES infernix_ops)
+# Real weights: skips without INFERNIX_HY4_FIXTURES.
+infernix_add_family_op_test(infernix_latent_moe_fixture_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_moe_fixture.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_latent_router_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_router.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_latent_router_golden_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_router.cpp"
+  LIBRARIES infernix_ops)
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/test_latent_moe_fixture.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/test_latent_router.cpp"
+  PROPERTIES INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party")
 infernix_add_family_op_test(infernix_sigmoid_router_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_router.cpp"
   LIBRARIES infernix_ops)
