@@ -74,6 +74,7 @@ infernix_add_op_bench(infernix_ggml_linear_bench SOURCES "${CMAKE_CURRENT_LIST_D
 infernix_add_op_bench(infernix_latent_attention_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/latent_attention_bench.cu")
 infernix_add_op_bench(infernix_resident_moe_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/resident_moe_bench.cu")
 infernix_add_op_bench(infernix_group_index_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/group_index_bench.cu")
+infernix_add_op_bench(infernix_hy4_mixing_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/hy4_mixing_bench.cu")
 infernix_add_op_bench(infernix_hyper_connection_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_bench.cu")
 infernix_add_op_bench(infernix_offloaded_moe_decode_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/offloaded_moe_decode_bench.cu")
