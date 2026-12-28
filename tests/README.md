@@ -418,6 +418,32 @@ python3 tools/smoke/serve_thinking_preservation.py \
 The shared messages are in
 [`fixtures/serve/qwen3_6_thinking_preservation.json`](fixtures/serve/qwen3_6_thinking_preservation.json).
 
+## Hy4.1 Flash
+
+`ctest --test-dir build -L hy4_flash` selects the model's tests. The weights and tokenizer files they check against are licensed and
+large, so they are not in the repository. Without them the `*_golden` and `*_fixture` tests report Skipped (77), and CTest still
+says that all tests passed. For a run that counts, set these variables:
+
+```bash
+python3 tests/models/hy4_flash/oracle/generate_golden.py out/hy4_flash_fixtures
+INFERNIX_HY4_FIXTURES=$PWD/out/hy4_flash_fixtures INFERNIX_HY4_ARTIFACT=$PWD/out/hy4_flash.infernix INFERNIX_HY4_STRICT=1 \
+  ctest --test-dir build -L hy4_flash --output-on-failure
+```
+
+`INFERNIX_HY4_STRICT=1` turns a skip into a failure. The generator fetches the few tensors it needs from a pinned revision; the
+text tests also need `tokenizer/`, written by `generate_tokenizer_golden.py` and `generate_prompt_golden.py` in
+`tests/models/hy4_flash/`. `tests/hy4_flash_fixtures.h` describes the directory.
+
+`infernix_hy4_flash_program_bits_test` reads the first six layers of the converted model (`INFERNIX_HY4_ARTIFACT`, with its Engram
+volume beside it). It requires equal bits for a prompt in passes of any width, for drafted rows and for a prompt that takes over a
+kept conversation. `INFERNIX_HY4_LAYERS=42` runs the whole model.
+
+`tests/server/hy4_flash_live.py --base URL --out DIR` runs API scenarios against a server that is already running. It is not a
+CTest. Start the server with at least `--max-context 40960` and its log in `DIR/server.log`: some scenarios read it. The tools
+scenario has fixed seeds, because with thinking on the model sometimes writes a call as text. The injection scenario measures how
+often the model obeys an order in a file; it does not pass or fail on that. Scenarios outside the default list run with
+`--only NAME`; `evicted` needs a freshly started server.
+
 ## What belongs here
 
 A permanent test should protect one current risk, such as:
