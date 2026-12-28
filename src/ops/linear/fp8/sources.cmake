@@ -18,4 +18,5 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k640.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n3072_k1024_f32.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n248320_k3072_f32.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/hy4_flash.cu"
 )

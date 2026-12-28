@@ -45,6 +45,12 @@ infernix_add_family_op_test(infernix_linear_fp8_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_a16.cpp"
   LIBRARIES infernix_linear_test_support)
 
+# Every dense problem of Hy4.1 Flash (FP8 row-scaled, and NVFP4 for the large ones).
+infernix_add_family_op_test(infernix_linear_hy4_flash_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hy4_flash_linear.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_hy4_flash_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+
 infernix_add_family_op_test(infernix_linear_fp8_a8_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_a8.cpp"
   LIBRARIES infernix_linear_test_support)
