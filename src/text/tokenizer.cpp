@@ -3,12 +3,16 @@
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
+#include <utf8proc/utf8proc.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -36,9 +40,19 @@ constexpr std::string_view kInklingSplitPattern =
 constexpr std::string_view kTekkenSplitPattern =
     R"tk([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)tk";
 
+// Hy4.1's three Split stages (tokenizer.json, tencent/Hy4.1-flash). The resource writes the CR, LF and CJK range
+// ends as the characters themselves, not as regex escapes.
+constexpr std::array<std::string_view, 3> kHyV4SplitPatterns{
+    R"hy(\p{N}{1,3})hy",
+    "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+    "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+};
+
 void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pipeline) {
     const char* name = pipeline == TokenizerPipeline::Qwen     ? "Qwen"
                        : pipeline == TokenizerPipeline::Inkling ? "Inkling"
+                       : pipeline == TokenizerPipeline::HyV4    ? "HyV4"
                                                                 : "Tekken";
     const auto require = [name](bool valid, const char* field) {
         if (!valid) {
@@ -52,25 +66,36 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
     // Omitted pipeline descriptions use the architecture's fixed tokenizer semantics.
     // An explicit description must agree with the implemented transformations.
     if (root.contains("normalizer")) {
-        require(pipeline == TokenizerPipeline::Qwen ? type(root["normalizer"], "NFC")
-                                                    : root["normalizer"].is_null(),
+        const auto& normalizer = root["normalizer"];
+        // Hy4.1 spells "no normalizer" as an empty Sequence.
+        const bool empty_sequence = type(normalizer, "Sequence") && normalizer.contains("normalizers") &&
+                                    normalizer["normalizers"].is_array() && normalizer["normalizers"].empty();
+        require(pipeline == TokenizerPipeline::Qwen
+                    ? type(normalizer, "NFC")
+                    : normalizer.is_null() || (pipeline == TokenizerPipeline::HyV4 && empty_sequence),
                 "normalizer");
     }
-    const std::string_view split_pattern = pipeline == TokenizerPipeline::Qwen     ? kQwenSplitPattern
-                                           : pipeline == TokenizerPipeline::Inkling ? kInklingSplitPattern
-                                                                                    : kTekkenSplitPattern;
+    std::span<const std::string_view> split_patterns;
+    switch (pipeline) {
+    case TokenizerPipeline::Qwen: split_patterns = {&kQwenSplitPattern, 1}; break;
+    case TokenizerPipeline::Inkling: split_patterns = {&kInklingSplitPattern, 1}; break;
+    case TokenizerPipeline::Tekken: split_patterns = {&kTekkenSplitPattern, 1}; break;
+    case TokenizerPipeline::HyV4: split_patterns = kHyV4SplitPatterns; break;
+    }
     if (root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
-                    pre["pretokenizers"].is_array() && pre["pretokenizers"].size() == 2,
+                    pre["pretokenizers"].is_array() && pre["pretokenizers"].size() == split_patterns.size() + 1,
                 "pre_tokenizer");
-        const auto& split = pre["pretokenizers"][0];
-        const auto& bytes = pre["pretokenizers"][1];
-        require(type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
-                    split["pattern"].value("Regex", std::string{}) == split_pattern &&
-                    split.value("behavior", std::string{}) == "Isolated" &&
-                    split.value("invert", Json(false)) == false,
-                "pre_tokenizer.Split");
+        for (std::size_t index = 0; index < split_patterns.size(); ++index) {
+            const auto& split = pre["pretokenizers"][index];
+            require(type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
+                        split["pattern"].value("Regex", std::string{}) == split_patterns[index] &&
+                        split.value("behavior", std::string{}) == "Isolated" &&
+                        split.value("invert", Json(false)) == false,
+                    "pre_tokenizer.Split");
+        }
+        const auto& bytes = pre["pretokenizers"].back();
         require(type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
                     bytes.value("use_regex", Json(true)) == false,
                 "pre_tokenizer.ByteLevel");
@@ -496,7 +521,9 @@ uni::CodepointSpan codepoint_at(std::string_view text, std::size_t offset) {
 // The whitespace alternatives both patterns end with, \s*[\r\n]+ | \s+(?!\S) | \s+, from a whitespace `begin`:
 // through the run's last newline if it has one; else the whole run at the end of the text; else the run without
 // its last character when that leaves one (the lookahead's backtrack); else the single character.
-std::size_t whitespace_end(std::string_view text, std::size_t begin) {
+// `text_ends` says where the regex's input ends.
+template <typename TextEnds>
+std::size_t whitespace_end(std::string_view text, std::size_t begin, const TextEnds& text_ends) {
     std::size_t end              = begin;
     std::size_t last_begin       = begin;
     std::size_t last_newline_end = std::string_view::npos;
@@ -510,8 +537,12 @@ std::size_t whitespace_end(std::string_view text, std::size_t begin) {
         if (is_newline(value.value)) { last_newline_end = end; }
     }
     if (last_newline_end != std::string_view::npos) { return last_newline_end; }
-    if (end == text.size()) { return end; }
+    if (text_ends(end)) { return end; }
     return count >= 2 ? last_begin : end;
+}
+
+std::size_t whitespace_end(std::string_view text, std::size_t begin) {
+    return whitespace_end(text, begin, [&](std::size_t offset) { return offset == text.size(); });
 }
 
 // The start of the codepoint that ends at `end` (valid UTF-8 already walked forward).
@@ -718,11 +749,120 @@ std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
     return after_first; // unreachable: every codepoint starts one of the alternatives
 }
 
+// Hy4.1's CJK Split class: the ideographs U+4E00..U+9FA5 only (not the later additions), hiragana, katakana.
+bool is_hy_cjk(std::int32_t cp) noexcept {
+    return (cp >= 0x4e00 && cp <= 0x9fa5) || (cp >= 0x3040 && cp <= 0x30ff);
+}
+
+// The letters, marks, digits, punctuation and symbols Unicode 17 added. Hy4.1's reference tokenizer classifies by
+// Unicode 16, where these are unassigned and so in no class; utf8proc here is at 17. Another utf8proc may know more
+// characters, which this table must then name too: regenerate it before changing the version below.
+static_assert(UTF8PROC_VERSION_MAJOR == 2 && UTF8PROC_VERSION_MINOR == 11,
+              "kUnicode17Additions belongs to utf8proc 2.11 (Unicode 17)");
+constexpr std::pair<std::int32_t, std::int32_t> kUnicode17Additions[] = {
+    {0x88f, 0x88f}, {0xc5c, 0xc5c}, {0xcdc, 0xcdc}, {0x1acf, 0x1add}, {0x1ae0, 0x1aeb}, {0x20c1, 0x20c1},
+    {0x2b96, 0x2b96}, {0xa7ce, 0xa7cf}, {0xa7d2, 0xa7d2}, {0xa7d4, 0xa7d4}, {0xa7f1, 0xa7f1}, {0xfbc3,
+    0xfbd2}, {0xfd90, 0xfd91}, {0xfdc8, 0xfdce}, {0x10940, 0x10959}, {0x10ec5, 0x10ec7}, {0x10ed0, 0x10ed8},
+    {0x10efa, 0x10efb}, {0x11b60, 0x11b67}, {0x11db0, 0x11ddb}, {0x11de0, 0x11de9}, {0x16ea0, 0x16eb8},
+    {0x16ebb, 0x16ed3}, {0x16ff2, 0x16ff6}, {0x187f8, 0x187ff}, {0x18d09, 0x18d1e}, {0x18d80, 0x18df2},
+    {0x1ccfa, 0x1ccfc}, {0x1ceba, 0x1ced0}, {0x1cee0, 0x1cef0}, {0x1e6c0, 0x1e6de}, {0x1e6e0, 0x1e6f5},
+    {0x1e6fe, 0x1e6ff}, {0x1f6d8, 0x1f6d8}, {0x1f777, 0x1f77a}, {0x1f8d0, 0x1f8d8}, {0x1fa54, 0x1fa57},
+    {0x1fa8a, 0x1fa8a}, {0x1fa8e, 0x1fa8e}, {0x1fac8, 0x1fac8}, {0x1facd, 0x1facd}, {0x1faea, 0x1faea},
+    {0x1faef, 0x1faef}, {0x1fbfa, 0x1fbfa}, {0x2b73a, 0x2b73f}, {0x2cea2, 0x2cead}, {0x323b0, 0x33479},
+};
+
+bool in_unicode16(std::int32_t cp) noexcept {
+    if (cp < std::begin(kUnicode17Additions)->first) { return true; }
+    const auto range = std::upper_bound(std::begin(kUnicode17Additions), std::end(kUnicode17Additions), cp,
+                                        [](std::int32_t value, const auto& entry) { return value < entry.first; });
+    return cp > std::prev(range)->second;
+}
+
+bool is_hy_number(std::int32_t cp) noexcept { return uni::is_number(cp) && in_unicode16(cp); }
+bool is_hy_word(std::int32_t cp) noexcept { return is_letter_or_mark(cp) && in_unicode16(cp); }
+bool is_hy_symbol(std::int32_t cp) noexcept { return uni::is_punctuation_or_symbol(cp) && in_unicode16(cp); }
+
+// The end of the piece starting at `begin` under Hy4.1's three Splits (kHyV4SplitPatterns). The first two cut
+// digit and CJK runs out; the third regex then sees each remaining stretch alone, so a digit or CJK character
+// ends its input as the end of the text does (its (?!\S) lookahead holds there). A run no alternative matches
+// (controls, format characters such as U+200D) stays one piece of its own.
+std::size_t hy_word_end(std::string_view text, std::size_t begin) {
+    const auto at = [&](std::size_t offset) { return codepoint_at(text, offset); };
+    // The end of the third Split's input.
+    const auto stops = [&](std::size_t offset) {
+        if (offset >= text.size()) { return true; }
+        const std::int32_t cp = at(offset).value;
+        return is_hy_number(cp) || is_hy_cjk(cp);
+    };
+    const auto run = [&](std::size_t offset, const auto& member) {
+        while (!stops(offset)) {
+            const uni::CodepointSpan value = at(offset);
+            if (!member(value.value)) { break; }
+            offset += value.length;
+        }
+        return offset;
+    };
+    const uni::CodepointSpan first = at(begin);
+    const std::size_t after_first  = begin + first.length;
+    const std::int32_t cp          = first.value;
+
+    if (is_hy_number(cp)) { // \p{N}{1,3}
+        std::size_t end = after_first;
+        for (int count = 1; count < 3 && end < text.size(); ++count) {
+            const uni::CodepointSpan value = at(end);
+            if (!is_hy_number(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+    if (is_hy_cjk(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size() && is_hy_cjk(at(end).value)) { end += at(end).length; }
+        return end;
+    }
+    const auto ascii_letter = [](std::int32_t value) {
+        return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
+    };
+    // [ASCII punctuation][A-Za-z]+ (every ASCII P or S character is in the class)
+    if (cp < 0x80 && is_hy_symbol(cp) && after_first < text.size() &&
+        ascii_letter(at(after_first).value)) {
+        return run(after_first, ascii_letter);
+    }
+    // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+    if (is_hy_word(cp)) { return run(begin, is_hy_word); }
+    const auto letters_after = [&](std::int32_t value, std::size_t next) {
+        return !is_newline(value) && !is_hy_symbol(value) && !stops(next) &&
+               is_hy_word(at(next).value);
+    };
+    if (letters_after(cp, after_first)) { return run(after_first, is_hy_word); }
+    //  ?[\p{P}\p{S}]+[\r\n]*
+    const bool spaced =
+        cp == ' ' && !stops(after_first) && is_hy_symbol(at(after_first).value);
+    if (spaced || is_hy_symbol(cp)) {
+        const std::size_t end = run(spaced ? after_first : begin, is_hy_symbol);
+        return run(end, is_newline);
+    }
+    // \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (uni::is_whitespace(cp)) { return whitespace_end(text, begin, stops); }
+    // No alternative starts here: the gap up to the next match.
+    std::size_t end = after_first;
+    while (!stops(end)) {
+        const uni::CodepointSpan value = at(end);
+        if (is_hy_word(value.value) || is_hy_symbol(value.value) ||
+            uni::is_whitespace(value.value) || letters_after(value.value, end + value.length)) {
+            break;
+        }
+        end += value.length;
+    }
+    return end;
+}
+
 std::size_t word_end(TokenizerPipeline pipeline, std::string_view text, std::size_t begin) {
     switch (pipeline) {
     case TokenizerPipeline::Qwen: return qwen_word_end(text, begin);
     case TokenizerPipeline::Inkling: return inkling_word_end(text, begin);
     case TokenizerPipeline::Tekken: return tekken_word_end(text, begin);
+    case TokenizerPipeline::HyV4: return hy_word_end(text, begin);
     }
     throw std::invalid_argument("Tokenizer: unknown pipeline");
 }

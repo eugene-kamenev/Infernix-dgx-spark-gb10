@@ -53,6 +53,8 @@ bool is_cased_upper_or_other_letter_or_mark(std::int32_t codepoint) noexcept;
 bool is_cased_lower_or_other_letter_or_mark(std::int32_t codepoint) noexcept;
 bool is_mark(std::int32_t codepoint) noexcept;
 bool is_number(std::int32_t codepoint) noexcept;
+// General categories P* and S*.
+bool is_punctuation_or_symbol(std::int32_t codepoint) noexcept;
 // General category Nd only (the decimal digits of every script).
 bool is_decimal_digit(std::int32_t codepoint) noexcept;
 // The Unicode White_Space property, which a regex `\s` matches (Hugging Face tokenizers' Oniguruma):

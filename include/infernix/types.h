@@ -1193,6 +1193,8 @@ struct ToolCallParseDiagnostics {
     std::uint32_t arguments_unwrapped             = 0;
     std::uint32_t required_arguments_missing      = 0;
     std::uint32_t notation_calls                  = 0;
+    // Protocol markers the model wrote inside published argument values, kept there as written (Hy4.1).
+    std::uint32_t native_markers_in_arguments     = 0;
     ToolCallParseFallbackReason fallback_reason   = ToolCallParseFallbackReason::None;
     // Tolerant tool-call mode turned output the strict parser rejects into structured calls.
     bool tolerant_recovered = false;

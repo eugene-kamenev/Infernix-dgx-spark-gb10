@@ -27,6 +27,9 @@ enum class TokenizerPipeline {
     // Mistral "n4-v6" Tekken (NemoChonk): no normalizer, then Tekken's Split pattern with case
     // classes and right-grouped digit runs (kTekkenSplitPattern); byte-level BPE like Qwen.
     Tekken,
+    // Tencent Hy4.1: no normalizer, then three Splits in sequence (kHyV4SplitPatterns: digit runs in
+    // threes from the left, CJK runs, words) - each reads only its own piece; byte-level BPE like Qwen.
+    HyV4,
 };
 
 struct EncodeOptions {
