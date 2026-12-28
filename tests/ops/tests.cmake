@@ -417,6 +417,15 @@ infernix_add_family_op_test(infernix_hyper_connection_test FAMILY projection
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_hyper_connection_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Hy4.1 Flash's compressed indexer: FP64 oracle, exact selection, and bit equality across cuts and rollbacks.
+infernix_add_family_op_test(infernix_group_index_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/hy4_flash/test_group_index.cpp"
+  LIBRARIES infernix_ops)
+# The *_golden entries (and latent_moe_fixture) run real weights and skip without INFERNIX_HY4_FIXTURES
+# (tests/hy4_flash_fixtures.h).
+infernix_add_family_op_test(infernix_group_index_golden_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/hy4_flash/test_group_index.cpp"
+  LIBRARIES infernix_ops)
 # hyper_connection_stream_mean (DFlash2's target features) against the FP64 stream mean.
 infernix_add_family_op_test(infernix_hyper_connection_stream_mean_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hyper_connection_stream_mean.cpp"
@@ -605,6 +614,13 @@ add_test(NAME infernix_mxfp4_moe_budget_test COMMAND ${infernix_mxfp4_moe_test_C
 set_tests_properties(infernix_mxfp4_moe_budget_test PROPERTIES
   SKIP_RETURN_CODE 77
   ENVIRONMENT "INFERNIX_DRAFT_EXPERT_BUDGET=2")
+# Hy4.1 Flash's latent attention: FP64 oracle, call-width invariance, rollback.
+infernix_add_family_op_test(infernix_latent_attention_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_attention.cpp"
+  LIBRARIES infernix_ops infernix::json)
+infernix_add_family_op_test(infernix_latent_attention_golden_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_attention.cpp"
+  LIBRARIES infernix_ops infernix::json)
 infernix_add_family_op_test(infernix_sigmoid_router_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_router.cpp"
   LIBRARIES infernix_ops)
