@@ -16,5 +16,8 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/parameters.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/state.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/conversations.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/engine_program.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/scoring.cpp"
 )
