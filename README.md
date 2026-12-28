@@ -22,6 +22,7 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
 | **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP, DFlash2, SuffixAutomaton n-gram, `262K` context (`./tools/download_models.sh --nemochonk-nano`). |
 | **NemoChonk-Nano-95B-A7B DFlash2** | `NemoChonkForCausalLM` (draft) | [eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix](https://huggingface.co/eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix) | Companion 5-layer NVFP4+Q8 DFlash2 draft artifact (`717.4 MiB`) for `NemoChonk-Nano-95B-A7B-Preview` via `--draft-model` (auto-attached by `./presets/nemochonk-nano-fast.sh`). |
+| **Hy4.1 Flash** | `HYV4FlashForCausalLM` | No published artifact; [convert](docs/hy4_1-flash.md#convert) [RadixArk/Hy4.1-flash-NVFP4](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4) | FP8 dense weights with the checkpoint's NVFP4 experts (`84.8 GiB`), Engram volume on NVMe (`120 GiB`), 128K context, tools and thinking, optional DFly2.1 drafter (`0.9 GB`). DGX Spark only, text only, one request at a time ([guide](docs/hy4_1-flash.md)). |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
 
 Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be found at [https://huggingface.co/wallawalla47](https://huggingface.co/wallawalla47).
@@ -180,6 +181,7 @@ Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU
 - [Serving Recipes](recipes/README.md)
 - [Launch Presets](presets/README.md)
 - [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md)
+- [Hy4.1 Flash Guide](docs/hy4_1-flash.md)
 - [Weight Conversion Guide](docs/weight-conversion.md)
 - [Perplexity & Quality Evaluation](docs/perplexity.md)
 

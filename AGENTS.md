@@ -42,7 +42,8 @@ Infernix is a from-scratch C++/CUDA inference engine for maximum single-GPU perf
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
 use the same architecture, binding and execution path. It also implements `Qwen4ExpForCausalLM`
 (Qwen3.8-Flash-Next, model family `qwen4_exp`), whose routed experts are offloaded to host memory or
-the SSD behind a VRAM expert cache. The implementation targets `sm_120a` and is tuned on NVIDIA
+the SSD behind a VRAM expert cache. `HYV4FlashForCausalLM` (Hy4.1 Flash, model family `hy4_flash`) runs on unified memory only, with
+one execution lane. The implementation targets `sm_120a` and is tuned on NVIDIA
 GeForce RTX 5090.
 
 Generation uses one GPU, one resident model, one to eight resident execution lanes fixed at startup,
