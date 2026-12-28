@@ -127,6 +127,17 @@ when present) and exports the GB10 fast-path defaults (`INFERNIX_PREFILL_NVFP4_A
 (`96/100`), or also `INFERNIX_DECODE_MOE_MASS_CAP=0 INFERNIX_PREFILL_MOE_MASS_CAP=0` for full 10/10
 routed experts (`98/100` on full `tool-eval-bench`), or set `MODELS_DIR`/`MODEL_DIR`/`MODEL`/`DRAFT_MODEL`/`RECIPE`/`BINARY`/`HOST`/`PORT` to override.
 
+## Hy4.1 Flash
+
+| Script | Recipe | Use |
+|---|---|---|
+| `hy4.1-flash-128k.sh` | `hy4.1-flash-128k.toml` | one request at a time at a 131,072-token window, three kept conversations, thinking off unless a request asks for it |
+
+There is no artifact to download: [convert it](../docs/hy4_1-flash.md#convert) first. The script resolves
+`models/Hy4.1-Flash-NVFP4-FP8-Infernix/Hy4.1-Flash-NVFP4-FP8-Infernix.infernix` and the Engram volume `<artifact>.ngram` beside it. A drafter at
+`<artifact>.dfly` is used when it is there; `--spec off` leaves it out. Set
+`MODELS_DIR`, `MODEL_DIR`, `MODEL`, `NGRAM`, `BINARY`, `HOST` or `PORT` to override.
+
 ## Environment
 
 | Variable | Default |

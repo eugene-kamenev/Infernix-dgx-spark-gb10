@@ -55,4 +55,8 @@ extern const Fp8LinearShape kFp8N2560K640;
 // the shared expert's down projection and the vocabulary head.
 extern const Fp8LinearShape kFp8F32N3072K1024;
 extern const Fp8LinearShape kFp8F32N248320K3072;
+// Hy4.1 Flash's dense problems (shapes/hy4_flash.cu; fp8_e4m3fn_row_bf16).
+inline constexpr int kFp8Hy4FlashCount = 16;
+extern const Fp8LinearShape kFp8Hy4Flash[kFp8Hy4FlashCount];
+extern const Fp8LinearShape kFp8N120832K3072; // its vocabulary head
 } // namespace infernix::ops::detail

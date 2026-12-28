@@ -1,0 +1,14 @@
+# Hy4.1 Flash (HYV4FlashForCausalLM) on DGX Spark GB10: one request at a time at a 131,072-token window.
+# Convert the artifact first (docs/hy4_1-flash.md#convert); the Engram volume is <artifact>.ngram unless --ngram-volume names it.
+# The drafter <artifact>.dfly is used when it is there (docs/hy4_1-flash.md#convert); --spec off leaves it out.
+# The model runs one lane whatever max-concurrency says, keeps BF16 latents only, and draws at temperature 0.9 over the whole
+# vocabulary unless a request asks for something else. Those defaults are left alone here.
+
+model-id = "hy4.1-flash"
+max-context = 131072
+max-concurrency = 1
+kv-capacity = 393216  # 3 kept conversations x 131,072 tokens: 6.4 GiB with their checkpoints
+kv-dtype = "bf16"
+prefill-chunk = 4096
+default-max-tokens = 8192
+reasoning-effort = "none"  # thinking off: with it on, some tool calls are written as text; a request can ask for "high"

@@ -1,0 +1,19 @@
+Hy4.1 Flash NVFP4 + FP8 for Infernix
+
+This is a Derivative Work of Hy4.1-flash by Tencent
+(https://huggingface.co/tencent/Hy4.1-flash), licensed under the Tencent Hy License,
+Version 1.0 (see LICENSE). Section 10 of that license applies to every recipient.
+
+It was converted from RadixArk/Hy4.1-flash-NVFP4
+(https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4), revision
+1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9, an NVFP4 quantization of the routed experts made with
+NVIDIA Model Optimizer v0.49.0.
+
+Changes made by the Infernix converter (tools.convert, recipe hy4_1_flash_nvfp4):
+- the weights are repacked into Infernix's container format;
+- the attention, shared-expert, dense-layer, Engram-projection and output-head matrices are
+  quantized from BF16 to FP8 (E4M3) with one BF16 scale per row;
+- the Engram rows are stored in a separate volume;
+- the vision tower is left out;
+- tokenizer_config.json is completed with the added tokens of tokenizer.json.
+The routed experts' NVFP4 words and activation scales are unchanged.

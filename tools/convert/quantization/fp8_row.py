@@ -70,7 +70,9 @@ def _round_e4m3fn_rne(values: np.ndarray) -> np.ndarray:
     return words
 
 
-def _quantize_host_rows(host: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _quantize_host_rows(host: np.ndarray, widen: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Codes and BF16 scale words; each row's scale is its largest magnitude / 448, times ``widen``."""
+
     if host.dtype != np.float32 or host.ndim != 2:
         raise TypeError("FP8 quantization rows must be a rank-two binary32 array")
     if not np.isfinite(host).all():
@@ -79,7 +81,7 @@ def _quantize_host_rows(host: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     max_abs = np.max(np.abs(host), axis=1)
     zero_rows = max_abs == np.float32(0.0)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        raw_scale = (max_abs.astype(np.float64) / float(_E4M3FN_MAX)).astype(np.float32)
+        raw_scale = (max_abs.astype(np.float64) / float(_E4M3FN_MAX) * (1.0 if widen is None else widen)).astype(np.float32)
     scale_words = _bf16_rne_words(raw_scale)
     underflow = (scale_words == 0) & ~zero_rows
     scale_words[underflow] = _BF16_MIN_SUBNORMAL_WORD
@@ -107,15 +109,39 @@ def _quantize_host_rows(host: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return codes, scale_words
 
 
-def quantize_bf16_rows(weight: torch.Tensor) -> RowScaledFp8Words:
-    """Quantize BF16 ``[N,K]`` values to E4M3FN codes and BF16 row scales."""
+def least_error_widening(rows: torch.Tensor, steps: int = 16) -> torch.Tensor:
+    """Each row's factor in ``2^(j / steps)``, ``0 <= j < steps``, with the least squared error.
+
+    A factor of two moves every code by one binade and changes nothing but the smallest values, so one
+    octave holds every distinct alignment of the row with the code grid. No factor is below one: the
+    largest magnitude is never clipped. Ties keep the smaller factor."""
+
+    base = rows.abs().amax(dim=1, keepdim=True).double() / float(_E4M3FN_MAX)
+    best = torch.full((rows.shape[0],), float("inf"), dtype=torch.float64)
+    widen = torch.ones_like(best)
+    for j in range(steps):
+        factor = 2.0 ** (j / steps)
+        scale = (base * factor).float().to(torch.bfloat16).float()
+        scale = torch.where(scale > 0, scale, 1.0)
+        codes = (rows / scale).clamp(-float(_E4M3FN_MAX), float(_E4M3FN_MAX)).to(torch.float8_e4m3fn)
+        error = (codes.float() * scale - rows).double().square().sum(dim=1)
+        widen = torch.where(error < best, factor, widen)
+        best = torch.minimum(best, error)
+    return widen
+
+
+def quantize_bf16_rows(weight: torch.Tensor, *, mse: bool = False) -> RowScaledFp8Words:
+    """Quantize BF16 ``[N,K]`` values to E4M3FN codes and BF16 row scales.
+
+    ``mse`` picks each row's scale by ``least_error_widening`` instead of its largest magnitude."""
 
     if weight.dtype != torch.bfloat16 or weight.dim() != 2:
         raise TypeError("FP8 quantization source must be a rank-two BF16 tensor")
     if any(dim <= 0 for dim in weight.shape):
         raise ValueError("FP8 quantization source dimensions must be positive")
     host = weight.detach().to(device="cpu", dtype=torch.float32).numpy()
-    code_words, scale_words = _quantize_host_rows(host)
+    widen = least_error_widening(torch.from_numpy(host)).numpy() if mse else None
+    code_words, scale_words = _quantize_host_rows(host, widen)
     codes = torch.from_numpy(code_words.copy())
     signed_scales = torch.from_numpy(scale_words.view(np.int16).copy())
     return RowScaledFp8Words(codes, signed_scales.view(torch.bfloat16))

@@ -21,6 +21,9 @@ namespace infernix::serve {
 // target frontend sees it.
 using MediaAcquirer = std::function<infernix::OwnedMedia(const ContentPart&)>;
 
+// LoadSummary::architecture of Hy4.1 Flash, whose chat template and markers need rules of their own here.
+inline constexpr std::string_view kHy4FlashArchitecture = "HYV4FlashForCausalLM";
+
 struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;
     std::optional<infernix::ReasoningEffort> reasoning_effort;
@@ -29,7 +32,8 @@ struct ResolvedPromptSemantics {
 };
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,
-                                                 const ServeOptions& server);
+                                                 const ServeOptions& server,
+                                                 std::string_view architecture = {});
 
 infernix::PromptInput to_prompt_input(const GenerationRequest& req,
                                     const ResolvedPromptSemantics& semantics,

@@ -834,6 +834,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--pending-timeout-ms") {
             options.pending_timeout_ms = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--pending-timeout-ms"), "pending-timeout-ms"));
+            options.pending_timeout_explicit = true;
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
@@ -1382,6 +1383,7 @@ infernix::EngineOptions to_engine_options(const ServeOptions& options) {
     engine_options.prefill_layer_steps          = options.prefill_layer_steps.value_or(0U);
     engine_options.max_pending_requests         = options.max_pending_requests;
     engine_options.pending_timeout_ms           = options.pending_timeout_ms;
+    engine_options.pending_timeout_explicit     = options.pending_timeout_explicit;
     engine_options.prefill_chunk                = options.prefill_chunk;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
     engine_options.prefill_split_workspace_mib  = options.prefill_split_workspace_mib;

@@ -81,6 +81,8 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_flash_next_nvfp4` | Qwen3.8-Flash-Next recipe A: every tensor as NVIDIA stores it (routed experts as exact `nvfp4_mul` banks, the FP8 n-gram table in its own volume); only the MTP drafter re-quantized (Q8 projections, Q4 experts) ([guide](qwen3_8-flash-next.md)) | None |
 | `qwen3_8_flash_next_nvfp4_dense8` | Recipe B (Dense8): recipe A plus Q8 for the dense projection classes that dominate per-token weight reads (GDN, QSA output, shared experts, hyper-connection mixers, PLE projections, `lm_head`) | None |
 | `qwen3_8_flash_next_fp4_local` | NVIDIA's QAD Qwen3.8-Flash-Next-FP4-Local, bit-exact: `nvfp4_mul` expert banks (NVFP4-CSF scales restored) with their calibrated activation scales, run W4A16 by default and W4A4 with `--expert-a4-activations`, MXFP8 GDN/QSA/shared-expert projections as `fp8_e4m3fn_g32_e8m0`, the NVFP4 vision MLPs and merger as dense `nvfp4_mul` in `nvfp4_rg16_v1`, FP32 norms kept, the NVFP4 n-gram table in its own volume; only the drafter re-quantized ([guide](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint)) | None |
+| `hy4_1_flash_nvfp4` | Hy4.1 Flash from RadixArk's experts-only NVFP4 export: routed experts as exact `nvfp4_mul` banks, dense projections and the output head as FP8 rows, router, attention index and embedding as stored, the BF16 Engram rows in an n-gram volume ([guide](hy4_1-flash.md#convert)) | None |
+| `hy4_1_flash_nvfp4_bitexact` | The same with every tensor as the checkpoint stores it | None |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
@@ -152,6 +154,9 @@ The recipe stores the drafter as NInfer's official Qwen3.8-27B artifact stores i
 BF16 dynamic-convolution kernel projections, selector projection and codebooks, norms and base
 kernels. The drafter reuses the main artifact's token embedding and its text or proposal head, so
 the companion holds none of them (776 MB). See [container §4.3](maintainer/artifact-container.md#43-companion-artifacts).
+
+Hy4.1 Flash's DFly2.1 drafter is a companion too. Its weights are in the model's own checkpoint, so it needs no `--source`:
+`--components dfly` with the recipe `hy4_1_flash_dfly`, or `hy4_1_flash_dfly_bitexact` for BF16 ([guide](hy4_1-flash.md#convert)).
 
 ## Change part of a recipe
 

@@ -28,6 +28,7 @@ add_library(infernix_engine STATIC
   engine/model_instance.cpp
   engine/qwen4_exp_instance.cpp
   engine/nemochonk_instance.cpp
+  engine/hy4_flash_instance.cpp
   engine/inkling2_instance.cpp
   engine/engine.cpp
 )

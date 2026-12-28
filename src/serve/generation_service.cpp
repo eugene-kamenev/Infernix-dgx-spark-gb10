@@ -409,7 +409,7 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
         const Clock::time_point deadline =
             deadline_policy == DeadlinePolicy::UnboundedStartup
                 ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
+                : started + std::chrono::milliseconds(wait().milliseconds);
         return std::make_shared<RequestLifetime>(capacity, started, deadline);
     } catch (...) {
         capacity->active.fetch_sub(1, std::memory_order_release);
@@ -448,7 +448,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     PreparedRequest prepared;
     prepared.constraint_param               = request.constraint_param;
     prepared.tool_schema_params             = tool_declaration_params(request);
-    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
+    const ResolvedPromptSemantics semantics =
+        resolve_prompt_semantics(request, options_, engine_->load_summary().architecture);
     infernix::RequestOptions request_options  = to_request_options(
         request, options_, semantics, cache_participation == CacheParticipation::ReadWrite,
         engine_->load_summary().architecture);
@@ -456,6 +457,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     prepared.thinking_budget      = request_options.execution.thinking.budget;
     prepared.reasoning_effort     = semantics.reasoning_effort;
     prepared.preserve_thinking    = semantics.preserve_thinking;
+    prepared.announce_seed        = !request.sampling.seed && engine_->load_summary().architecture == kHy4FlashArchitecture;
     const bool request_has_media  = request.media_item_count() != 0;
     if (request_has_media && !options_.enable_vision) {
         const std::invalid_argument error("Vision is disabled for this server");
@@ -578,7 +580,8 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     const std::shared_ptr<RequestLifetime> lifetime = acquire_lifetime(
         count_capacity_, DeadlinePolicy::ClientPendingTimeout, "token count queue is full");
     const Clock::time_point deadline        = lifetime->deadline;
-    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
+    const ResolvedPromptSemantics semantics =
+        resolve_prompt_semantics(request, options_, engine_->load_summary().architecture);
     try {
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);

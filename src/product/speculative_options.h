@@ -27,6 +27,7 @@ namespace infernix::product {
 // until it resolves it), anything else names one.
 inline void apply_speculative_backend(SpeculativeOptions& options, std::string_view value) {
     options.backend_auto = value == "auto";
+    options.backend_off  = value == "off";
     options.backend      = options.backend_auto ? SpeculativeBackend::None : parse_speculative_backend(value);
 }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from .methods import (
     cast_direct,
     fp8_row_maxabs,
+    fp8_row_mse,
     grouped_absmax,
     grouped_mse,
     import_encoded,
@@ -1272,6 +1273,70 @@ def nemochonk_dflash2_nvfp4(model, recipe, sources):
                 )
 
 
+_HY4_1_FLASH_ATTENTION = (
+    "/attention/q_a", "/attention/kv_a", "/attention/q_b", "/attention/key_b", "/attention/value_b",
+    "/attention/output_gate", "/attention/output",
+)
+_HY4_1_FLASH_MLP = ("/mlp/gate", "/mlp/up", "/mlp/down")
+
+
+def _hy4_1_flash_component(model, component):
+    if model.config.get("architectures") != ["HYV4FlashForCausalLM"] or set(model.components) != {component}:
+        raise ValueError(f"this official recipe converts Hy4.1 Flash with --components {component}")
+
+
+def hy4_1_flash_nvfp4_bitexact(model, recipe, sources):
+    """Hy4.1 Flash from an experts-only NVFP4 export (RadixArk/Hy4.1-flash-NVFP4), every tensor as the checkpoint stores it:
+    the routed experts as exact ``nvfp4_mul`` banks with their calibrated activation scales, the rest BF16 or FP32, the
+    Engram rows in BF16 in their own volume."""
+
+    from .expert_banks import import_expert_bank
+
+    _hy4_1_flash_component(model, "text")
+    for name, parameter in model.parameters.items():
+        if name.endswith("/moe/experts"):
+            recipe.assign(
+                name,
+                format="nvfp4_mul",
+                layout="nvfp4_expert_rg16_v1",
+                method=import_expert_bank,
+                activation_policy="AllowA4",
+            )
+            recipe.group(name, shape=parameter.shape)
+
+
+def hy4_1_flash_nvfp4(model, recipe, sources):
+    """``hy4_1_flash_nvfp4_bitexact`` with the dense projections and ``output_head`` in FP8 rows with BF16 scales (W8A16).
+    The router and the sparse-attention indexer stay BF16: they choose experts and tokens, so a rounding there changes a
+    selection, and they are small. So does the token embedding."""
+
+    hy4_1_flash_nvfp4_bitexact(model, recipe, sources)
+    dense = (
+        *_HY4_1_FLASH_ATTENTION, *_HY4_1_FLASH_MLP,
+        "/moe/shared/gate", "/moe/shared/up", "/moe/shared/down", "/moe/latent_down", "/moe/latent_up",
+        "/engram/key", "/engram/value",
+    )
+    for name in model.parameters:
+        if name == "text/output_head" or name.endswith(dense):
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs)
+
+
+def hy4_1_flash_dfly_bitexact(model, recipe, sources):
+    """Hy4.1 Flash's DFly2.1 drafter as a companion artifact (``tools.convert --components dfly``), in BF16."""
+
+    _hy4_1_flash_component(model, "dfly")
+
+
+def hy4_1_flash_dfly(model, recipe, sources):
+    """``hy4_1_flash_dfly_bitexact`` with the projections of the drafter's blocks in FP8 rows with least-error BF16 scales.
+    They share one format, because the engine has measured the cost of a draft for such drafters only."""
+
+    hy4_1_flash_dfly_bitexact(model, recipe, sources)
+    for name in model.parameters:
+        if name.endswith(_HY4_1_FLASH_ATTENTION + _HY4_1_FLASH_MLP):
+            recipe.assign(name, format=FP8, method=fp8_row_mse)
+
+
 def deepseek_v41(model, recipe, sources):
     """DeepSeek-V4.1-Flash from the 1214 GGUF (``tools.convert --gguf``).
 
@@ -1343,4 +1408,8 @@ RECIPES = {
     "nemochonk_dflash2": nemochonk_dflash2,
     "nemochonk_dflash2_nvfp4_mlp": nemochonk_dflash2_nvfp4_mlp,
     "nemochonk_dflash2_nvfp4": nemochonk_dflash2_nvfp4,
+    "hy4_1_flash_nvfp4": hy4_1_flash_nvfp4,
+    "hy4_1_flash_nvfp4_bitexact": hy4_1_flash_nvfp4_bitexact,
+    "hy4_1_flash_dfly": hy4_1_flash_dfly,
+    "hy4_1_flash_dfly_bitexact": hy4_1_flash_dfly_bitexact,
 }

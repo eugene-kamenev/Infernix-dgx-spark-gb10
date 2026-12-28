@@ -1,0 +1,37 @@
+# Every matrix of Hy4.1 Flash and of its drafter, with its shape in the kernel (gate and up, key and value are one matrix) and
+# the formats it may be stored in. test_load_rules.cpp holds the loader to this list and test_hy4_flash.py the converter.
+text/token_embedding 120832 3072 bf16 fp8
+text/output_head 120832 3072 bf16 fp8
+text/attention/q_a 1024 3072 bf16 fp8
+text/attention/q_b 8192 1024 bf16 fp8
+text/attention/q_b 16384 1024 bf16 fp8
+text/attention/kv_a 576 3072 bf16 fp8
+text/attention/key_b 6144 512 bf16 fp8
+text/attention/key_b 12288 512 bf16 fp8
+text/attention/value_b 8192 512 bf16 fp8
+text/attention/value_b 16384 512 bf16 fp8
+text/attention/output_gate 8192 3072 bf16 fp8
+text/attention/output_gate 16384 3072 bf16 fp8
+text/attention/output 3072 8192 bf16 fp8
+text/attention/output 3072 16384 bf16 fp8
+text/indexer/query 2048 1024 bf16
+text/indexer/head_weights 16 3072 bf16
+text/indexer/token_key 128 3072 bf16
+text/mlp/gate 27648 3072 bf16 fp8
+text/mlp/down 3072 13824 bf16 fp8
+text/moe/router 512 3072 bf16
+text/moe/latent_down 1536 3072 bf16 fp8
+text/moe/latent_up 3072 1536 bf16 fp8
+text/moe/shared/gate 3072 3072 bf16 fp8
+text/moe/shared/down 3072 1536 bf16 fp8
+text/engram/key 15360 1536 bf16 fp8
+# The drafter's are all in one format, because only such a drafter has measured costs.
+dfly/attention/q_a 1024 3072 bf16 fp8
+dfly/attention/q_b 8192 1024 bf16 fp8
+dfly/attention/kv_a 576 3072 bf16 fp8
+dfly/attention/key_b 6144 512 bf16 fp8
+dfly/attention/value_b 8192 512 bf16 fp8
+dfly/attention/output_gate 8192 3072 bf16 fp8
+dfly/attention/output 3072 8192 bf16 fp8
+dfly/mlp/gate 18432 3072 bf16 fp8
+dfly/mlp/down 3072 9216 bf16 fp8

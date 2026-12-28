@@ -330,8 +330,17 @@ def grouped_mse_norm(request: PrepareRequest) -> PreparedMethod:
 
 def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     """Round inputs to BF16, then quantize to FP8 codes with BF16 row scales."""
+    return _fp8_row_quantized(request, mse=False)
+
+
+def fp8_row_mse(request: PrepareRequest) -> PreparedMethod:
+    """``fp8_row_maxabs`` with each row's least-squared-error scale among 16 within one octave."""
+    return _fp8_row_quantized(request, mse=True)
+
+
+def _fp8_row_quantized(request: PrepareRequest, *, mse: bool) -> PreparedMethod:
     if request.target.format != "fp8_e4m3fn_row_bf16" or len(request.target.shape) != 2:
-        raise ValueError("fp8_row_maxabs requires the row-scaled FP8 matrix format")
+        raise ValueError("FP8 row quantization requires the row-scaled FP8 matrix format")
     _preflight(request)
     n, k = request.target.shape
 
@@ -343,7 +352,7 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
                 .reshape(end - begin, k)
                 .to(torch.bfloat16)
             )
-            encoded = quantize_bf16_rows(values)
+            encoded = quantize_bf16_rows(values, mse=mse)
             output.write_codes(begin, encoded.codes, encoded.scales)
 
     return request.job(produce=produce)
@@ -683,6 +692,7 @@ METHODS: dict[str, Method] = {
     "grouped_mse": grouped_mse,
     "grouped_mse_norm": grouped_mse_norm,
     "fp8_row_maxabs": fp8_row_maxabs,
+    "fp8_row_mse": fp8_row_mse,
     "import_encoded": import_encoded,
     "import_ggml_rows": import_ggml_rows,
     "nvfp4_absmax": nvfp4_absmax,

@@ -32,6 +32,7 @@ struct RequestLogContext {
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
     infernix::ResolvedSamplingParameters sampling;
+    bool seed_chosen_by_server = false; // and to be named in the operational log
     double acquisition_seconds = 0.0;
     infernix::PromptPreparationStats preparation;
 };
