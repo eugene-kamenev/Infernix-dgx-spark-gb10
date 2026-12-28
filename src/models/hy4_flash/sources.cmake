@@ -7,6 +7,11 @@ target_sources(infernix_model_loading PRIVATE
 )
 
 target_sources(infernix_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/dfly/checkpoint.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dfly/companion.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dfly/costs.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dfly/drafter.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dfly/length.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/engram.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/parameters.cpp"
