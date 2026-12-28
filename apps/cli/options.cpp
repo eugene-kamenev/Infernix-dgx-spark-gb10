@@ -154,6 +154,10 @@ constexpr std::array kCliOptions{
     CliOption{"--min-p"},
     CliOption{"--presence-penalty"},
     CliOption{"--frequency-penalty"},
+    CliOption{"--dry-multiplier"},
+    CliOption{"--dry-base"},
+    CliOption{"--dry-allowed-length"},
+    CliOption{"--dry-penalty-last-n"},
     CliOption{"--seed"},
     CliOption{"--greedy", false},
     CliOption{"--log-level"},
@@ -197,7 +201,9 @@ std::string usage_text(const char* argv0) {
            "       [--lm-head-draft] [--spec-min-p P] [--draft-tree-nodes auto|N] [--draft-tree-paths N]\n"
            "       [--ngram-draft-tokens 1..63|auto] [--ngram-min-match 4..64]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
-           "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
+           "       [--presence-penalty F] [--frequency-penalty F]\n"
+           "       [--dry-multiplier F] [--dry-base F] [--dry-allowed-length N] [--dry-penalty-last-n N]\n"
+           "       [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
            "       [--chat-template FILE] [--ngram-volume FILE] [--ngram-residency auto|ram|volume]\n"
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a8-activations]\n"
@@ -375,6 +381,13 @@ std::string usage_text(const char* argv0) {
            "  --min-p F                minimum token probability (0-1)\n"
            "  --presence-penalty F     -2 to 2\n"
            "  --frequency-penalty F    -2 to 2\n"
+           "  --dry-multiplier F       DRY sequence repetition penalty strength (0 = off;\n"
+           "                           model preset: 0.5 on NemoChonk, 0 otherwise)\n"
+           "  --dry-base F             DRY penalty growth per repeated token (default 1.75)\n"
+           "  --dry-allowed-length N   DRY match length ignored before penalizing\n"
+           "                           (model preset: 8 on NemoChonk, 2 otherwise)\n"
+           "  --dry-penalty-last-n N   DRY look-back window in tokens (-1 = whole output;\n"
+           "                           model preset: 2048 on NemoChonk, -1 otherwise)\n"
            "  --seed N                 fixed random seed\n"
            "  --greedy                 force temperature 0 (exact argmax)\n"
            "  --stop-token-id N...     stop token ids\n"
@@ -658,6 +671,30 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--frequency-penalty") {
             options.sampling.frequency_penalty =
                 parse_float(value(arg), "frequency-penalty", -2.0F, 2.0F);
+        } else if (arg == "--dry-multiplier") {
+            options.sampling.dry_multiplier =
+                parse_float(value(arg), "dry-multiplier", 0.0F, 100.0F);
+        } else if (arg == "--dry-base") {
+            const float base = parse_float(value(arg), "dry-base", 1.0F, 10.0F);
+            if (!(base > 1.0F)) { throw std::invalid_argument("--dry-base must be > 1"); }
+            options.sampling.dry_base = base;
+        } else if (arg == "--dry-allowed-length") {
+            const std::uint32_t allowed = parse_u32(value(arg), "dry-allowed-length");
+            if (allowed > 64) {
+                throw std::invalid_argument("--dry-allowed-length must be in [1,64]");
+            }
+            options.sampling.dry_allowed_length = static_cast<std::int32_t>(allowed);
+        } else if (arg == "--dry-penalty-last-n") {
+            const char* text = value(arg);
+            if (std::string_view(text) == "-1") {
+                options.sampling.dry_penalty_last_n = -1;
+            } else {
+                const std::uint32_t last_n = parse_u32(text, "dry-penalty-last-n", true);
+                if (last_n > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+                    throw std::invalid_argument(std::string("invalid dry-penalty-last-n: ") + text);
+                }
+                options.sampling.dry_penalty_last_n = static_cast<std::int32_t>(last_n);
+            }
         } else if (arg == "--seed") {
             options.sampling.seed = parse_u64(value(arg), "seed");
         } else if (arg == "--greedy") {

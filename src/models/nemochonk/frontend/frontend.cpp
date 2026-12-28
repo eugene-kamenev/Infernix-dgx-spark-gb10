@@ -272,9 +272,21 @@ Frontend::Frontend(const FrontendResources& resources, FrontendOptions options) 
     stop_policy_.include_model_defaults = true;
     stop_policy_.token_ids = impl->default_stop_ids;
     impl_                  = std::move(impl);
-    // The model card's recommended sampling (temperature 1.0, top_p 1.0, min_p 0.005) for both
-    // modes: the Mistral format has no separate thinking/non-thinking preset.
-    sampling_defaults_.thinking = SamplingPreset{.temperature = 1.0F, .top_k = 0, .top_p = 1.0F, .min_p = 0.005F};
+    // The model card's recommended sampling (temperature 1.0, top_p 1.0, min_p 0.005) plus mild
+    // long-cycle DRY (0.5 / 1.75 / allowed=8 / last_n=2048) to curb multi-paragraph reasoning
+    // loops. Placed in `sampling_defaults_` so `resolve_sampling()` automatically clears DRY on
+    // greedy (`temperature == 0`) and constrained (`json_schema` / grammar) requests while
+    // allowing `--dry-multiplier 0` to override it off.
+    sampling_defaults_.thinking = SamplingPreset{
+        .temperature        = 1.0F,
+        .top_k              = 0,
+        .top_p              = 1.0F,
+        .min_p              = 0.005F,
+        .dry_multiplier     = 0.5F,
+        .dry_base           = 1.75F,
+        .dry_allowed_length = 8,
+        .dry_penalty_last_n = 2048,
+    };
     sampling_defaults_.non_thinking = sampling_defaults_.thinking;
 }
 

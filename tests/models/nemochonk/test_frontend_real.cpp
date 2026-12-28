@@ -272,9 +272,14 @@ int main() {
                   "the default stop token is not EOS");
             const ModelSamplingDefaults& sampling = frontend.sampling_defaults();
             check(sampling.thinking.temperature == 1.0F && sampling.thinking.top_p == 1.0F &&
-                      sampling.thinking.min_p == 0.005F,
+                      sampling.thinking.min_p == 0.005F &&
+                      sampling.thinking.dry_multiplier == 0.5F &&
+                      sampling.thinking.dry_base == 1.75F &&
+                      sampling.thinking.dry_allowed_length == 8 &&
+                      sampling.thinking.dry_penalty_last_n == 2048,
                   "the thinking sampling defaults differ");
-            check(sampling.non_thinking.temperature == sampling.thinking.temperature,
+            check(sampling.non_thinking.temperature == sampling.thinking.temperature &&
+                      sampling.non_thinking.dry_multiplier == sampling.thinking.dry_multiplier,
                   "the non-thinking sampling defaults differ");
         }
         // Text round-trip through the tokenizer and forced token ids.

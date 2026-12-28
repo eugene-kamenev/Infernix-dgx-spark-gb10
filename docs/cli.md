@@ -107,8 +107,8 @@ combined with `--reasoning-effort`.
 
 `--reasoning-loop off|stop|conclude` (default `off`) ends the reply (`stop`) or closes the thinking
 with the same control span and lets the model answer (`conclude`) when the open thinking keeps
-repeating whole passages: every 512 thinking tokens, 25 % of the last 2,000 words inside a 12-word
-passage seen three times. The check and its limits are described in
+repeating whole passages: every 256 thinking tokens, at least 15 % of the 2,000-word window
+(300 words) inside an 8-word passage seen three times. The check and its limits are described in
 [serving](serving.md), under `--reasoning-loop`.
 
 `--max-new` counts every committed generated token, including internally inserted control tokens.
@@ -306,6 +306,10 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--min-p F` | min-p-threshold override | registered model/mode default |
 | `--presence-penalty F` | presence-penalty override | registered model/mode default; `0` with an output constraint |
 | `--frequency-penalty F` | frequency-penalty override | registered model/mode default (`0`) |
+| `--dry-multiplier F` | Qwen4Exp and NemoChonk DRY repetition penalty override (`0` disables; active DRY is rejected on other model families) | model preset (`0.5` on NemoChonk, `0` otherwise) |
+| `--dry-base F` | DRY exponential penalty growth factor, greater than `1` | `1.75` |
+| `--dry-allowed-length N` | DRY minimum matched suffix length, `1..64` | model preset (`8` on NemoChonk, `2` otherwise) |
+| `--dry-penalty-last-n N` | DRY output look-back window (`-1` = whole output, `0` = off) | model preset (`2048` on NemoChonk, `-1` otherwise) |
 | `--seed N` | sampling seed | `0` |
 | `--log-colours on\|off` | colour the statistics output on stderr | on when stderr is a terminal |
 
@@ -322,9 +326,13 @@ and rendered prompt mode. The current official models use:
 | Qwen3.6-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 | Qwen3.8-Flash-Next | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
 | Qwen3.8-Flash-Next | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
+| NemoChonk | thinking / non-thinking | `1.0` | `1.0` | `0` | `0.005` | `0` |
 
-Frequency penalty is `0` in every registered preset. Task-specific profiles such as Qwen's
-precise-coding profile use explicit sampling overrides.
+Frequency penalty is `0` in every registered preset. NemoChonk also sets DRY defaults
+`0.5/1.75/8/2048` (`--dry-multiplier`/`--dry-base`/`--dry-allowed-length`/`--dry-penalty-last-n`),
+which automatically clear to `0` on `--greedy` (`temperature = 0`) and constrained outputs; pass
+`--dry-multiplier 0` to disable DRY on non-greedy unconstrained runs. Task-specific profiles such
+as Qwen's precise-coding profile use explicit sampling overrides.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use
 `--raw-output` to expose the frontend's raw output stream and `--print-token-ids` to include

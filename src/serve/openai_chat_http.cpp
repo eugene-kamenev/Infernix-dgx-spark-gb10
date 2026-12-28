@@ -43,7 +43,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             : ReasoningRestore{.missing = count_missing_reasoning(request.generation.messages)};
     metrics_.reasoning(reasoning.missing, reasoning.restored);
     const auto remember_reasoning = [this](const GenerationOutcome& outcome, const std::vector<std::string>& ids) {
-        if (options_.restore_tool_reasoning && !outcome.tool_calls.empty()) {
+        if (options_.restore_tool_reasoning && !outcome.tool_calls.empty() && !outcome.thinking.loop_detected) {
             reasoning_store_.remember(ids, outcome.reasoning);
         }
     };

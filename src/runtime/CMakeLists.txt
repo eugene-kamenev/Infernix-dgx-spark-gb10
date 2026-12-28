@@ -1,4 +1,5 @@
 add_library(infernix_runtime_support STATIC
+  contract/sampling.cpp
   engine/context_cache/context_cost.cpp
   engine/context_cache/context_cost_defaults.cpp
   engine/kv_capacity.cpp
@@ -28,7 +29,6 @@ add_library(infernix_engine STATIC
   engine/qwen4_exp_instance.cpp
   engine/nemochonk_instance.cpp
   engine/inkling2_instance.cpp
-  contract/sampling.cpp
   engine/engine.cpp
 )
 infernix_internal_includes(infernix_engine)

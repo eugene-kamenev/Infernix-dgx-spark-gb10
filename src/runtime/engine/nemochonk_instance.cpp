@@ -438,6 +438,7 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     const models::nemochonk::FastPathSelection fast =
         models::nemochonk::select_fast_paths(instance->parameters, instance->model->config().text, options);
     program_options.fast_paths = fast.forward();
+    program_options.tokenizer  = instance->model->resources().tokenizer;
     instance->program = std::make_unique<models::nemochonk::Program>(instance->parameters, device, program_options);
     const auto& final_plan = instance->program->device_plan();
     const auto phys_cap    = instance->program->physical_usage().capacity;

@@ -100,8 +100,34 @@ int main() {
         append_words(" ", partial, words);
         expect(words.size() == 6, "punctuation per character");
     }
-    // Below a full window nothing is measured.
+    // Short varied text has zero repeated passages.
     expect(repeated_passage_coverage(words_of(varied(20))) == 0.0, "short text");
+    // A verbatim multi-paragraph loop fires early (well below 2,000 words) once >= 300 words are
+    // covered by 8-word passages seen >= 3 times, while keeping the fixed 2,000-word denominator
+    // so short 2x recaps or tiny repeats never false-trigger.
+    {
+        const std::string cycle =
+            "Let me double-check the exact file path and line range in the router implementation. "
+            "If we inspect the config map first, we can verify whether the fallback branch runs. "
+            "Wait, we should also check the earlier tool output to make sure the command succeeded. "
+            "Okay, let me run the verification command now and inspect the exit status carefully. "
+            "Wait, let me verify the exact arguments before issuing the next terminal command. ";
+        std::string early_loop;
+        for (int i = 0; i < 6; ++i) { early_loop += cycle; }
+        const auto w = words_of(early_loop);
+        const double cov = repeated_passage_coverage(w);
+        expect(w.size() < kLoopWindowWords && cov >= kLoopCoverage,
+               "early verbatim loop below 2000 words (n=" + std::to_string(w.size()) +
+                   ", cov=" + std::to_string(cov) + ")");
+        // Repeating a 50-word passage 4 times (~200 words < 300-word bar) stays below threshold.
+        std::string small_rep;
+        const std::string short_pass =
+            "Wait, let me verify that the previous test case handled the boundary condition cleanly. ";
+        for (int i = 0; i < 4; ++i) { small_rep += short_pass; }
+        const double small_cov = repeated_passage_coverage(words_of(small_rep));
+        expect(small_cov < kLoopCoverage,
+               "small repeat below 300-word bar (cov=" + std::to_string(small_cov) + ")");
+    }
     // Varied work stays low.
     const double novel = repeated_passage_coverage(words_of(varied(400)));
     expect(novel < 0.05, "varied reasoning coverage " + std::to_string(novel));

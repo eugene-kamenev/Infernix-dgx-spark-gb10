@@ -138,11 +138,31 @@ int main() {
                       "a sequence breaker did not cap the DRY match");
     // A constrained output (or temperature 0) drops the preset's DRY; a caller's override still applies.
     infernix::ModelSamplingDefaults dry_defaults;
-    dry_defaults.thinking = infernix::SamplingPreset{.temperature = 1.0F, .top_k = 20, .dry_multiplier = 0.8F};
+    dry_defaults.thinking = infernix::SamplingPreset{
+        .temperature = 1.0F, .top_k = 0, .top_p = 1.0F, .min_p = 0.005F,
+        .dry_multiplier = 0.5F, .dry_base = 1.75F, .dry_allowed_length = 8, .dry_penalty_last_n = 2048};
     dry_defaults.non_thinking = dry_defaults.thinking;
+    dry_defaults.full_vocabulary = true;
     failures += check(infernix::runtime::resolve_sampling(dry_defaults, infernix::SamplingMode::Thinking, {}, true)
                               .dry_multiplier == 0.0F,
                       "a constrained output kept the preset's DRY");
+    infernix::SamplingOverrides greedy_override;
+    greedy_override.temperature = 0.0F;
+    failures += check(infernix::runtime::resolve_sampling(dry_defaults, infernix::SamplingMode::Thinking,
+                                                          greedy_override, false)
+                              .dry_multiplier == 0.0F,
+                      "temperature 0 kept the preset's DRY");
+    const auto dry_preset = infernix::runtime::resolve_sampling(
+        dry_defaults, infernix::SamplingMode::Thinking, {}, false);
+    failures += check(dry_preset.dry_multiplier == 0.5F && dry_preset.dry_allowed_length == 8 &&
+                          dry_preset.dry_penalty_last_n == 2048,
+                      "unconstrained sampled request dropped the preset's DRY");
+    infernix::SamplingOverrides dry_off;
+    dry_off.dry_multiplier = 0.0F;
+    failures += check(infernix::runtime::resolve_sampling(dry_defaults, infernix::SamplingMode::Thinking,
+                                                          dry_off, false)
+                              .dry_multiplier == 0.0F,
+                      "explicit dry_multiplier=0 did not disable preset DRY");
     infernix::SamplingOverrides dry_override;
     dry_override.dry_multiplier     = 0.8F;
     dry_override.dry_allowed_length = 3;

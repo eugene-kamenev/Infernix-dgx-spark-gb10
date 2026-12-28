@@ -1,5 +1,5 @@
 reasoning-effort = "high"
-reasoning-loop = "off"
+reasoning-loop = "conclude"
 restore-tool-reasoning = true
 no-thinking-answer-room = true
 tolerant-tool-calls = true
@@ -7,6 +7,8 @@ temperature = 1.0
 top-p = 1.0
 top-k = 0
 min-p = 0.005
+# DRY defaults (0.5 / 1.75 / allowed=8 / last_n=2048) come from NemoChonk's model sampling preset
+# so greedy (temperature=0) and constrained (json_schema) requests automatically suppress DRY.
 # One lane can hold the artifact's full 1,048,576-token window on a 32 GB RTX 5090.
 max-context = 262144
 max-concurrency = 1

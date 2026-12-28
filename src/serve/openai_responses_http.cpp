@@ -215,11 +215,17 @@ struct RememberedReasoning {
 };
 
 std::vector<RememberedReasoning>
-extract_output_reasoning(std::span<const ChatTurn> output_history) {
+extract_output_reasoning(std::span<const ChatTurn> output_history,
+                         std::span<const OpenAIResponsesRound> rounds) {
     std::vector<RememberedReasoning> entries;
+    std::size_t round_index = 0;
     for (const ChatTurn& turn : output_history) {
-        if (turn.role != ChatRole::Assistant || turn.tool_calls.empty() ||
-            turn.reasoning_content.empty()) {
+        if (turn.role != ChatRole::Assistant) { continue; }
+        const bool loop_detected = round_index < rounds.size() &&
+                                   rounds[round_index].outcome != nullptr &&
+                                   rounds[round_index].outcome->thinking.loop_detected;
+        ++round_index;
+        if (loop_detected || turn.tool_calls.empty() || turn.reasoning_content.empty()) {
             continue;
         }
         RememberedReasoning entry;
@@ -522,10 +528,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         lifecycle->done(outcome);
 
         std::optional<BuiltOpenAIResponse> response;
+        const std::vector<OpenAIResponsesRound> all_rounds = rounds.all();
         try {
             const OpenAIResponsesRuntimeValues runtime = runtime_values(prepared, &outcome);
-            const std::vector<OpenAIResponsesRound> all = rounds.all();
-            response.emplace(make_openai_response_object(id, created, request, runtime, all,
+            response.emplace(make_openai_response_object(id, created, request, runtime, all_rounds,
                                                          outcome, rounds.finish));
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
@@ -542,7 +548,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
 
         const std::vector<RememberedReasoning> remembered =
             options_.restore_tool_reasoning
-                ? extract_output_reasoning(response->output_history)
+                ? extract_output_reasoning(response->output_history, all_rounds)
                 : std::vector<RememberedReasoning>{};
         PendingResponseStorage storage;
         storage.input_turns      = std::move(request.prompt.input_turns);
@@ -699,9 +705,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     return false;
                 }
                 std::optional<OpenAIResponsesStreamFinish> finished;
+                const std::vector<OpenAIResponsesRound> all_rounds = stream->rounds.all();
                 try {
-                    const std::vector<OpenAIResponsesRound> all = stream->rounds.all();
-                    finished.emplace(stream->encoder->finish(all, outcome, stream->rounds.finish));
+                    finished.emplace(
+                        stream->encoder->finish(all_rounds, outcome, stream->rounds.finish));
                 } catch (const ApiException& exception) {
                     const ApiError error = responses_error(exception.error());
                     lifecycle->response_failure(
@@ -716,7 +723,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
 
                 const std::vector<RememberedReasoning> remembered =
                     options_.restore_tool_reasoning
-                        ? extract_output_reasoning(finished->response.output_history)
+                        ? extract_output_reasoning(finished->response.output_history, all_rounds)
                         : std::vector<RememberedReasoning>{};
                 try {
                     commit_stored_response(openai_responses_store_, std::move(stream->storage), id,

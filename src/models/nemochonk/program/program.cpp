@@ -26,7 +26,9 @@
 #include "models/nemochonk/execution/vision_tower.h"
 #include "models/nemochonk/program/vmm_kv_pool.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
+#include "runtime/contract/sampling.h"
 #include "runtime/speculative/draft_length.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <bit>
@@ -212,6 +214,8 @@ std::uint64_t io_bytes(std::uint32_t concurrency, std::uint32_t vocab, std::uint
     const std::uint64_t mwords = (std::uint64_t{vocab} + 31ULL) / 32ULL;
     const std::uint64_t mslots = std::max<std::uint64_t>(concurrency, 64ULL);
     off += align(mslots * mwords * 4ULL);                                    // d_masks
+    const std::uint64_t dry_stride = 1ULL + 2ULL * static_cast<std::uint64_t>(vocab);
+    off += align(std::uint64_t{concurrency} * dry_stride * 4ULL);            // d_dry_list
     return off + 16;
 }
 
@@ -489,6 +493,34 @@ public:
         cursor += mask_slots * mask_words * sizeof(std::uint32_t);
         check_cuda(cudaMallocHost(&h_masks, mask_slots * mask_words * sizeof(std::uint32_t)),
                    "the host mask buffer allocation");
+        align(0);
+        dry_stride = 1U + 2U * static_cast<std::size_t>(vocab);
+        d_dry_list = reinterpret_cast<std::int32_t*>(cursor);
+        cursor += static_cast<std::size_t>(concurrency) * dry_stride * sizeof(std::int32_t);
+        check_cuda(cudaMallocHost(&h_dry_list,
+                                  static_cast<std::size_t>(concurrency) * dry_stride *
+                                      sizeof(std::int32_t)),
+                   "the host DRY list buffer allocation");
+        dry_breakers_.assign(static_cast<std::size_t>(vocab), 0);
+        if (options.tokenizer) {
+            static constexpr std::string_view kBreakers[] = {
+                "\n", ":", "\"", "*", "+", "-", "/", "(", ")",
+                "[",  "]", "{",  "}", "=", ",", ".", ";"};
+            for (std::int32_t id = 0; id < vocab; ++id) {
+                if (!options.tokenizer->is_valid_token(id)) { continue; }
+                if (options.tokenizer->is_special_token(id)) {
+                    dry_breakers_[static_cast<std::size_t>(id)] = 1;
+                    continue;
+                }
+                const std::string_view tok_text = options.tokenizer->decode_token_bytes(id);
+                for (const auto breaker : kBreakers) {
+                    if (tok_text.find(breaker) != std::string_view::npos) {
+                        dry_breakers_[static_cast<std::size_t>(id)] = 1;
+                        break;
+                    }
+                }
+            }
+        }
         decode_graphs.resize(concurrency);
         if (options.use_cuda_graph) {
             for (std::uint32_t i = 0; i < concurrency; ++i) {
@@ -583,6 +615,8 @@ public:
             check_cuda(cudaMalloc(&d_mtp_acc_branch, 4U), "the MTP acc branch allocation");
             check_cuda(cudaMalloc(&d_target_dummy, kMaxVerifyToks * sizeof(std::int32_t)),
                        "the spec target dummy allocation");
+            check_cuda(cudaMemsetAsync(d_target_dummy, 0, kMaxVerifyToks * sizeof(std::int32_t), stream),
+                       "the spec target dummy zero");
         }
         if (dflash2_draft_tokens > 0U) {
             const auto& dc         = *config.dflash2;
@@ -768,6 +802,7 @@ public:
         for (void* p : gdp_replay_allocs) {
             if (p != nullptr) cudaFree(p);
         }
+        if (h_dry_list != nullptr) cudaFreeHost(h_dry_list);
         if (io != nullptr) cudaFree(io);
         if (h_masks != nullptr) cudaFreeHost(h_masks);
         if (state_base != nullptr) cudaFree(state_base);
@@ -1964,6 +1999,17 @@ public:
     std::uint32_t* h_masks = nullptr;
     std::vector<ops::SamplingConfig> h_configs;
     void* d_configs = nullptr;
+    std::size_t dry_stride = 0;
+    std::int32_t* d_dry_list = nullptr;
+    std::int32_t* h_dry_list = nullptr;
+    std::vector<std::uint8_t> dry_breakers_;
+    runtime::DryScratch dry_scratch_;
+    std::vector<runtime::DryPenalty> dry_out_;
+    std::vector<TokenId> dry_seq_;
+    std::array<std::uint64_t, kMaximumConcurrency> dry_memo_epoch_{};
+    std::array<std::size_t, kMaximumConcurrency> dry_memo_size_{};
+    std::array<std::uint8_t, kMaximumConcurrency> dry_memo_valid_{};
+    std::array<std::uint8_t, kMaximumConcurrency> dry_memo_nonempty_{};
     std::int32_t* counts = nullptr;
     std::uint8_t* hidden = nullptr;
     std::uint8_t* logits = nullptr;
@@ -2046,7 +2092,115 @@ public:
         return options.fast_paths.screened_lm_head && has_target_screen_head() &&
                lane.options && lane.options->sampling.temperature == 0.0F &&
                lane.options->sampling.presence_penalty == 0.0F &&
-               lane.options->sampling.frequency_penalty == 0.0F;
+               lane.options->sampling.frequency_penalty == 0.0F &&
+               !runtime::dry_active(lane.options->sampling);
+    }
+
+    static bool needs_greedy_target_argmax(const ops::SamplingConfig& c) noexcept {
+        return !(c.temperature > 0.0F) && c.presence_penalty == 0.0F &&
+               c.frequency_penalty == 0.0F && c.dry == nullptr &&
+               c.mask.words == nullptr && c.forbidden_token < 0 &&
+               c.reasoning_close < 0;
+    }
+
+    struct DrySpec {
+        const std::int32_t* ptr   = nullptr;
+        std::int32_t multi_column = 0;
+        bool nonempty             = false;
+    };
+
+    // Single-column DRY list for the lane's committed output history, or empty when DRY is
+    // inactive or finds no repeated n-gram continuation (avoiding H2D transfer and compact guards).
+    DrySpec lane_dry_list(std::uint32_t lane_index) {
+        const Lane& lane = lanes[lane_index];
+        if (!lane.options || !runtime::dry_active(lane.options->sampling)) { return {}; }
+        const std::size_t hist_size = lane.history_tokens.size();
+        if (!dry_memo_valid_[lane_index] || dry_memo_epoch_[lane_index] != lane.epoch ||
+            dry_memo_size_[lane_index] != hist_size) {
+            const std::size_t begin = std::min(lane.prompt.size(), hist_size);
+            const std::span<const TokenId> output(lane.history_tokens.data() + begin,
+                                                  hist_size - begin);
+            const auto& s = lane.options->sampling;
+            runtime::dry_penalties(output, s.dry_penalty_last_n, s.dry_allowed_length, s.dry_base,
+                                   s.dry_multiplier, dry_breakers_, dry_scratch_, dry_out_);
+            const std::size_t count = dry_out_.size();
+            if (1U + 2U * count > dry_stride) {
+                throw std::logic_error("nemochonk DRY list exceeds token domain");
+            }
+            if (count > 0U) {
+                auto* host    = h_dry_list + static_cast<std::size_t>(lane_index) * dry_stride;
+                host[0]       = static_cast<std::int32_t>(count);
+                auto* amounts = reinterpret_cast<float*>(host + 1U + count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    host[1U + i] = dry_out_[i].token;
+                    amounts[i]   = dry_out_[i].penalty;
+                }
+                auto* dev = d_dry_list + static_cast<std::size_t>(lane_index) * dry_stride;
+                check_cuda(cudaMemcpyAsync(dev, host, (1U + 2U * count) * sizeof(std::int32_t),
+                                           cudaMemcpyHostToDevice, stream),
+                           "the DRY list upload");
+                dry_memo_nonempty_[lane_index] = 1;
+            } else {
+                dry_memo_nonempty_[lane_index] = 0;
+            }
+            dry_memo_epoch_[lane_index] = lane.epoch;
+            dry_memo_size_[lane_index]  = hist_size;
+            dry_memo_valid_[lane_index] = 1;
+        }
+        if (dry_memo_nonempty_[lane_index] == 0) { return {}; }
+        return {d_dry_list + static_cast<std::size_t>(lane_index) * dry_stride, 0, true};
+    }
+
+    // Per-column DRY lists for linear speculative verification (columns 0..drafts.size()).
+    // Returns `{nullptr, 0, false}` with zero H2D transfer when every column has zero penalties,
+    // keeping the fast compact LM head unguarded on clean rounds.
+    DrySpec pack_lane_dry_list(std::uint32_t lane_index, std::span<const TokenId> drafts,
+                               std::int32_t* extent_out = nullptr) {
+        const Lane& lane = lanes[lane_index];
+        if (!lane.options || !runtime::dry_active(lane.options->sampling)) { return {}; }
+        if (drafts.empty()) { return lane_dry_list(lane_index); }
+        const std::size_t hist_size = lane.history_tokens.size();
+        const std::size_t begin     = std::min(lane.prompt.size(), hist_size);
+        dry_seq_.assign(lane.history_tokens.data() + begin, lane.history_tokens.data() + hist_size);
+
+        const auto& s          = lane.options->sampling;
+        const std::size_t cols = 1U + drafts.size();
+        auto* host             = h_dry_list + static_cast<std::size_t>(lane_index) * dry_stride;
+        std::size_t offset     = cols;
+        bool any_nonempty      = false;
+        for (std::size_t c = 0; c < cols; ++c) {
+            if (c > 0U) { dry_seq_.push_back(drafts[c - 1U]); }
+            runtime::dry_penalties(dry_seq_, s.dry_penalty_last_n, s.dry_allowed_length, s.dry_base,
+                                   s.dry_multiplier, dry_breakers_, dry_scratch_, dry_out_);
+            const std::size_t count     = dry_out_.size();
+            const std::size_t col_words = 1U + 2U * count;
+            if (offset + col_words > dry_stride) {
+                if (c <= 1U) {
+                    if (extent_out != nullptr) { *extent_out = 0; }
+                    return lane_dry_list(lane_index);
+                }
+                if (extent_out != nullptr) { *extent_out = static_cast<std::int32_t>(c - 1U); }
+                break;
+            }
+            if (count > 0U) { any_nonempty = true; }
+            host[c]       = static_cast<std::int32_t>(offset);
+            host[offset]  = static_cast<std::int32_t>(count);
+            auto* tokens  = host + offset + 1U;
+            auto* amounts = reinterpret_cast<float*>(host + offset + 1U + count);
+            for (std::size_t i = 0; i < count; ++i) {
+                tokens[i]  = dry_out_[i].token;
+                amounts[i] = dry_out_[i].penalty;
+            }
+            offset += col_words;
+        }
+        if (!any_nonempty) { return {}; }
+        // Device buffer now holds the multi-column layout rather than the single-column memo.
+        dry_memo_valid_[lane_index] = 0;
+        auto* dev = d_dry_list + static_cast<std::size_t>(lane_index) * dry_stride;
+        check_cuda(cudaMemcpyAsync(dev, host, offset * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream),
+                   "the multi-column DRY list upload");
+        return {dev, 1, true};
     }
 
     bool has_prefix_snapshot_at(const std::vector<TokenId>& toks, std::uint32_t len,
@@ -2395,6 +2549,9 @@ public:
         cfg.frequency_penalty = ro.sampling.frequency_penalty;
         cfg.seed = ro.sampling.seed;
         cfg.token_counts = counts + static_cast<std::size_t>(lane_index) * vocab;
+        const DrySpec dry = lane_dry_list(lane_index);
+        cfg.dry = dry.ptr;
+        cfg.dry_multi_column = dry.multi_column;
         cfg.nonfinite = d_compact_nonfinite + lane_index;
         check_cuda(cudaMemsetAsync(d_compact_nonfinite + lane_index, 0, sizeof(std::int32_t), stream),
                    "the sample_lane_from nonfinite clear");
@@ -3565,16 +3722,19 @@ public:
         bool any_greedy_unpenalized = false;
         bool any_constrained        = false;
         bool any_banned             = false;
+        bool any_dry                = false;
         std::uint32_t min_rounds    = UINT32_MAX;
         for (std::size_t b = 0; b < rows; ++b) {
             Lane& lane = lane_for(sequences[b]);
             if (!lane.options) { return false; }
             const bool row_constrained = masks != nullptr && masks->constrained(b);
             const bool row_banned      = masks != nullptr && masks->reasoning_ban(b).active();
+            const bool row_dry         = runtime::dry_active(lane.options->sampling);
             any_constrained            = any_constrained || row_constrained;
             any_banned                 = any_banned || row_banned;
+            any_dry                    = any_dry || row_dry;
             const bool greedy_plain =
-                !row_constrained && !row_banned &&
+                !row_constrained && !row_banned && !row_dry &&
                 !(lane.options->sampling.temperature > 0.0F) &&
                 lane.options->sampling.presence_penalty == 0.0F &&
                 lane.options->sampling.frequency_penalty == 0.0F;
@@ -3614,8 +3774,8 @@ public:
 
         // Zero-extra-pass Tree-DFlash2 verification (candidate_selector_tree + GDP SMEM tree scan
         // + DSA tree masking + UniVer/recursive-rejection tree accept). Disabled under
-        // --reproducible, constrained grammar, or explicit INFERNIX_NEMOCHONK_TREE=0.
-        if (use_screened_head && !any_constrained && !options.reproducible) {
+        // --reproducible, constrained grammar, DRY, or explicit INFERNIX_NEMOCHONK_TREE=0.
+        if (use_screened_head && !any_constrained && !any_dry && !options.reproducible) {
             struct TreeOverride {
                 bool parsed  = false;
                 bool disable = false;
@@ -4302,7 +4462,7 @@ public:
         const bool need_host_conf =
             (options.draft_min_p > 0.0) || (options.dflash2_draft_tokens_auto && K_prop > 1U && B == 1);
         const bool need_host_drafts =
-            any_constrained && (!greedy_masked_screened || need_host_conf);
+            (any_constrained && (!greedy_masked_screened || need_host_conf)) || any_dry;
         auto* h_prop_drafts = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_drafts);
         auto* h_prop_conf   = reinterpret_cast<float*>(dflash_io_host + dflash_off_confidence);
         if (need_host_drafts) {
@@ -4457,6 +4617,8 @@ public:
         batch_stride = static_cast<std::uint32_t>(T_per);
 
         std::array<std::int32_t, kMaximumConcurrency> accepted_per_lane{};
+        std::array<std::int32_t, kMaximumConcurrency> dry_extents{};
+        for (std::int32_t b = 0; b < B; ++b) { dry_extents[b] = static_cast<std::int32_t>(K); }
         std::array<TokenId, 64> h_licensed{};
 
         if (all_greedy_unpenalized || greedy_masked_screened) {
@@ -4570,8 +4732,9 @@ public:
                 }
             }
         } else {
-            // Upload target sampling configs (including grammar masks & reasoning bans).
+            // Upload target sampling configs (including grammar masks, reasoning bans, and DRY).
             std::array<ops::SamplingConfig, kMaximumConcurrency> batch_cfgs{};
+            bool any_dry_nonempty = false;
             for (std::int32_t b = 0; b < B; ++b) {
                 const std::uint32_t idx = lane_ids[b];
                 const auto& ro          = *lanes[idx].options;
@@ -4585,6 +4748,14 @@ public:
                 cfg.seed              = ro.sampling.seed;
                 cfg.token_counts      = counts + static_cast<std::size_t>(idx) * vocab;
                 cfg.nonfinite         = nullptr;
+                if (any_dry) {
+                    const std::span<const TokenId> drafts_b(
+                        h_verify_ids.data() + static_cast<std::size_t>(b) * T_per + 1U, K);
+                    const DrySpec dry    = pack_lane_dry_list(idx, drafts_b, &dry_extents[b]);
+                    cfg.dry              = dry.ptr;
+                    cfg.dry_multi_column = dry.multi_column;
+                    any_dry_nonempty     = any_dry_nonempty || dry.nonempty;
+                }
                 if (masks != nullptr) {
                     const std::size_t mrow          = static_cast<std::size_t>(b);
                     const runtime::ReasoningBan ban = masks->reasoning_ban(mrow);
@@ -4607,7 +4778,8 @@ public:
                        "the DFlash2 target sampling configs upload");
 
             constexpr std::int32_t kCompactCap = 64;
-            const bool use_compact             = use_screened && !any_constrained && !any_banned;
+            const bool use_compact =
+                use_screened && !any_constrained && !any_banned && !any_dry_nonempty;
             execution::CompactHeadOutput compact_out{};
             Tensor lg_t;
             if (use_compact) {
@@ -4704,7 +4876,7 @@ public:
 
             std::array<std::int32_t, kMaximumConcurrency> h_extents{}, h_lengths{}, h_anc_i32{};
             for (std::int32_t b = 0; b < B; ++b) {
-                h_extents[b] = static_cast<std::int32_t>(K);
+                h_extents[b] = dry_extents[b];
                 h_lengths[b] = start_pos[b] + 1;
                 h_anc_i32[b] = h_anchors[b];
             }
@@ -4740,7 +4912,14 @@ public:
                     accept_env, cand_kb, q_kb);
             } else {
                 Tensor target_dummy(d_target_dummy, DType::I32, {T_per, B});
-                if (any_greedy_unpenalized) {
+                bool need_target_argmax = false;
+                for (std::int32_t b = 0; b < B; ++b) {
+                    if (needs_greedy_target_argmax(batch_cfgs[b])) {
+                        need_target_argmax = true;
+                        break;
+                    }
+                }
+                if (need_target_argmax) {
                     Tensor target_flat(d_target_dummy, DType::I32, {T_tot});
                     ops::argmax(lg_t, target_flat, vocab, stream);
                 }
@@ -4761,7 +4940,7 @@ public:
                        "the DFlash2 sparse counts D2H");
             sync_stream("the DFlash2 sparse accept sync");
             for (std::int32_t b = 0; b < B; ++b) {
-                accepted_per_lane[b] = std::clamp<std::int32_t>(h_counts[b], 1, T_per);
+                accepted_per_lane[b] = std::clamp<std::int32_t>(h_counts[b], 1, dry_extents[b] + 1);
                 const std::uint64_t reached =
                     accepted_per_lane[b] >= 64 ? ~0ULL
                                                : ((1ULL << static_cast<std::uint32_t>(accepted_per_lane[b])) - 1ULL);
@@ -4803,25 +4982,29 @@ public:
             }
             st.position = start_pos[b] + static_cast<std::int32_t>(accepted);
 
+            const std::uint32_t eff_k           = static_cast<std::uint32_t>(dry_extents[b]);
             const std::uint32_t accepted_drafts = accepted - 1U;
-            lane.mtp_accept.observe(K, accepted_drafts);
-            dflash_global_accept.observe(K, accepted_drafts);
-            if (need_host_conf) {
-                const std::span<const float> probs(h_prop_conf + b * K_prop, K_prop);
-                lane.dflash_cal.observe(probs, K, accepted_drafts, 0.1);
-                const bool greedy = lane.options->sampling.temperature == 0.0F;
-                (greedy ? dflash_pooled_greedy_cal : dflash_pooled_sampled_cal)
-                    .observe(probs, K, accepted_drafts, 0.1);
+            if (eff_k > 0U) {
+                lane.mtp_accept.observe(eff_k, accepted_drafts);
+                dflash_global_accept.observe(eff_k, accepted_drafts);
+                if (need_host_conf) {
+                    const std::span<const float> probs(h_prop_conf + b * K_prop, K_prop);
+                    lane.dflash_cal.observe(probs, eff_k, accepted_drafts, 0.1);
+                    const bool greedy = lane.options->sampling.temperature == 0.0F;
+                    (greedy ? dflash_pooled_greedy_cal : dflash_pooled_sampled_cal)
+                        .observe(probs, eff_k, accepted_drafts, 0.1);
+                }
             }
             lane.speculative_rounds += 1;
-            lane.speculative_drafted += K;
+            lane.speculative_drafted += eff_k;
             lane.speculative_accepted += accepted_drafts;
             for (std::uint32_t d = 0; d < accepted_drafts && d < lane.speculative_accepted_at.size();
                  ++d) {
                 lane.speculative_accepted_at[d] += 1;
             }
-            if (accepted == K + 1U && K - 1U < lane.speculative_full_rounds_by_length.size()) {
-                lane.speculative_full_rounds_by_length[K - 1U] += 1;
+            if (eff_k > 0U && accepted == eff_k + 1U &&
+                eff_k - 1U < lane.speculative_full_rounds_by_length.size()) {
+                lane.speculative_full_rounds_by_length[eff_k - 1U] += 1;
             }
             lane.round_start = start_pos[b];
             lane.round_count = accepted;
@@ -4892,6 +5075,7 @@ public:
         bool any_constrained        = false;
         bool any_banned             = false;
         bool any_penalties          = false;
+        bool any_dry                = false;
         bool any_last_tight         = false;
         std::uint32_t K             = K_cap;
         std::uint32_t min_rounds    = UINT32_MAX;
@@ -4900,15 +5084,17 @@ public:
             if (!lane.options) { return false; }
             const bool row_constrained = masks != nullptr && masks->constrained(b);
             const bool row_banned      = masks != nullptr && masks->reasoning_ban(b).active();
+            const bool row_dry         = runtime::dry_active(lane.options->sampling);
             any_constrained            = any_constrained || row_constrained;
             any_banned                 = any_banned || row_banned;
+            any_dry                    = any_dry || row_dry;
             if (row_constrained && lane.last_mask_tight) { any_last_tight = true; }
             if (lane.options->sampling.presence_penalty != 0.0F ||
                 lane.options->sampling.frequency_penalty != 0.0F) {
                 any_penalties = true;
             }
             const bool greedy_plain =
-                !row_constrained && !row_banned &&
+                !row_constrained && !row_banned && !row_dry &&
                 !(lane.options->sampling.temperature > 0.0F) &&
                 lane.options->sampling.presence_penalty == 0.0F &&
                 lane.options->sampling.frequency_penalty == 0.0F;
@@ -5054,6 +5240,9 @@ public:
                 cfg.frequency_penalty    = ro.sampling.frequency_penalty;
                 cfg.seed                 = ro.sampling.seed;
                 cfg.token_counts         = counts + static_cast<std::size_t>(idx) * vocab;
+                const DrySpec dry_step0  = lane_dry_list(idx);
+                cfg.dry                  = dry_step0.ptr;
+                cfg.dry_multi_column     = dry_step0.multi_column;
                 cfg.nonfinite            = nullptr;
                 if (masks != nullptr) {
                     const std::size_t mrow          = static_cast<std::size_t>(b);
@@ -5096,7 +5285,7 @@ public:
         const bool can_root_fork =
             (s_mtp_root_fork > 0) && (B == 1) && (K >= 2U) && (K + 2U <= 16U) &&
             (start_pos[0] + static_cast<std::int32_t>(K + 2U) <= static_cast<std::int32_t>(max_context)) &&
-            !any_constrained && !any_banned && !options.reproducible && use_screened_target &&
+            !any_constrained && !any_banned && !any_dry && !options.reproducible && use_screened_target &&
             (all_greedy_unpenalized || !greedy_path) &&
             (d_mtp_tree_rows != nullptr) &&
             (s_mtp_root_fork == 2 ||
@@ -5547,6 +5736,8 @@ public:
         std::array<std::uint32_t, kMaximumConcurrency> accepted_per_lane{};
         std::array<TokenId, 16> h_licensed{};
 
+        std::array<std::int32_t, kMaximumConcurrency> dry_extents{};
+        for (std::int32_t b = 0; b < B; ++b) { dry_extents[b] = static_cast<std::int32_t>(K); }
         if (all_greedy_unpenalized || greedy_masked_screened) {
             Tensor argmax_t(d_batch_argmax, DType::I32, {T_tot});
             {
@@ -5650,25 +5841,26 @@ public:
                 }
             }
         } else {
-            // Read drafted token ids before target verify when any row needs grammar masks, launch
-            // the 40-layer trunk forward async, and overlap CPU XGrammar mask generation with GPU
-            // trunk execution. Use the fast compact screened head optimistically whenever no lane
-            // has penalties or was previously in a tight mask; if a mask turns tight or a banned
-            // token beats the best legal compact candidate (`compact_masked_top != 0`), re-project
-            // already-computed `hid_t` through the exact full-vocab head while keeping `nonfinite`
-            // strictly reserved for NaN/Inf.
+            // Read drafted token ids before target verify when any row needs grammar masks or
+            // multi-column DRY, launch the 40-layer trunk forward async, and overlap CPU mask/DRY
+            // generation with GPU trunk execution. Use the fast compact screened head
+            // optimistically whenever no lane has presence/frequency penalties or was previously
+            // in a tight mask; if a mask turns tight or a banned/DRY-penalized token beats the
+            // best compact candidate (`compact_masked_top != 0`), re-project already-computed
+            // `hid_t` through the exact full-vocab head while keeping `nonfinite` strictly
+            // reserved for NaN/Inf.
             std::array<std::uint64_t, kMaximumConcurrency> dead_bits{};
-            if (any_constrained) {
+            if (any_constrained || any_dry) {
                 check_cuda(cudaMemcpyAsync(hio.h_verify_ids, d_batch_ids,
                                            static_cast<std::size_t>(T_tot) * sizeof(TokenId),
                                            cudaMemcpyDeviceToHost, stream),
-                           "the MTP constrained draft ids D2H");
-                sync_stream("the MTP constrained draft ids sync", /*constraint_wait=*/true);
+                           "the MTP draft ids D2H");
+                sync_stream("the MTP draft ids sync", /*constraint_wait=*/any_constrained);
             }
             constexpr std::int32_t kCompactCap = 64;
-            const bool guard_compact           = any_constrained || any_banned;
             const bool can_try_compact =
-                use_screened_target && (!guard_compact || !any_penalties);
+                use_screened_target &&
+                (!(any_constrained || any_banned || any_dry) || !any_penalties);
             const bool use_compact =
                 can_try_compact && (!any_constrained || !any_last_tight);
             execution::CompactHeadOutput compact_out{};
@@ -5744,6 +5936,21 @@ public:
                     masks->uploaded(mrow, bytes);
                 }
             }
+            bool any_dry_nonempty = false;
+            if (any_dry) {
+                for (std::int32_t b = 0; b < B; ++b) {
+                    const std::uint32_t idx = lane_ids[b];
+                    const std::span<const TokenId> drafts_b(
+                        hio.h_verify_ids + static_cast<std::size_t>(b) * T_per + 1U, K);
+                    const DrySpec dry = pack_lane_dry_list(idx, drafts_b, &dry_extents[b]);
+                    hio.batch_cfgs[b].dry              = dry.ptr;
+                    hio.batch_cfgs[b].dry_multi_column = dry.multi_column;
+                    h_configs[idx].dry                 = dry.ptr;
+                    h_configs[idx].dry_multi_column    = dry.multi_column;
+                    any_dry_nonempty                   = any_dry_nonempty || dry.nonempty;
+                }
+            }
+            const bool guard_compact = any_constrained || any_banned || any_dry_nonempty;
             // [K, B] drafts_kb and [16, K, B] cand_kb / q_kb were already packed by
             // ops::mtp_pack_verify_inputs before trunk verify.
             Tensor drafts_kb(d_drafts_kb, DType::I32, {static_cast<std::int32_t>(K), B});
@@ -5754,7 +5961,7 @@ public:
                                  ? Tensor(d_q_step, DType::FP32, {C, static_cast<std::int32_t>(K), 1})
                                  : Tensor(d_q_kb, DType::FP32, {C, static_cast<std::int32_t>(K), B});
             for (std::int32_t b = 0; b < B; ++b) {
-                hio.h_spec_meta[b]                           = static_cast<std::int32_t>(K);
+                hio.h_spec_meta[b]                           = dry_extents[b];
                 hio.h_spec_meta[kMaximumConcurrency + b]     = start_pos[b] + 1;
                 hio.h_spec_meta[2 * kMaximumConcurrency + b] = hio.h_init[b];
             }
@@ -5818,7 +6025,14 @@ public:
                                 *arena, stream);
                 }
                 Tensor target_dummy(d_target_dummy, DType::I32, {T_per, B});
-                if (any_greedy_unpenalized) {
+                bool need_target_argmax = false;
+                for (std::int32_t b = 0; b < B; ++b) {
+                    if (needs_greedy_target_argmax(hio.batch_cfgs[b])) {
+                        need_target_argmax = true;
+                        break;
+                    }
+                }
+                if (need_target_argmax) {
                     Tensor target_flat(d_target_dummy, DType::I32, {T_tot});
                     ops::argmax(lg_t, target_flat, vocab, stream);
                 }
@@ -5886,7 +6100,14 @@ public:
                 ops::linear(hid_t, params.output_head.weight, lg_fb, params.output_head.policy,
                             *arena, stream);
                 Tensor target_dummy(d_target_dummy, DType::I32, {T_per, B});
-                if (any_greedy_unpenalized) {
+                bool need_target_argmax = false;
+                for (std::int32_t b = 0; b < B; ++b) {
+                    if (needs_greedy_target_argmax(hio.batch_cfgs[b])) {
+                        need_target_argmax = true;
+                        break;
+                    }
+                }
+                if (need_target_argmax) {
                     Tensor target_flat(d_target_dummy, DType::I32, {T_tot});
                     ops::argmax(lg_fb, target_flat, vocab, stream);
                 }
@@ -5911,7 +6132,7 @@ public:
             }
             for (std::int32_t b = 0; b < B; ++b) {
                 accepted_per_lane[b] = static_cast<std::uint32_t>(
-                    std::clamp<std::int32_t>(hio.h_counts[b], 1, T_per));
+                    std::clamp<std::int32_t>(hio.h_counts[b], 1, dry_extents[b] + 1));
                 const std::uint64_t reached =
                     accepted_per_lane[b] >= 64U ? ~0ULL : ((1ULL << accepted_per_lane[b]) - 1ULL);
                 if (hio.compact_nonfinite[b] != 0) {
@@ -5969,17 +6190,22 @@ public:
                        "the MTP accepted hidden copy");
             st.position = start_pos[b] + static_cast<std::int32_t>(accepted);
 
+            const std::uint32_t eff_k           = static_cast<std::uint32_t>(dry_extents[b]);
             const std::uint32_t accepted_drafts = accepted - 1U;
-            lane.mtp_accept.observe(K, accepted_drafts);
-            dflash_global_accept.observe(K, accepted_drafts);
+            if (eff_k > 0U) {
+                lane.mtp_accept.observe(eff_k, accepted_drafts);
+                dflash_global_accept.observe(eff_k, accepted_drafts);
+            }
             lane.speculative_rounds += 1;
-            lane.speculative_drafted += K;
+            lane.speculative_drafted += eff_k;
             lane.speculative_accepted += accepted_drafts;
-            for (std::uint32_t d = 0; d < accepted_drafts; ++d) {
+            for (std::uint32_t d = 0; d < accepted_drafts && d < lane.speculative_accepted_at.size();
+                 ++d) {
                 lane.speculative_accepted_at[d] += 1;
             }
-            if (accepted == K + 1) {
-                lane.speculative_full_rounds_by_length[K - 1] += 1;
+            if (eff_k > 0U && accepted == eff_k + 1U &&
+                eff_k - 1U < lane.speculative_full_rounds_by_length.size()) {
+                lane.speculative_full_rounds_by_length[eff_k - 1U] += 1;
             }
             lane.round_start = start_pos[b];
             lane.round_count = accepted;
@@ -6043,6 +6269,12 @@ public:
         const std::uint32_t K_cap      = std::min({ngram_draft_tokens, max_fit, budget_fit});
         if (K_cap == 0U || lane.history_tokens.empty()) { return false; }
 
+        // If DRY is actively penalizing a repeated output continuation at step 0, do not let
+        // SuffixAutomaton copy-drafting attempt to accelerate the exact loop DRY is breaking.
+        // Prompt-only copies (paths, code, tool outputs) leave output-only DRY empty and stay fast.
+        const bool row_dry = runtime::dry_active(lane.options->sampling);
+        if (row_dry && lane_dry_list(idx).nonempty) { return false; }
+
         const std::size_t h_len = std::min<std::size_t>(lane.history_tokens.size(), 64U);
         const auto history_tail = std::span<const TokenId>(
             lane.history_tokens.data() + lane.history_tokens.size() - h_len, h_len);
@@ -6063,7 +6295,7 @@ public:
 
         const bool row_constrained = masks != nullptr && masks->constrained(0);
         const bool row_banned      = masks != nullptr && masks->reasoning_ban(0).active();
-        const bool greedy_plain = !row_constrained && !row_banned &&
+        const bool greedy_plain = !row_constrained && !row_banned && !row_dry &&
                                   !(lane.options->sampling.temperature > 0.0F) &&
                                   lane.options->sampling.presence_penalty == 0.0F &&
                                   lane.options->sampling.frequency_penalty == 0.0F;
@@ -6089,7 +6321,8 @@ public:
         Tensor ids_t(d_batch_ids, DType::I32, {T_grid});
         Tensor hid_t(d_batch_hidden, DType::BF16, {H, T_grid});
         std::array<TokenId, 16> h_licensed{};
-        std::uint32_t accepted = 1U;
+        std::uint32_t accepted  = 1U;
+        std::int32_t dry_extent = static_cast<std::int32_t>(K_eff);
 
         if (greedy_plain) {
             Tensor argmax_t(d_batch_argmax, DType::I32, {T_grid});
@@ -6147,6 +6380,10 @@ public:
             cfg.frequency_penalty = ro.sampling.frequency_penalty;
             cfg.seed              = ro.sampling.seed;
             cfg.token_counts      = counts + static_cast<std::size_t>(idx) * vocab;
+            const DrySpec dry     = pack_lane_dry_list(
+                idx, std::span<const TokenId>(h_ids.data() + 1U, K_eff), &dry_extent);
+            cfg.dry               = dry.ptr;
+            cfg.dry_multi_column  = dry.multi_column;
             cfg.nonfinite         = nullptr;
             if (masks != nullptr) {
                 const runtime::ReasoningBan ban = masks->reasoning_ban(0);
@@ -6164,7 +6401,8 @@ public:
                        "the ngram sampling config upload");
 
             constexpr std::int32_t kCompactCap = 64;
-            const bool use_compact             = use_screened && !row_constrained && !row_banned;
+            const bool use_compact =
+                use_screened && !row_constrained && !row_banned && !dry.nonempty;
             execution::CompactHeadOutput compact_out{};
             Tensor lg_t;
             if (use_compact) {
@@ -6231,7 +6469,7 @@ public:
                                        static_cast<std::size_t>(K_grid * C) * sizeof(float),
                                        cudaMemcpyHostToDevice, stream),
                        "the ngram q upload");
-            const std::int32_t h_ext = static_cast<std::int32_t>(K_eff);
+            const std::int32_t h_ext = dry_extent;
             const std::int32_t h_len_pos = start_pos + 1;
             const std::int32_t h_anc = lane.last;
             check_cuda(cudaMemcpyAsync(d_spec_extents, &h_ext, 4, cudaMemcpyHostToDevice, stream),
@@ -6264,9 +6502,7 @@ public:
                     accept_env, cand_kb, q_kb);
             } else {
                 Tensor target_dummy(d_target_dummy, DType::I32, {T_grid, 1});
-                if (!(cfg.temperature > 0.0F) && cfg.presence_penalty == 0.0F &&
-                    cfg.frequency_penalty == 0.0F && cfg.mask.words == nullptr &&
-                    cfg.forbidden_token < 0 && cfg.reasoning_close < 0) {
+                if (needs_greedy_target_argmax(cfg)) {
                     Tensor target_flat(d_target_dummy, DType::I32, {T_grid});
                     ops::argmax(lg_t, target_flat, vocab, stream);
                 }
@@ -6287,7 +6523,7 @@ public:
             sync_stream("the ngram sampled accept sync");
             for (std::int32_t j = 0; j < T_grid; ++j) { h_licensed[j] = mtp_io_host->h_licensed[j]; }
             accepted = static_cast<std::uint32_t>(
-                std::clamp<std::int32_t>(mtp_io_host->h_counts[0], 1, static_cast<std::int32_t>(K_eff + 1U)));
+                std::clamp<std::int32_t>(mtp_io_host->h_counts[0], 1, dry_extent + 1));
             const std::uint64_t reached = accepted >= 64U ? ~0ULL : ((1ULL << accepted) - 1ULL);
             if ((dead_bits & reached) != 0ULL) {
                 batch_failures[0] = runtime::PendingRowFailure::ConstraintDeadEnd;
@@ -6344,12 +6580,13 @@ public:
             materialize_dflash2_batch(1, T_grid, &start_pos, &acc_i32, &idx);
         }
 
+        const std::uint32_t eff_k           = static_cast<std::uint32_t>(dry_extent);
         const std::uint32_t accepted_drafts = accepted - 1U;
         lane.ngram_rounds += 1;
-        lane.ngram_drafted += K_eff;
+        lane.ngram_drafted += eff_k;
         lane.ngram_accepted += accepted_drafts;
         lane.speculative_rounds += 1;
-        lane.speculative_drafted += K_eff;
+        lane.speculative_drafted += eff_k;
         lane.speculative_accepted += accepted_drafts;
         lane.round_start = start_pos;
         lane.round_count = accepted;
@@ -6460,6 +6697,7 @@ public:
             bool any_constrained_plain = false;
             bool any_banned_plain      = false;
             bool any_penalties_plain   = false;
+            bool any_dry_plain         = false;
             for (std::int32_t b = 0; b < B; ++b) {
                 const std::size_t mrow = mask_offset + static_cast<std::size_t>(b);
                 if (masks != nullptr && masks->constrained(mrow)) { any_constrained_plain = true; }
@@ -6468,6 +6706,7 @@ public:
                 if (ro.sampling.presence_penalty != 0.0F || ro.sampling.frequency_penalty != 0.0F) {
                     any_penalties_plain = true;
                 }
+                if (runtime::dry_active(ro.sampling)) { any_dry_plain = true; }
             }
             bool any_last_tight_plain = false;
             for (std::int32_t b = 0; b < B; ++b) {
@@ -6477,12 +6716,12 @@ public:
                     any_last_tight_plain = true;
                 }
             }
-            const bool guard_compact_plain = any_constrained_plain || any_banned_plain;
             std::array<ops::SamplingMask, kMaximumConcurrency> prefilled_masks{};
             std::array<bool, kMaximumConcurrency> prefilled_dead{};
             const bool can_try_compact =
                 options.fast_paths.screened_lm_head && has_target_screen_head() &&
-                (!guard_compact_plain || !any_penalties_plain);
+                (!(any_constrained_plain || any_banned_plain || any_dry_plain) ||
+                 !any_penalties_plain);
             const bool use_compact_plain =
                 can_try_compact && (!any_constrained_plain || !any_last_tight_plain);
             if (use_compact_plain) {
@@ -6509,7 +6748,7 @@ public:
                     ones.fill(1);
                     materialize_dflash2_batch(B, 1, start_pos.data(), ones.data(), lane_ids.data());
                 }
-                // Overlap CPU grammar mask fill with the 40-layer GPU decode forward.
+                // Overlap CPU grammar mask fill and DRY penalty discovery with the 40-layer GPU forward.
                 bool all_masks_nearly_open = true;
                 if (any_constrained_plain) {
                     for (std::int32_t b = 0; b < B; ++b) {
@@ -6528,6 +6767,16 @@ public:
                         }
                     }
                 }
+                std::array<DrySpec, kMaximumConcurrency> plain_dry{};
+                bool any_dry_nonempty_plain = false;
+                if (any_dry_plain) {
+                    for (std::int32_t b = 0; b < B; ++b) {
+                        plain_dry[b]           = lane_dry_list(lane_ids[b]);
+                        any_dry_nonempty_plain = any_dry_nonempty_plain || plain_dry[b].nonempty;
+                    }
+                }
+                const bool guard_compact_plain =
+                    any_constrained_plain || any_banned_plain || any_dry_nonempty_plain;
                 TokenId* h_out = mtp_io_host->h_init;
                 std::array<runtime::PendingRowFailure, kMaximumConcurrency> row_failures{};
                 row_failures.fill(runtime::PendingRowFailure::None);
@@ -6557,10 +6806,13 @@ public:
                         cfg.presence_penalty   = ro.sampling.presence_penalty;
                         cfg.frequency_penalty  = ro.sampling.frequency_penalty;
                         cfg.seed               = ro.sampling.seed;
-                        // Guarded compact path runs only with zero penalties so fallback never mutates counts.
+                        // Guarded compact path runs only with zero presence/frequency penalties so
+                        // fallback never mutates counts.
                         cfg.token_counts       = guard_compact_plain
                                                      ? nullptr
                                                      : (counts + static_cast<std::size_t>(idx) * vocab);
+                        cfg.dry                = plain_dry[b].ptr;
+                        cfg.dry_multi_column   = plain_dry[b].multi_column;
                         cfg.nonfinite          = d_compact_nonfinite + b;
                         cfg.compact_masked_top =
                             guard_compact_plain ? (d_compact_masked_top + b) : nullptr;

@@ -675,6 +675,10 @@ __device__ inline void sampling_compact_build_support(
             masked        = sampling_token_masked(id, cfg, overlay, overlay_len);
             const float x = masked ? -CUDART_INF_F
                                    : sampling_adjusted_logit(raw, id, cfg, overlay, overlay_len, dry_column);
+            // Guarded compact callers only enable this check with non-negative penalties (DRY >= 0,
+            // presence/frequency == 0), so x > raw cannot occur; any downward shift flags top-1
+            // demotion for exact full-vocab fallback.
+            if (!masked && isfinite(raw) && x < raw) { masked = true; }
             key           = sampling_sort_key(x, id);
         }
     }

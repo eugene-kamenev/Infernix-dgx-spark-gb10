@@ -43,7 +43,8 @@ void append_words(std::string_view bytes, std::string& partial, std::vector<std:
 
 // The share of the last kLoopWindowWords of `words` covered by kLoopPassageWords-word passages that
 // occur at least kLoopRepeats times in `words` (the caller passes the last kLoopHistoryWords at
-// most). Zero while fewer than kLoopWindowWords words exist.
+// most). Divided by the constant kLoopWindowWords even when fewer words have arrived, so short
+// texts still require the full kLoopCoverage * kLoopWindowWords repeated-word mass.
 [[nodiscard]] double repeated_passage_coverage(std::span<const std::uint64_t> words);
 
 // Appends `bytes` to the bounded tail of the reasoning that periodic_tail reads. It holds at least

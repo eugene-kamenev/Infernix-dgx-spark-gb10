@@ -169,10 +169,11 @@ int main() {
                 return prepared;
             }
 
-            PreparedRequest prepare_continuation(const GenerationRequest&, GenerationConsumerMode,
-                                                 infernix::GenerationObservationOptions,
-                                                 std::function<bool()>) const override {
-                throw std::logic_error("unexpected hosted continuation");
+            PreparedRequest prepare_continuation(const GenerationRequest& request,
+                                                 GenerationConsumerMode mode,
+                                                 infernix::GenerationObservationOptions observation,
+                                                 std::function<bool()> cancel) const override {
+                return prepare(request, mode, observation, std::move(cancel));
             }
 
             int count_prompt_tokens(const GenerationRequest& request,
@@ -522,6 +523,251 @@ int main() {
                       metrics->body.find("infernix_chat_reasoning_restored_total 0\n") !=
                           std::string::npos,
                   "without --restore-tool-reasoning, /v1/responses counts missing without restoring");
+
+            server.stop();
+            listener.join();
+        }
+
+        // 3. Loop-detected turns are skipped by ReasoningStore on both /v1/chat/completions and
+        //    multi-round /v1/responses (filtered per round so a looped round neither poisons
+        //    ReasoningStore nor discards a clean sibling round).
+        {
+            RecordingBackend backend;
+            ServeOptions options;
+            options.host                   = "127.0.0.1";
+            options.port                   = free_port();
+            options.restore_tool_reasoning = true;
+            options.log_stats_interval_ms  = 0;
+            options.log_stats_panel        = false;
+            auto logger = std::make_shared<spdlog::logger>(
+                "reasoning-store-loop-skip", std::make_shared<spdlog::sinks::null_sink_mt>());
+            HttpServer server(options, std::move(logger));
+            check(options.port > 0 && server.bind(), "bound loopback server (loop skip)");
+            server.attach(backend);
+            std::thread listener([&server] { (void)server.listen(); });
+            httplib::Client client("127.0.0.1", options.port);
+
+            // 3a. /v1/chat/completions: looped turn must not be remembered.
+            GenerationOutcome looped_chat;
+            looped_chat.reasoning              = "stuck in a loop";
+            looped_chat.thinking.loop_detected = true;
+            looped_chat.tool_calls             = {infernix::GeneratedToolCall{
+                            .name = "read", .arguments_json = R"({"file_path":"loop.md"})"}};
+            looped_chat.finish_reason          = infernix::FinishReason::StopToken;
+            backend.enqueue(looped_chat);
+
+            const Json chat_tool{{"type", "function"},
+                                 {"function",
+                                  {{"name", "read"},
+                                   {"parameters",
+                                    {{"type", "object"},
+                                     {"properties", {{"file_path", {{"type", "string"}}}}},
+                                     {"required", Json::array({"file_path"})}}}}}};
+            const httplib::Result c1 = client.Post(
+                "/v1/chat/completions",
+                Json{{"model", "test-model"},
+                     {"tools", Json::array({chat_tool})},
+                     {"messages", Json::array({Json{{"role", "user"}, {"content", "check loop.md"}}})}}
+                    .dump(),
+                "application/json");
+            std::string chat_call_id;
+            if (c1 && c1->status == 200) {
+                const Json body = Json::parse(c1->body);
+                chat_call_id    = body.at("choices").at(0).at("message").at("tool_calls").at(0).at("id");
+            }
+            check(!chat_call_id.empty(), "looped /v1/chat/completions returned tool call id");
+
+            GenerationOutcome chat_follow;
+            chat_follow.text          = "ok";
+            chat_follow.finish_reason = infernix::FinishReason::StopToken;
+            backend.enqueue(chat_follow);
+            const httplib::Result c2 = client.Post(
+                "/v1/chat/completions",
+                Json{{"model", "test-model"},
+                     {"tools", Json::array({chat_tool})},
+                     {"messages",
+                      Json::array({Json{{"role", "user"}, {"content", "check loop.md"}},
+                                   Json{{"role", "assistant"},
+                                        {"tool_calls",
+                                         Json::array({Json{{"id", chat_call_id},
+                                                           {"type", "function"},
+                                                           {"function",
+                                                            {{"name", "read"},
+                                                             {"arguments", R"({"file_path":"loop.md"})"}}}}})}},
+                                   Json{{"role", "tool"}, {"tool_call_id", chat_call_id}, {"content", "ok"}}})}}
+                    .dump(),
+                "application/json");
+            check(c2 && c2->status == 200 &&
+                      backend.last_prepared().messages.size() == 3 &&
+                      backend.last_prepared().messages[1].reasoning_content.empty(),
+                  "looped /v1/chat/completions reasoning must not be restored on replay");
+
+            // 3b. Multi-round /v1/responses (hosted tool_search round 1 + client tool call round 2):
+            //     round 1 loops, round 2 is clean -> round 1 skipped, round 2 remembered.
+            const Json deferred_read{{"type", "function"},
+                                     {"name", "read"},
+                                     {"description", "Read a file."},
+                                     {"defer_loading", true},
+                                     {"parameters",
+                                      {{"type", "object"},
+                                       {"properties", {{"file_path", {{"type", "string"}}}}},
+                                       {"required", Json::array({"file_path"})}}}};
+            const Json search_tool{{"type", "tool_search"}};
+
+            GenerationOutcome r1_looped;
+            r1_looped.reasoning              = "round1 looped search reasoning";
+            r1_looped.thinking.loop_detected = true;
+            r1_looped.tool_calls             = {infernix::GeneratedToolCall{
+                            .name = "tool_search", .arguments_json = R"({"paths":["read"]})"}};
+            r1_looped.finish_reason          = infernix::FinishReason::StopToken;
+            GenerationOutcome r2_clean;
+            r2_clean.reasoning               = "round2 clean read reasoning";
+            r2_clean.thinking.loop_detected  = false;
+            r2_clean.tool_calls              = {infernix::GeneratedToolCall{
+                             .name = "read", .arguments_json = R"({"file_path":"clean.md"})"}};
+            r2_clean.finish_reason           = infernix::FinishReason::StopToken;
+            backend.enqueue(r1_looped);
+            backend.enqueue(r2_clean);
+
+            const httplib::Result mr1 = client.Post(
+                "/v1/responses",
+                Json{{"model", "test-model"},
+                     {"store", false},
+                     {"tools", Json::array({search_tool, deferred_read})},
+                     {"input", "find and read clean.md"}}
+                    .dump(),
+                "application/json");
+            std::string search_call_id;
+            std::string clean_call_id;
+            if (mr1 && mr1->status == 200) {
+                for (const Json& item : Json::parse(mr1->body).value("output", Json::array())) {
+                    if (item.value("type", "") == "tool_search_call") {
+                        search_call_id = item.value("id", "");
+                    } else if (item.value("type", "") == "function_call") {
+                        clean_call_id = item.value("call_id", "");
+                    }
+                }
+            }
+            check(!search_call_id.empty() && !clean_call_id.empty(),
+                  "multi-round /v1/responses returned both search_call_id and clean_call_id");
+
+            // Replay both calls stripped: round 1 (looped) must stay empty; round 2 (clean) must restore.
+            GenerationOutcome mr_follow;
+            mr_follow.text          = "verified";
+            mr_follow.finish_reason = infernix::FinishReason::StopToken;
+            backend.enqueue(mr_follow);
+            const httplib::Result mr2 = client.Post(
+                "/v1/responses",
+                Json{{"model", "test-model"},
+                     {"store", false},
+                     {"tools", Json::array({read_tool})},
+                     {"input",
+                      Json::array({Json{{"role", "user"}, {"content", "find and read clean.md"}},
+                                   Json{{"type", "function_call"},
+                                        {"call_id", search_call_id},
+                                        {"name", "read"},
+                                        {"arguments", R"({"file_path":"x.md"})"}},
+                                   Json{{"type", "function_call_output"},
+                                        {"call_id", search_call_id},
+                                        {"output", "ok"}},
+                                   Json{{"type", "function_call"},
+                                        {"call_id", clean_call_id},
+                                        {"name", "read"},
+                                        {"arguments", R"({"file_path":"clean.md"})"}},
+                                   Json{{"type", "function_call_output"},
+                                        {"call_id", clean_call_id},
+                                        {"output", "ok"}}})}}
+                    .dump(),
+                "application/json");
+            const GenerationRequest mr_prep = backend.last_prepared();
+            check(mr2 && mr2->status == 200 && mr_prep.messages.size() == 5 &&
+                      mr_prep.messages[1].reasoning_content.empty() &&
+                      mr_prep.messages[3].reasoning_content == "round2 clean read reasoning",
+                  "multi-round /v1/responses skips looped round 1 while remembering clean round 2");
+
+            // 3c. Reverse case (streaming): round 1 clean, round 2 looped -> round 1 remembered, round 2 skipped.
+            GenerationOutcome r1_clean;
+            r1_clean.reasoning              = "round1 clean search reasoning";
+            r1_clean.thinking.loop_detected = false;
+            r1_clean.tool_calls             = {infernix::GeneratedToolCall{
+                            .name = "tool_search", .arguments_json = R"({"paths":["read"]})"}};
+            r1_clean.finish_reason          = infernix::FinishReason::StopToken;
+            GenerationOutcome r2_looped;
+            r2_looped.reasoning              = "round2 looped read reasoning";
+            r2_looped.thinking.loop_detected = true;
+            r2_looped.tool_calls             = {infernix::GeneratedToolCall{
+                            .name = "read", .arguments_json = R"({"file_path":"loop2.md"})"}};
+            r2_looped.finish_reason          = infernix::FinishReason::StopToken;
+            backend.enqueue(r1_clean);
+            backend.enqueue(r2_looped);
+
+            const httplib::Result ms1 = client.Post(
+                "/v1/responses",
+                Json{{"model", "test-model"},
+                     {"store", false},
+                     {"stream", true},
+                     {"tools", Json::array({search_tool, deferred_read})},
+                     {"input", "find and read loop2.md"}}
+                    .dump(),
+                "application/json");
+            std::string search2_call_id;
+            std::string looped2_call_id;
+            if (ms1 && ms1->status == 200) {
+                std::size_t pos = 0;
+                while (pos < ms1->body.size()) {
+                    const std::size_t nl = ms1->body.find('\n', pos);
+                    const std::string line =
+                        ms1->body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                    pos = nl == std::string::npos ? ms1->body.size() : nl + 1;
+                    if (line.rfind("data: ", 0) == 0) {
+                        const Json ev = Json::parse(line.substr(6));
+                        if (ev.value("type", "") == "response.completed") {
+                            for (const Json& item : ev.at("response").value("output", Json::array())) {
+                                if (item.value("type", "") == "tool_search_call") {
+                                    search2_call_id = item.value("id", "");
+                                } else if (item.value("type", "") == "function_call") {
+                                    looped2_call_id = item.value("call_id", "");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            check(!search2_call_id.empty() && !looped2_call_id.empty(),
+                  "streamed multi-round /v1/responses returned both call ids");
+
+            GenerationOutcome ms_follow;
+            ms_follow.text          = "verified2";
+            ms_follow.finish_reason = infernix::FinishReason::StopToken;
+            backend.enqueue(ms_follow);
+            const httplib::Result ms2 = client.Post(
+                "/v1/responses",
+                Json{{"model", "test-model"},
+                     {"store", false},
+                     {"tools", Json::array({read_tool})},
+                     {"input",
+                      Json::array({Json{{"role", "user"}, {"content", "find and read loop2.md"}},
+                                   Json{{"type", "function_call"},
+                                        {"call_id", search2_call_id},
+                                        {"name", "read"},
+                                        {"arguments", R"({"file_path":"x.md"})"}},
+                                   Json{{"type", "function_call_output"},
+                                        {"call_id", search2_call_id},
+                                        {"output", "ok"}},
+                                   Json{{"type", "function_call"},
+                                        {"call_id", looped2_call_id},
+                                        {"name", "read"},
+                                        {"arguments", R"({"file_path":"loop2.md"})"}},
+                                   Json{{"type", "function_call_output"},
+                                        {"call_id", looped2_call_id},
+                                        {"output", "ok"}}})}}
+                    .dump(),
+                "application/json");
+            const GenerationRequest ms_prep = backend.last_prepared();
+            check(ms2 && ms2->status == 200 && ms_prep.messages.size() == 5 &&
+                      ms_prep.messages[1].reasoning_content == "round1 clean search reasoning" &&
+                      ms_prep.messages[3].reasoning_content.empty(),
+                  "streamed multi-round /v1/responses remembers clean round 1 while skipping looped round 2");
 
             server.stop();
             listener.join();
