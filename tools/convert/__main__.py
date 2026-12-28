@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from . import hy4_flash
+from . import hy4_flash_engram
 from . import nemochonk
 from . import qwen4_exp
 from .screen import add_screen_heads, describe_screen_heads, reconcile_screen_heads
@@ -131,7 +133,8 @@ def main(argv=None):
         "--components",
         default="text",
         help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp "
-        "or NemoChonk DFlash2 companion artifact (--model: the target checkpoint)",
+        "or NemoChonk DFlash2 companion artifact (--model: the target checkpoint), and dfly alone "
+        "the DFly2.1 companion of a Hy4.1 Flash checkpoint",
     )
     parser.add_argument(
         "--resource",
@@ -176,13 +179,14 @@ def main(argv=None):
     parser.add_argument(
         "--ngram-out",
         type=Path,
-        help="Qwen4Exp n-gram volume (default: OUT + '.ngram'); it may live on another drive",
+        help="Qwen4Exp or Hy4.1 Flash n-gram volume (default: OUT + '.ngram'); it may live on another drive",
     )
     parser.add_argument(
         "--ngram-reuse",
         type=Path,
-        help="Qwen4Exp: bind the artifact to this existing volume of the same checkpoint instead of writing one; "
-        "a BF16 volume (tools.flash_next.ngram_bf16) binds the unquantized table, checked against the checkpoint's",
+        help="Qwen4Exp or Hy4.1 Flash: bind the artifact to this existing volume of the same checkpoint instead of "
+        "writing one; for Qwen4Exp a BF16 volume (tools.flash_next.ngram_bf16) binds the unquantized table, checked "
+        "against the checkpoint's",
     )
     parser.add_argument(
         "--gguf",
@@ -212,10 +216,11 @@ def main(argv=None):
         sources = SourceInputs(base, paths, stack)
         qwen4 = qwen4_exp.is_qwen4_exp(base.config)
         nemochonk_src = nemochonk.is_nemochonk(base.config, base.root)
+        hy4 = hy4_flash.is_hy4_flash(base.config)
         companion = "text" not in components
         if companion and (
-            components != ("dflash2",)
-            or not (qwen4 or nemochonk_src)
+            components != (("dfly",) if hy4 else ("dflash2",))
+            or not (qwen4 or nemochonk_src or hy4)
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -227,7 +232,8 @@ def main(argv=None):
             raise ValueError(
                 "without text, --components dflash2 writes a Qwen4Exp or NemoChonk DFlash2 "
                 "drafter companion: --model is the target checkpoint and --source dflash2=PATH "
-                "the drafter directory; no GGUF, proposal, n-gram or resource options apply"
+                "the drafter directory; --components dfly writes the DFly2.1 companion of a Hy4.1 "
+                "Flash --model; no GGUF, proposal, n-gram or resource options apply"
             )
         gguf_store = None
         if args.gguf:
@@ -242,7 +248,11 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
-        if companion:
+        ngram_table = None  # the config record of the model's n-gram volume
+        ngram_format = None
+        if companion and hy4:
+            model = hy4_flash.build_dfly_companion(base)
+        elif companion:
             model = (
                 nemochonk.build_dflash2_companion(base, sources["dflash2"])
                 if nemochonk_src
@@ -263,6 +273,15 @@ def main(argv=None):
                     "proposal, screen, n-gram or resource options"
                 )
             model = nemochonk.build_model(base, components=components)
+        elif hy4:
+            if args.gguf or args.mmproj is not None or args.proposal or args.screen_heads or overrides:
+                raise ValueError(
+                    "Hy4.1 Flash converts from its checkpoint alone: no GGUF, mmproj, proposal, screen "
+                    "or resource options"
+                )
+            model = hy4_flash.build_model(base, components=components)
+            ngram_table = model.config["engram"]["table"]
+            table_of = lambda: hy4_flash_engram.engram_table(base)
         elif qwen4:
             # The checkpoint's own table format; a BF16 volume (tools/flash_next/ngram_bf16.py) binds the
             # table as its unquantized rows.
@@ -284,21 +303,10 @@ def main(argv=None):
                     base, components=components, resource_overrides=overrides, ngram_format=ngram_format
                 )
                 table_of = lambda: qwen4_exp.ngram_table(base, model.config)
-            # The volume id ties the separately placed n-gram volume to this artifact.
-            if args.ngram_reuse is not None:
-                if args.ngram_out is not None:
-                    raise ValueError("--ngram-reuse and --ngram-out are exclusive")
-                volume_id = qwen4_exp.read_ngram_volume_id(table_of(), args.ngram_reuse, bf16=ngram_format == "bf16")
-                model.config["ngram_table"]["volume_id"] = volume_id.hex()
-                ngram_out = None
-            else:
-                ngram_out = args.ngram_out or Path(str(args.out) + ".ngram")
-                if ngram_out.exists():
-                    raise FileExistsError(f"n-gram volume already exists: {ngram_out}")
-                model.config["ngram_table"]["volume_id"] = os.urandom(16).hex()
+            ngram_table = model.config["ngram_table"]
         else:
             if args.ngram_out is not None:
-                raise ValueError("--ngram-out applies only to Qwen4Exp sources")
+                raise ValueError("--ngram-out applies only to Qwen4Exp and Hy4.1 Flash sources")
             if gguf_store is not None:
                 from . import qwen3_5_gguf
 
@@ -315,6 +323,18 @@ def main(argv=None):
                     companions=companions,
                     resource_overrides=overrides,
                 )
+        if ngram_table is not None:
+            # The volume id ties the separately placed n-gram volume to this artifact.
+            if args.ngram_reuse is not None:
+                if args.ngram_out is not None:
+                    raise ValueError("--ngram-reuse and --ngram-out are exclusive")
+                volume_id = qwen4_exp.read_ngram_volume_id(table_of(), args.ngram_reuse, bf16=ngram_format == "bf16")
+                ngram_table["volume_id"] = volume_id.hex()
+            else:
+                ngram_out = args.ngram_out or Path(str(args.out) + ".ngram")
+                if ngram_out.exists():
+                    raise FileExistsError(f"n-gram volume already exists: {ngram_out}")
+                ngram_table["volume_id"] = os.urandom(16).hex()
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
         if args.proposal:
@@ -349,6 +369,9 @@ def main(argv=None):
             "recipe": args.recipe,
             "sources": sources.provenance(),
         }
+        if hy4:
+            # The engine refuses a drafter of another checkpoint than the model's.
+            provenance["source_fingerprint"] = hy4_flash.checkpoint_fingerprint(base)
         if gguf_store is not None:
             provenance["gguf"] = [str(path) for path in gguf_store.paths]
         if mmproj is not None:
@@ -376,8 +399,7 @@ def main(argv=None):
             f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
             flush=True,
         )
-        if qwen4 and ngram_out is not None:
-            table = model.config["ngram_table"]
+        if ngram_out is not None:
 
             def ngram_progress(index, total):
                 print(f"[ngram {index+1}/{total}]", flush=True)
@@ -385,10 +407,10 @@ def main(argv=None):
             qwen4_exp.write_ngram_volume(
                 table_of(),
                 ngram_out,
-                bytes.fromhex(table["volume_id"]),
+                bytes.fromhex(ngram_table["volume_id"]),
                 progress=ngram_progress,
             )
-            print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
+            print(f"wrote {ngram_out}: {ngram_table['blocks']} blocks", flush=True)
 
 
 if __name__ == "__main__":
