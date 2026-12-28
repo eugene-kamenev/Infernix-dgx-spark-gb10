@@ -681,6 +681,72 @@ int main() {
                       stats.loop_coverage < 1.0F,
                   "multi-block repeated_passage_coverage failed (unflushed loop_partial across [/THINK])");
         }
+        // Control injection with non-control --thinking-budget-message tokens publishes them into
+        // OutputChannel::Reasoning and counts them in reasoning_tokens() before closing [/THINK].
+        {
+            auto settings = settings_for();
+            settings.thinking.budget = 2;
+            std::vector<TokenId> ctrl = encode_text(tokenizer, "\nBudget reached.");
+            ctrl.push_back(ids.end_think);
+            settings.thinking_control = std::make_shared<std::vector<TokenId>>(ctrl);
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> reasoning{ids.begin_think};
+            append(reasoning, encode_text(tokenizer, "a b"));
+            const runtime::OutputDecision dec =
+                session.preview_model(reasoning, 1000, FinishReason::OutputLimit);
+            check(dec.continuation == runtime::ContinuationAction::ApplyTargetControl,
+                  "budget-message test did not trigger ApplyTargetControl");
+            (void)session.commit_preview();
+            const std::uint32_t before_tokens = session.reasoning_tokens();
+            const std::span<const TokenId> pending = session.pending_control_tokens();
+            check(pending.size() == ctrl.size(), "budget-message pending control length mismatch");
+            const runtime::OutputDecision applied = session.preview_control(pending, 900);
+            check(applied.accepted_tokens == pending.size(), "budget-message preview_control mismatch");
+            const PublishedOutput ctrl_out = session.commit_preview();
+            check(channel_text(ctrl_out, OutputChannel::Reasoning) == "\nBudget reached.",
+                  "preview_control did not publish --thinking-budget-message into reasoning channel");
+            check(session.reasoning_tokens() == before_tokens + (ctrl.size() - 1U),
+                  "preview_control did not count --thinking-budget-message tokens");
+            const std::vector<TokenId> ans = encode_text(tokenizer, "done");
+            (void)session.preview_model(ans, 800, FinishReason::OutputLimit);
+            const PublishedOutput ans_out = session.commit_preview();
+            check(channel_text(ans_out, OutputChannel::Content) == "done" &&
+                      channel_text(ans_out, OutputChannel::Reasoning).empty(),
+                  "post-control answer leaked or lost after budget message");
+        }
+        // Early verbatim multi-paragraph reasoning loop fires well before 2,000 words under the
+        // fixed-denominator coverage measure.
+        {
+            auto settings = settings_for();
+            settings.thinking.loop = ReasoningLoopAction::Conclude;
+            OutputSession session(std::move(settings));
+            const std::string cycle =
+                "Let me inspect the current router configuration and check all active paths.\n\n"
+                "First, verify the endpoint handlers and confirm the fallback branch matches.\n\n"
+                "Wait, let me also double-check the previous terminal command output carefully.\n\n"
+                "Okay, everything looks consistent, let me run the exact check command next.\n\n";
+            std::vector<TokenId> toks{ids.begin_think};
+            for (int i = 0; i < 12; ++i) { append(toks, encode_text(tokenizer, cycle)); }
+            std::uint32_t budget = 10000U;
+            std::uint32_t seen   = 0U;
+            runtime::OutputDecision last{};
+            for (std::size_t at = 0; at < toks.size(); at += 32U) {
+                const std::size_t n = std::min<std::size_t>(32U, toks.size() - at);
+                last = session.preview_model(std::span<const TokenId>(toks.data() + at, n),
+                                             budget, FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                seen   += last.accepted_tokens;
+                budget -= last.accepted_tokens;
+                if (last.finish_reason != FinishReason::None ||
+                    last.continuation == runtime::ContinuationAction::ApplyTargetControl) {
+                    break;
+                }
+            }
+            const ThinkingBudgetStats stats = session.thinking_stats();
+            check(last.continuation == runtime::ContinuationAction::ApplyTargetControl &&
+                      stats.loop_detected && seen < 1200U,
+                  "early verbatim multi-paragraph loop did not conclude before 1200 tokens");
+        }
         std::cout << (failures == 0 ? "nemochonk output session: ok\n" : "nemochonk output session: FAIL\n");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

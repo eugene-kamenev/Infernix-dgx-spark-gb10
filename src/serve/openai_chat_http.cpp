@@ -36,13 +36,31 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         return;
     }
     // Tool-call turns sent back without their reasoning: counted, and with --restore-tool-reasoning
-    // given the reasoning this server generated for them.
-    const ReasoningRestore reasoning =
+    // given the reasoning this server generated for them. When the reasoning-loop guard is active,
+    // also strip any client-echoed reasoning_content that previously looped or clones an earlier turn.
+    std::vector<std::size_t> restored_indices;
+    ReasoningRestore reasoning =
         options_.restore_tool_reasoning
-            ? reasoning_store_.restore(request.generation.messages)
+            ? reasoning_store_.restore(request.generation.messages, &restored_indices)
             : ReasoningRestore{.missing = count_missing_reasoning(request.generation.messages)};
+    if (options_.reasoning_loop != infernix::ReasoningLoopAction::Off) {
+        (void)reasoning_store_.strip_looped(request.generation.messages);
+        (void)strip_looped_reasoning(request.generation.messages);
+        for (const std::size_t idx : restored_indices) {
+            if (request.generation.messages[idx].reasoning_content.empty() && reasoning.restored > 0) {
+                --reasoning.restored;
+            }
+        }
+    }
     metrics_.reasoning(reasoning.missing, reasoning.restored);
     const auto remember_reasoning = [this](const GenerationOutcome& outcome, const std::vector<std::string>& ids) {
+        if (ids.empty()) { return; }
+        if (outcome.thinking.loop_detected) {
+            if (options_.reasoning_loop != infernix::ReasoningLoopAction::Off) {
+                reasoning_store_.mark_looped(ids);
+            }
+            return;
+        }
         if (options_.restore_tool_reasoning && !outcome.tool_calls.empty()) {
             reasoning_store_.remember(ids, outcome.reasoning);
         }

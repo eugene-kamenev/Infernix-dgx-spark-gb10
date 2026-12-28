@@ -419,6 +419,48 @@ int run_tests() {
                   (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--top-k", "21"});
               }),
               "CLI accepted top_k beyond the executable candidate domain");
+    // DRY sampling overrides: omitted leaves model preset intact; explicit --dry-multiplier 0 disables it.
+    {
+        const auto defaults = parse({"infernix-cli", "model.ninfer", "--prompt", "hello"});
+        failures += check(!defaults.sampling.dry_multiplier.has_value() &&
+                              !defaults.sampling.dry_base.has_value() &&
+                              !defaults.sampling.dry_allowed_length.has_value() &&
+                              !defaults.sampling.dry_penalty_last_n.has_value(),
+                          "CLI omitted DRY flags must leave overrides unset for model presets");
+        const auto dry_off =
+            parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--dry-multiplier", "0"});
+        failures += check(dry_off.sampling.dry_multiplier == 0.0F,
+                          "CLI --dry-multiplier 0 must explicitly record 0 override");
+        const auto dry_full = parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                     "--dry-multiplier", "0.8", "--dry-base", "2.0",
+                                     "--dry-allowed-length", "6", "--dry-penalty-last-n", "512"});
+        failures += check(dry_full.sampling.dry_multiplier == 0.8F &&
+                              dry_full.sampling.dry_base == 2.0F &&
+                              dry_full.sampling.dry_allowed_length == 6 &&
+                              dry_full.sampling.dry_penalty_last_n == 512,
+                          "CLI DRY overrides lost their parsed values");
+        failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                 "--dry-penalty-last-n", "-1"})
+                                  .sampling.dry_penalty_last_n == -1 &&
+                              parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                     "--dry-penalty-last-n", "0"})
+                                      .sampling.dry_penalty_last_n == 0,
+                          "CLI --dry-penalty-last-n must accept -1 and 0");
+        for (const auto& bad : std::vector<std::pair<std::string, std::string>>{
+                 {"--dry-multiplier", "-0.1"},
+                 {"--dry-multiplier", "101"},
+                 {"--dry-base", "1"},
+                 {"--dry-base", "10.1"},
+                 {"--dry-allowed-length", "0"},
+                 {"--dry-allowed-length", "65"},
+                 {"--dry-penalty-last-n", "-2"}}) {
+            failures += check(rejects([&] {
+                                  (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                               bad.first, bad.second});
+                              }),
+                              ("CLI accepted invalid DRY option: " + bad.first + " " + bad.second).c_str());
+        }
+    }
     // --expert-state: absent keeps the default (the artifact path + .expert-state), "off" disables.
     failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).expert_state.has_value(),
                       "CLI expert state must default to the artifact's file");

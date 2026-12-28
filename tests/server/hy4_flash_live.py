@@ -500,7 +500,7 @@ def test_budget():
 def test_loop():  # scripted: no prompt makes the real model loop on demand
     reply = chat("loop", "Prove that the square root of two is irrational.", max_tokens=60000)
     assert reply["content"] == "It is irrational." and reply["finish"] == "stop", reply["content"][:200]
-    assert reply["usage"]["completion_tokens"] < 4000, reply["usage"]  # caught at 2,000 words
+    assert reply["usage"]["completion_tokens"] < 4000, reply["usage"]  # caught after 300 repeated words
 
 
 def test_fault():  # scripted server: an error nobody foresaw ends its own request, not the server

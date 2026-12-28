@@ -827,8 +827,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
-    if (runtime::dry_active(resolved_sampling) && !impl_->qwen4) {
-        throw std::invalid_argument("DRY sampling requires a Qwen4Exp model");
+    if (runtime::dry_active(resolved_sampling) && !impl_->qwen4 && !impl_->nemochonk) {
+        throw std::invalid_argument("DRY sampling requires a Qwen4Exp or NemoChonk model");
     }
     // Refused here: an exception out of the Engine's worker would end the server.
     if (impl_->hy4_flash && (!resolved_options.execution.readout_tokens.empty() ||

@@ -7,6 +7,7 @@
 
 #include "media/decode/decode.h"
 #include "models/nemochonk/frontend/frontend.h"
+#include "models/nemochonk/program/dry_prefix.h"
 #include "runtime/contract/execution.h"
 
 #include <nlohmann/json.hpp>
@@ -272,9 +273,14 @@ int main() {
                   "the default stop token is not EOS");
             const ModelSamplingDefaults& sampling = frontend.sampling_defaults();
             check(sampling.thinking.temperature == 1.0F && sampling.thinking.top_p == 1.0F &&
-                      sampling.thinking.min_p == 0.005F,
+                      sampling.thinking.min_p == 0.005F &&
+                      sampling.thinking.dry_multiplier == 0.5F &&
+                      sampling.thinking.dry_base == 1.75F &&
+                      sampling.thinking.dry_allowed_length == 8 &&
+                      sampling.thinking.dry_penalty_last_n == 2048,
                   "the thinking sampling defaults differ");
-            check(sampling.non_thinking.temperature == sampling.thinking.temperature,
+            check(sampling.non_thinking.temperature == sampling.thinking.temperature &&
+                      sampling.non_thinking.dry_multiplier == sampling.thinking.dry_multiplier,
                   "the non-thinking sampling defaults differ");
         }
         // Text round-trip through the tokenizer and forced token ids.
@@ -640,6 +646,8 @@ int main() {
                 (void)s.commit_preview();
                 const std::vector<TokenId> ctrl(s.pending_control_tokens().begin(),
                                                 s.pending_control_tokens().end());
+                check(ctrl.size() > 1U && ctrl.back() == ctl.end_think,
+                      "default NemoChonk thinking control should include guidance text before [/THINK]");
                 (void)s.preview_control(ctrl, 90);
                 (void)s.commit_preview();
                 check(s.reasoning_ban().active(), "reasoning_ban not active after thinking budget");
@@ -647,6 +655,58 @@ int main() {
                       "json_schema refused valid JSON after thinking control");
                 check(s.grammar_masks({}, mask) == 0 && allowed(mask, ctl.eos),
                       "json_schema did not allow EOS after valid JSON");
+
+                // Custom thinking_budget_message with trailing [/THINK] strips the marker once
+                // instead of duplicating end_think (including preceding LF or CRLF).
+                for (const char* custom_msg :
+                     {"Stop now.[/THINK]", "Stop now.\n[/THINK]", "Stop now.\r\n[/THINK]\r\n"}) {
+                    const Frontend custom_frontend(
+                        resources,
+                        FrontendOptions{.max_context             = 8192,
+                                        .thinking_budget_message = custom_msg});
+                    OutputSession cs = custom_frontend.make_output_session(
+                        prep, default_stop, {}, think_opts, oc, ToolChoice{});
+                    (void)cs.preview_model(r, 100, FinishReason::OutputLimit);
+                    (void)cs.commit_preview();
+                    const auto cctrl     = cs.pending_control_tokens();
+                    const auto stop_toks = encode_text("Stop now.");
+                    check(cctrl.size() == stop_toks.size() + 1U && cctrl.back() == ctl.end_think &&
+                              std::equal(stop_toks.begin(), stop_toks.end(), cctrl.begin()),
+                          "custom thinking_budget_message did not strip trailing [/THINK] cleanly");
+                }
+            }
+            // 7b. extract_assistant_dry_prefix over real Mistral V15 Tekken prompt tokens keeps
+            //     prior assistant thinking/prose and excludes system, user, tool calls, and results.
+            {
+                PromptInput multi;
+                multi.options.tool_jsons = {weather_tool};
+                multi.messages.push_back(text_message(ChatRole::System, "SYSTEM_SENTINEL_XYZ"));
+                multi.messages.push_back(text_message(ChatRole::User, "USER_SENTINEL_ABC"));
+                ChatMessage asst;
+                asst.role              = ChatRole::Assistant;
+                asst.reasoning_content = "ASSISTANT_REASON_SENTINEL";
+                asst.tool_calls.push_back(ToolCall{
+                    .id = "call12345", .name = "get_weather", .arguments_json = R"({"city":"TOOLARG_SENTINEL"})"});
+                multi.messages.push_back(std::move(asst));
+                ChatMessage tr = text_message(ChatRole::Tool, "TOOLRESULT_SENTINEL");
+                tr.tool_call_id = "call12345";
+                multi.messages.push_back(std::move(tr));
+                const PreparedPrompt prep_multi = frontend.prepare(multi);
+                const auto prefix =
+                    extract_assistant_dry_prefix(prep_multi.token_ids(), ctl, 2048);
+                std::string decoded_prefix;
+                for (const TokenId tok : prefix) {
+                    decoded_prefix += resources.tokenizer->decoded_token(tok).bytes;
+                }
+                check(decoded_prefix.find("ASSISTANT_REASON_SENTINEL") != std::string::npos,
+                      "real Tekken DRY prefix dropped prior assistant reasoning");
+                check(decoded_prefix.find("SYSTEM_SENTINEL_XYZ") == std::string::npos &&
+                          decoded_prefix.find("USER_SENTINEL_ABC") == std::string::npos &&
+                          decoded_prefix.find("TOOLARG_SENTINEL") == std::string::npos &&
+                          decoded_prefix.find("TOOLRESULT_SENTINEL") == std::string::npos,
+                      "real Tekken DRY prefix leaked non-assistant prompt spans");
+                check(!prefix.empty() && prefix.back() == ctl.eos,
+                      "real Tekken DRY prefix missing trailing eos breaker");
             }
             // 8. Seeded random walk on strict tool_choice=required confirms mask soundness.
             {

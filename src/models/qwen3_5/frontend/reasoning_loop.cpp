@@ -145,7 +145,7 @@ void append_words(std::string_view bytes, std::string& partial, std::vector<std:
 
 double repeated_passage_coverage(std::span<const std::uint64_t> words) {
     const std::size_t n = words.size();
-    if (n < kLoopWindowWords || n < kLoopPassageWords) { return 0.0; }
+    if (n < kLoopPassageWords) { return 0.0; }
     // Polynomial hash of every passage, rolled along the words.
     constexpr std::uint64_t kBase = 0x9E3779B97F4A7C15ULL;
     std::uint64_t top = 1; // kBase^(kLoopPassageWords - 1)
@@ -163,9 +163,13 @@ double repeated_passage_coverage(std::span<const std::uint64_t> words) {
     counts.reserve(passages);
     for (const std::uint64_t h : hashes) { ++counts[h]; }
 
-    // Mark the window's words that lie inside a repeated passage (a difference array over starts).
-    const std::size_t window_start = n - kLoopWindowWords;
-    std::vector<int> delta(kLoopWindowWords + 1, 0);
+    // Mark the recent window's words that lie inside a repeated passage (a difference array over
+    // starts). Always divide by the constant kLoopWindowWords so short texts still require the
+    // full absolute mass (kLoopCoverage * kLoopWindowWords = 300 repeated words) while verbatim
+    // multi-paragraph loops can fire as soon as they exceed it instead of waiting for 2,000 words.
+    const std::size_t window_start = n > kLoopWindowWords ? n - kLoopWindowWords : 0;
+    const std::size_t window_len   = n - window_start;
+    std::vector<int> delta(window_len + 1, 0);
     const std::size_t first = window_start >= kLoopPassageWords - 1 ? window_start - (kLoopPassageWords - 1) : 0;
     for (std::size_t i = first; i < passages; ++i) {
         if (counts[hashes[i]] < kLoopRepeats) { continue; }
@@ -176,7 +180,7 @@ double repeated_passage_coverage(std::span<const std::uint64_t> words) {
     }
     std::size_t covered = 0;
     int depth           = 0;
-    for (std::size_t p = 0; p < kLoopWindowWords; ++p) {
+    for (std::size_t p = 0; p < window_len; ++p) {
         depth += delta[p];
         covered += depth > 0 ? 1U : 0U;
     }

@@ -670,6 +670,8 @@ __launch_bounds__(64) __global__
                 raw           = compact_logits[base + tid];
                 masked        = sampling_token_masked(id, cfg);
                 const float x = masked ? -CUDART_INF_F : sampling_adjusted_logit(raw, id, cfg);
+                // Guarded compact callers only enable this with non-negative penalties (DRY >= 0).
+                if (!masked && isfinite(raw) && x < raw) { masked = true; }
                 key           = sampling_sort_key(x, id);
             }
         }

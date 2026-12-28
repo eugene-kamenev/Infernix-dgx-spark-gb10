@@ -1,8 +1,13 @@
 #include "models/nemochonk/program/fast_paths.h"
+#include "models/nemochonk/execution/decode.h"
+#include "models/nemochonk/execution/forward.h"
 #include "models/nemochonk/execution/parameters.h"
+#include "models/nemochonk/program/dry_prefix.h"
 
+#include <array>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -271,6 +276,115 @@ int main() {
         };
         check(!tiered_bf16_head.uses_tiered_target() && !tiered_bf16_head.has_target_screen(),
               "tiered target must require FP8_E4M3FN_ROW_BF16 output head");
+    }
+
+    // 6. plan_batch_dsa_graph_mode scales bucket_n dynamically past 262,144 (e.g. 524,288 context).
+    {
+        Config cfg;
+        cfg.text.num_hidden_layers  = 1;
+        cfg.text.layer_types        = {MixerKind::Dsa};
+        cfg.text.attention.heads    = 16;
+        cfg.text.attention.head_dim = 256;
+        cfg.text.indexer.heads      = 4;
+        cfg.text.indexer.head_dim   = 128;
+        cfg.text.indexer.top_k      = 2048;
+
+        execution::ForwardFastPaths fast;
+        fast.qsa_prepare_fused = true;
+        fast.qsa_blk8_pool     = true;
+        fast.qsa_hier64_16     = false;
+
+        execution::SequenceState st0;
+        st0.layers.resize(1);
+        st0.capacity = 589824;
+        execution::SequenceState st1;
+        st1.layers.resize(1);
+        st1.capacity = 589824;
+        std::array<execution::SequenceState*, 2> ptrs{&st0, &st1};
+
+        // At 262,144 exact boundary, bucket_n remains 262,144.
+        st0.position = 262140;
+        auto plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 4, ptrs.data(), fast, false);
+        check(plan.mode == 3 && plan.param == 262144, "262144 exact stays in 262144 bucket");
+
+        // Crossing 262,144 scales to next 65,536 multiple (327,680) for both Mode 3 and Mode 4.
+        st0.position = 262144;
+        st1.position = 10000;
+        plan = execution::plan_batch_dsa_graph_mode(cfg, 2, 1, ptrs.data(), fast, false);
+        check(plan.mode == 3 && plan.param == 327680 && plan.param >= 262145 && (plan.param % 64) == 0,
+              "Mode 3 scales bucket_n to 327680 past 262144");
+        plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 4, ptrs.data(), fast, true);
+        check(plan.mode == 4 && plan.param == 327680 && plan.param >= 262148 && (plan.param % 64) == 0,
+              "Mode 4 tree scales bucket_n to 327680 past 262144");
+
+        // Full 524,288 context and beyond (524,289 -> 589,824).
+        st0.position = 524280;
+        plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 8, ptrs.data(), fast, false);
+        check(plan.mode == 3 && plan.param == 524288, "Mode 3 at 524280+8 hits 524288 bucket");
+        st0.position = 524288;
+        plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 1, ptrs.data(), fast, true);
+        check(plan.mode == 4 && plan.param == 589824, "Mode 4 at 524288+1 scales to 589824");
+    }
+
+    // 7. extract_assistant_dry_prefix isolates prior assistant reasoning/prose from non-assistant spans.
+    {
+        ControlTokens ctl;
+        ctl.bos                  = 1;
+        ctl.eos                  = 2;
+        ctl.begin_inst           = 3;
+        ctl.end_inst             = 4;
+        ctl.begin_tools          = 5;
+        ctl.end_tools            = 6;
+        ctl.tool_calls           = 7;
+        ctl.begin_tool_results   = 8;
+        ctl.end_tool_results     = 9;
+        ctl.begin_system         = 10;
+        ctl.end_system           = 11;
+        ctl.begin_think          = 12;
+        ctl.end_think            = 13;
+        ctl.begin_model_settings = 14;
+        ctl.end_model_settings   = 15;
+
+        // Unset controls or empty / zero cap return empty.
+        check(extract_assistant_dry_prefix(std::vector<TokenId>{3, 100, 4, 200}, ControlTokens{}, 64).empty(),
+              "unset ControlTokens returns empty DRY prefix");
+        check(extract_assistant_dry_prefix(std::vector<TokenId>{3, 100, 4, 200}, ctl, 0).empty(),
+              "max_tokens=0 returns empty DRY prefix");
+
+        // Single user turn without prior assistant text returns empty.
+        const std::vector<TokenId> single_user{1, 10, 50, 51, 11, 5, 60, 6, 14, 70, 15, 3, 80, 81, 4};
+        check(extract_assistant_dry_prefix(single_user, ctl, 64).empty(),
+              "single user turn with system/tools/settings produces empty assistant DRY prefix");
+
+        // Multi-turn tool loop: keeps [THINK]+prose from assistant turns, drops system/tools/user/
+        // [TOOL_CALLS]/[TOOL_RESULTS] and tool-call-only assistant turns, inserts eos separators.
+        const std::vector<TokenId> multi_turn{
+            1,
+            10, 50, 51, 11,                 // [SYSTEM_PROMPT] 50 51 [/SYSTEM_PROMPT]
+            5, 60, 61, 6,                   // [AVAILABLE_TOOLS] 60 61 [/AVAILABLE_TOOLS]
+            3, 80, 81, 4,                   // [INST] 80 81 [/INST]
+            12, 100, 101, 13, 102,          // [THINK] 100 101 [/THINK] 102
+            7, 900, 901, 2,                 // [TOOL_CALLS] 900 901 </s>
+            8, 950, 951, 9,                 // [TOOL_RESULTS] 950 951 [/TOOL_RESULTS]
+            7, 902, 2,                      // tool-call-only assistant turn -> no tokens
+            8, 952, 9,                      // [TOOL_RESULTS] 952 [/TOOL_RESULTS]
+            12, 200, 201, 13, 202, 2,       // [THINK] 200 201 [/THINK] 202 </s>
+            3, 82, 4                        // [INST] 82 [/INST]
+        };
+        const std::vector<TokenId> expected_multi{12, 100, 101, 13, 102, 2, 12, 200, 201, 13, 202, 2};
+        check(extract_assistant_dry_prefix(multi_turn, ctl, 64) == expected_multi,
+              "multi-turn DRY prefix did not isolate assistant reasoning/prose with eos breakers");
+
+        // Tail truncation keeps the newest max_tokens tokens.
+        const std::vector<TokenId> expected_trunc{200, 201, 13, 202, 2};
+        check(extract_assistant_dry_prefix(multi_turn, ctl, 5) == expected_trunc,
+              "DRY prefix truncation did not keep newest tokens");
+
+        // Open ContinueFinalAssistant turn does NOT append a trailing eos breaker.
+        const std::vector<TokenId> open_turn{1, 3, 80, 4, 12, 300, 301};
+        const std::vector<TokenId> expected_open{12, 300, 301};
+        check(extract_assistant_dry_prefix(open_turn, ctl, 64) == expected_open,
+              "open assistant turn should not append a trailing eos breaker");
     }
 
     if (failures == 0) {

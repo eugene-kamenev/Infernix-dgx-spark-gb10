@@ -545,9 +545,15 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     m.preview_output.clear();
     m.preview_stop_string.reset();
     m.accept_grammar(tokens);
+    for (const TokenId token : tokens) {
+        if (token == m.thinking_end) { break; }
+        ++state.reasoning_tokens;
+        const bool drop_special = !m.s.output.raw && !m.s.output.preserve_special_tokens &&
+                                  m.tokenizer->is_special_token(static_cast<int>(token));
+        if (!drop_special) { m.feed_channel_utf8(state, OutputChannel::Reasoning, m.raw_bytes(token)); }
+    }
     m.flush_channel_utf8(state, OutputChannel::Reasoning);
-    m.publish(state, m.preview_output, OutputChannel::Reasoning,
-              m.safe_len(state, OutputChannel::Reasoning));
+    m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
     state.phase = Impl::Phase::Content;
     state.control_pending = false;
     state.applied = true;

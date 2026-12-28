@@ -476,11 +476,11 @@ not promise that the model will emit nonempty content or a tool call after the m
 `--reasoning-loop off|stop|conclude` (default `conclude`) guards thinking-enabled requests without a token
 constraint against a model that keeps rewriting the same passages in its thinking, which token
 penalties do not catch because every pass varies a little.
-- **Check.** Every 512 model-origin thinking tokens, at the end of a decode round, the thinking is
+- **Check.** Every 256 model-origin thinking tokens, at the end of a decode round, the thinking is
   split into words (letters, digits and non-ASCII bytes; ASCII case folded) and punctuation marks.
-  The guard fires when at least 25 % of the last 2,000 words lie inside a 12-word passage that
-  occurs at least three times in the last 30,000 words. A passage repeated twice (a recap) does not
-  count. The thresholds are those of Strata's measured `reasoning_loop_recovery`.
+  The guard fires when at least 15 % of the 2,000-word window (300 words) lie inside an 8-word
+  passage that occurs at least three times in the last 30,000 words. A passage repeated twice (a
+  recap) does not count. The thresholds tighten Strata's measured `reasoning_loop_recovery`.
 - **`stop`** ends the reply there with `finish_reason` `length` (Anthropic `max_tokens`).
 - **`conclude`** commits the same control span a reached thinking budget does (Qwen's early-close
   guidance, or `--thinking-budget-message`, plus `</think>`), so the model answers from the thinking
@@ -1329,10 +1329,10 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
-| `--dry-multiplier F` | Qwen4Exp repetition penalty; 0 disables it. Active DRY computes per-column penalties during linear speculative verification (MTP, DFlash2, and n-gram). Other model families reject active DRY. | `0` |
+| `--dry-multiplier F` | Qwen4Exp and NemoChonk repetition penalty; `0` disables it. Active DRY computes per-column penalties during linear speculative verification (MTP, DFlash2, and n-gram). Other model families reject active DRY. | model preset (`0.5` on NemoChonk, `0` otherwise) |
 | `--dry-base F` | Exponential penalty growth factor, greater than 1 | `1.75` |
-| `--dry-allowed-length N` | Minimum matched suffix length, 1–64 | `2` |
-| `--dry-penalty-last-n N` | Output tokens considered; `-1` includes the whole output, `0` disables the window | `-1` |
+| `--dry-allowed-length N` | Minimum matched suffix length, 1–64 | model preset (`8` on NemoChonk, `2` otherwise) |
+| `--dry-penalty-last-n N` | Output tokens considered; `-1` includes the whole output, `0` disables the window | model preset (`2048` on NemoChonk, `-1` otherwise) |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
 
@@ -1353,9 +1353,11 @@ Engine selects sampling defaults from the loaded architecture and the request's 
 Qwen3.6-27B and Qwen3.8-27B use `1.0/0.95/20/0/0` for
 temperature/top-p/top-k/min-p/presence penalty in thinking mode and `0.7/0.80/20/0/1.5` in
 non-thinking mode; Qwen3.8-Flash-Next uses the same values. Qwen3.6-35B-A3B differs only in its
-thinking presence penalty, which is `1.5`. Frequency penalty is `0` for all registered presets.
-Hy4.1 Flash draws as its checkpoint's
-`generation_config.json` asks: temperature `0.9` over the whole vocabulary. Process flags override registered values, request fields override process flags, and `--greedy`
+thinking presence penalty, which is `1.5`. NemoChonk uses `1.0/1.0/0/0.005/0` with DRY defaults
+`0.5/1.75/8/2048` (`dry-multiplier/dry-base/dry-allowed-length/dry-penalty-last-n`), which
+automatically clear to `0` on greedy (`temperature = 0`) and constrained outputs. Frequency penalty is `0` for all registered presets.
+Hy4.1 Flash draws as its checkpoint's `generation_config.json` asks: temperature `0.9` over the whole vocabulary.
+Process flags override registered values, request fields override process flags, and `--greedy`
 finally forces temperature `0`. A request with an output constraint (JSON mode, JSON Schema, GBNF,
 regex or choice) does not take the registered presence and frequency penalties: the constrained
 format repeats its quotes, separators and keys by construction, and a penalty on them made sampled

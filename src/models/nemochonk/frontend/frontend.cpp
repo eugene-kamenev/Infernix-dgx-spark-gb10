@@ -272,9 +272,21 @@ Frontend::Frontend(const FrontendResources& resources, FrontendOptions options) 
     stop_policy_.include_model_defaults = true;
     stop_policy_.token_ids = impl->default_stop_ids;
     impl_                  = std::move(impl);
-    // The model card's recommended sampling (temperature 1.0, top_p 1.0, min_p 0.005) for both
-    // modes: the Mistral format has no separate thinking/non-thinking preset.
-    sampling_defaults_.thinking = SamplingPreset{.temperature = 1.0F, .top_k = 0, .top_p = 1.0F, .min_p = 0.005F};
+    // The model card's recommended sampling (temperature 1.0, top_p 1.0, min_p 0.005) plus mild
+    // long-cycle DRY (0.5 / 1.75 / allowed=8 / last_n=2048) to curb multi-paragraph reasoning
+    // loops. Placed in `sampling_defaults_` so `resolve_sampling()` automatically clears DRY on
+    // greedy (`temperature == 0`) and constrained (`json_schema` / grammar) requests while
+    // allowing `--dry-multiplier 0` to override it off.
+    sampling_defaults_.thinking = SamplingPreset{
+        .temperature        = 1.0F,
+        .top_k              = 0,
+        .top_p              = 1.0F,
+        .min_p              = 0.005F,
+        .dry_multiplier     = 0.5F,
+        .dry_base           = 1.75F,
+        .dry_allowed_length = 8,
+        .dry_penalty_last_n = 2048,
+    };
     sampling_defaults_.non_thinking = sampling_defaults_.thinking;
 }
 
@@ -414,8 +426,27 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
         }
     }
     auto control = std::make_shared<std::vector<TokenId>>();
-    if (!impl_->options.thinking_budget_message.empty()) {
-        const auto message = tokenize_text(impl_->options.thinking_budget_message);
+    constexpr std::string_view kDefaultThinkingControl =
+        "\n\nI must stop overthinking or repeating myself and directly take the next concrete "
+        "action or answer the user.\n";
+    constexpr std::string_view kCloseMarker = "[/THINK]";
+    std::string_view control_text =
+        impl_->options.thinking_budget_message.empty()
+            ? kDefaultThinkingControl
+            : std::string_view(impl_->options.thinking_budget_message);
+    const std::size_t last_close = control_text.rfind(kCloseMarker);
+    if (last_close != std::string_view::npos &&
+        control_text.find_first_not_of(" \t\r\n", last_close + kCloseMarker.size()) ==
+            std::string_view::npos) {
+        std::size_t cut = last_close;
+        if (cut > 0 && control_text[cut - 1] == '\n') {
+            --cut;
+            if (cut > 0 && control_text[cut - 1] == '\r') { --cut; }
+        }
+        control_text = control_text.substr(0, cut);
+    }
+    if (!control_text.empty()) {
+        const auto message = tokenize_text(control_text);
         control->insert(control->end(), message.begin(), message.end());
     }
     control->push_back(impl_->resources.controls.end_think);

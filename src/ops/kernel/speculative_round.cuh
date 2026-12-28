@@ -1781,7 +1781,9 @@ __launch_bounds__(64) __global__ void speculative_accept_compact_kernel(
                     raw    = compact_logits[static_cast<std::size_t>(col_idx) * cap + tid];
                     masked = sampling_token_masked(id, cfg, row_drafts, i);
                     const float val =
-                        masked ? -CUDART_INF_F : sampling_adjusted_logit(raw, id, cfg, row_drafts, i);
+                        masked ? -CUDART_INF_F : sampling_adjusted_logit(raw, id, cfg, row_drafts, i, i);
+                    // Guarded compact callers only enable this with non-negative penalties (DRY >= 0).
+                    if (!masked && isfinite(raw) && val < raw) { masked = true; }
                     key = sampling_sort_key(val, id);
                 }
             }

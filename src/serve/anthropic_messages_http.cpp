@@ -77,7 +77,8 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
                             PreparedRequest& prepared, const StreamSink* sink,
                             const std::function<bool()>& is_cancelled,
                             const ContinuationPreparer& prepare_next,
-                            const SegmentWriter& on_segment, const CallIdentifier& identify) {
+                            const SegmentWriter& on_segment, const CallIdentifier& identify,
+                            bool omit_looped_reasoning) {
     for (;;) {
         GenerationOutcome outcome   = service.run(prepared, sink, is_cancelled);
         std::vector<ToolCall> calls = identify(outcome);
@@ -112,7 +113,7 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
         std::optional<PreparedRequest> next;
         if (continues) {
             GenerationRequest extended = state.continuation;
-            append_server_round(extended, round, state.executor.names());
+            append_server_round(extended, round, state.executor.names(), omit_looped_reasoning);
             if (extended.max_tokens <= 0) {
                 continues   = false;
                 stop_reason = "max_tokens";
@@ -141,13 +142,31 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
     }
 }
 
+void mark_anthropic_looped_calls(ReasoningStore& store, const AnthropicResponseState& state) {
+    const auto mark = [&](const GenerationOutcome& outcome, const std::vector<ToolCall>& calls) {
+        if (!outcome.thinking.loop_detected || calls.empty()) { return; }
+        std::vector<std::string> ids;
+        ids.reserve(calls.size());
+        for (const ToolCall& call : calls) {
+            if (!call.id.empty()) { ids.push_back(call.id); }
+        }
+        if (!ids.empty()) { store.mark_looped(ids); }
+    };
+    for (const ServerToolRound& round : state.rounds) { mark(round.outcome, round.calls); }
+    mark(state.final_outcome, state.final_calls);
+}
+
 } // namespace
 
 void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Response& res) {
     const std::string request_id = res.get_header_value("request-id");
     try {
-        const AnthropicCountTokensRequest request = parse_anthropic_count_tokens_request(
+        AnthropicCountTokensRequest request = parse_anthropic_count_tokens_request(
             parse_json_body(req), {.claude_code_prompt = options_.claude_code_prompt});
+        if (options_.reasoning_loop != infernix::ReasoningLoopAction::Off) {
+            (void)reasoning_store_.strip_looped(request.generation.messages);
+            (void)strip_looped_reasoning(request.generation.messages);
+        }
         const int input_tokens = service_->count_prompt_tokens(
             request.generation, [&req] { return client_disconnected(req); });
         res.set_content(make_anthropic_count_tokens_response(input_tokens), "application/json");
@@ -175,6 +194,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         const auto body           = parse_json_body(req);
         AnthropicMessagesRequest parsed = parse_anthropic_messages_request(body, limits);
         parsed.generation.ngram_session = resolve_ngram_session(req, body, options_);
+        if (options_.reasoning_loop != infernix::ReasoningLoopAction::Off) {
+            (void)reasoning_store_.strip_looped(parsed.generation.messages);
+            (void)strip_looped_reasoning(parsed.generation.messages);
+        }
         state = std::make_shared<AnthropicResponseState>(std::move(parsed));
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error(), request_id);
@@ -190,6 +213,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         return;
     }
     const AnthropicMessagesRequest& request = state->request;
+    const bool scrub_loops = options_.reasoning_loop != infernix::ReasoningLoopAction::Off;
 
     const std::uint64_t req_id = ++request_seq_;
     RequestLogMetadata metadata{.http_request_id        = request_id,
@@ -252,7 +276,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                                    continuation_preparer(cancelled), {},
                                    [&](const GenerationOutcome& outcome) {
                                        return identify_anthropic_tool_calls(outcome, request.tool_searches);
-                                   });
+                                   },
+                                   scrub_loops);
         } catch (const ApiException& exception) {
             const ApiError error = normalize_anthropic_error(exception.error());
             lifecycle->failure(make_generation_request_failure(error));
@@ -277,6 +302,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                                                                     state->stop_reason,
                                                                     request.hide_thinking),
                                    prepared.lifetime);
+            if (scrub_loops) { mark_anthropic_looped_calls(reasoning_store_, *state); }
         } catch (const ApiException& exception) {
             const ApiError error = normalize_anthropic_error(exception.error());
             lifecycle->response_failure(
@@ -373,7 +399,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                         [&](const AnthropicResponseSegment& segment) {
                             render_and_write(transport, [&] { return encoder->segment(segment); });
                         },
-                        [&](const GenerationOutcome& outcome) { return encoder->identify_calls(outcome); });
+                        [&](const GenerationOutcome& outcome) { return encoder->identify_calls(outcome); },
+                        options_.reasoning_loop != infernix::ReasoningLoopAction::Off);
                 } catch (const ClientDisconnected&) {
                     lifecycle->failure(
                         make_client_disconnected_failure(RequestFailurePhase::Transport));
@@ -424,8 +451,14 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 try {
                     transport.write(terminal);
                     sink.done();
+                    if (options_.reasoning_loop != infernix::ReasoningLoopAction::Off) {
+                        mark_anthropic_looped_calls(reasoning_store_, *state);
+                    }
                     return true;
                 } catch (const ClientDisconnected&) {
+                    if (options_.reasoning_loop != infernix::ReasoningLoopAction::Off) {
+                        mark_anthropic_looped_calls(reasoning_store_, *state);
+                    }
                     lifecycle->response_failure(
                         make_client_disconnected_failure(RequestFailurePhase::Transport));
                     return false;

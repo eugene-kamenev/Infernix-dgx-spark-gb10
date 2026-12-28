@@ -430,9 +430,11 @@ void loop_guards(Harness& h) {
         out.control.assign(control.begin(), control.end());
         return out;
     };
-    // The word measure needs 2,000 words of reasoning; a period of at most 64 characters needs 2,048 characters.
-    std::string passage, chant, varied, dashes(60000, '-');
+    // The word measure needs 300 repeated words (kLoopCoverage of kLoopWindowWords); a period of at most 64 characters
+    // needs 2,048 characters. The run without a space is one endless word, so only the period can catch it.
+    std::string passage, chant, spaceless, varied, dashes(60000, '-');
     for (int i = 0; i < 1000; ++i) { chant += "Wait, check again. "; }
+    for (int i = 0; i < 6000; ++i) { spaceless += "abcdefg"; }
     for (int i = 0; i < 200; ++i) { passage += "First I check the invoice total against the ledger, then the tax line, and then I look again. "; }
     std::mt19937 random(7);
     for (int i = 0; i < 2500; ++i) {
@@ -445,11 +447,14 @@ void loop_guards(Harness& h) {
         const auto taken = h.tokens(passage);
         const std::string read = h.tokenizer->decode(std::span(taken).first(closed.taken));
         const auto words       = std::count(read.begin(), read.end(), ' ');
-        h.check(closed.taken != 0 && words >= 1500 && words <= 2300,
-                "a repeated passage is caught at about 2,000 words, not " + std::to_string(words));
+        h.check(closed.taken != 0 && words >= 250 && words <= 600,
+                "a repeated passage is caught at the first check after 300 repeated words, not " + std::to_string(words));
         const Run chanted = run(chant, true, {.loop = Action::Conclude}, 100000, round);
-        h.check(chanted.taken >= 256 && chanted.taken < 1024 && chanted.stats.loop_coverage == 1.0F,
-                "a short period is caught after " + std::to_string(chanted.taken) + " tokens");
+        h.check(chanted.taken >= 256 && chanted.taken < 1024 && chanted.stats.loop_coverage >= 0.15F,
+                "a short passage is caught after " + std::to_string(chanted.taken) + " tokens");
+        const Run endless = run(spaceless, true, {.loop = Action::Conclude}, 100000, round);
+        h.check(endless.taken != 0 && endless.stats.loop_coverage == 1.0F,
+                "a short period without words is caught after " + std::to_string(endless.taken) + " tokens");
         h.check(closed.decision.continuation == runtime::ContinuationAction::ApplyTargetControl &&
                     !closed.control.empty() && closed.control.back() == h.c.end_think, "conclude asks for the close");
         h.check(closed.stats.loop_detected && closed.stats.loop_thinking_tokens == closed.taken &&
@@ -470,9 +475,9 @@ void loop_guards(Harness& h) {
                         std::to_string(block.taken));
         }
     }
-    // Below 2,000 words nothing is measured, however often the passage repeats: 90 times is 1,900 words here.
-    h.check(run(passage.substr(0, passage.size() / 200 * 90), true, {.loop = Action::Conclude}, 100000).taken == 0,
-            "a passage repeated in under 2,000 words runs on");
+    // 13 times is 273 words and marks here, fewer than the 300 that count as a loop.
+    h.check(run(passage.substr(0, passage.size() / 200 * 13), true, {.loop = Action::Conclude}, 100000).taken == 0,
+            "fewer than 300 repeated words run on");
     const Run stopped = run(passage, true, {.loop = Action::Stop}, 100000);
     h.check(stopped.decision.finish_reason == FinishReason::OutputLimit && stopped.stats.loop_detected &&
                 stopped.control.empty(), "stop ends the request");
