@@ -8,7 +8,7 @@ Answers, for a produced artifact:
 3. Does the realized format assignment match the recipe *exactly* — i.e. is the
    W4 dense tier actually 4-bit, and did anything unintended change width?
 4. Do the NVFP4 dense shapes the artifact now contains all have a registered
-   dispatch kernel in `src/ops/linear/nvfp4/nvfp4_shapes.h`?
+   dispatch kernel in `src/ops/linear/nvfp4/nvfp4_dispatch.cpp`?
 5. Byte totals per format, so the expected per-token weight traffic can be
    compared with the plan.
 
@@ -29,36 +29,72 @@ import sys
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorObject
 
-# Dispatch shapes: parsed live from the runtime dispatch table, so the audit can
-# never drift from the build again. `&kNvfp4N<out>K<in>` in
-# src/ops/linear/nvfp4/nvfp4_dispatch.cpp is the set the server can route, and
-# the shape name itself carries the dimensions. The hand-maintained literal this
-# replaces had drifted: 15 shapes known to the audit against 42 registered.
+# Dispatch shapes: parsed live from `kShapes` in the runtime dispatch source, so
+# the audit stays tied to the dispatch table instead of maintaining a copy.
+# `&kNvfp4N<out>K<in>` in src/ops/linear/nvfp4/nvfp4_dispatch.cpp is the table
+# `resolve_shape()` consults, and each symbol name carries the dimensions.
 _NVFP4_DISPATCH_CPP = (
     Path(__file__).resolve().parents[2]
     / "src" / "ops" / "linear" / "nvfp4" / "nvfp4_dispatch.cpp"
 )
 
+_CPP_COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_KSHAPES_RE = re.compile(
+    r"\bkShapes\s*(?:\[[^\]]*\])?\s*(?:=\s*)?\{([^}]*)\}")
+_NVFP4_SHAPE_ENTRY_RE = re.compile(r"&kNvfp4N(\d+)K(\d+)")
+
+
+def _strip_cpp_comments(text: str) -> str:
+    return _CPP_COMMENT_OR_STRING_RE.sub(
+        lambda m: m.group(0)
+        if m.group(0)[0] in ('"', "'")
+        else ("\n" if "\n" in m.group(0) else " "),
+        text,
+    )
+
+
+def _parse_nvfp4_dispatch_shapes(text: str) -> set[tuple[int, int]]:
+    """Parse `(out, in)` pairs from `kShapes` in `nvfp4_dispatch.cpp`.
+
+    Raises ValueError if comment-stripped source does not contain a single
+    `kShapes` initializer, uses preprocessor directives inside it, is empty, or
+    has any entry not matching `&kNvfp4N<out>K<in>`.
+    """
+    stripped = _strip_cpp_comments(text)
+    matches = _KSHAPES_RE.findall(stripped)
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected 1 kShapes initializer, found {len(matches)}")
+    body = matches[0]
+    if re.search(r"^\s*#", body, flags=re.MULTILINE):
+        raise ValueError("unsupported preprocessor directive inside kShapes")
+    raw_items = [item.strip() for item in body.split(",")]
+    if raw_items and raw_items[-1] == "":
+        raw_items.pop()
+    if not raw_items:
+        raise ValueError("kShapes initializer is empty")
+    shapes: set[tuple[int, int]] = set()
+    for entry in raw_items:
+        match = _NVFP4_SHAPE_ENTRY_RE.fullmatch(entry)
+        if match is None:
+            raise ValueError(f"unrecognized kShapes entry: {entry!r}")
+        shapes.add((int(match.group(1)), int(match.group(2))))
+    return shapes
+
 
 def _nvfp4_dispatch_shapes() -> set[tuple[int, int]] | None:
-    """(out, in) pairs registered for NVFP4 dispatch, read from the source.
+    """`(out, in)` pairs registered in `kShapes`, or None if unreadable.
 
-    None means unknown, which is not the same as empty: an empty set would flag
-    every nvfp4 shape in the artifact and re-create the false alarm this check
-    exists to prevent. A check that cannot see the build has to say so.
+    None is reserved for an unreadable/missing source file (e.g. outside a
+    source checkout). A readable file that cannot be parsed raises ValueError
+    so parser drift inside a checkout fails loudly instead of silently passing.
     """
     try:
-        text = _NVFP4_DISPATCH_CPP.read_text()
+        text = _NVFP4_DISPATCH_CPP.read_text(encoding="utf-8")
     except OSError:
         return None
-    shapes = {
-        (int(n), int(k))
-        for n, k in re.findall(r"&kNvfp4N(\d+)K(\d+)\b", text)
-    }
-    return shapes or None
-
-
-_NVFP4_DISPATCH = _nvfp4_dispatch_shapes()
+    return _parse_nvfp4_dispatch_shapes(text)
 
 _BYTES_PER_WEIGHT = {
     "nvfp4": 0.5625,      # E2M1 4-bit + E4M3 per 16
@@ -214,26 +250,38 @@ def audit(artifact_path: Path, recipe: str | None, model_path: Path | None) -> d
 
         report["nvfp4_shape_source"] = nvfp4_shape_source
         report["nvfp4_shapes"] = [f"{n}x{k}" for n, k in sorted(nvfp4_shapes)]
-        # An unreadable dispatch table is an unknown, not a zero. Collapsing the
-        # two would call every nvfp4 shape in the artifact a problem -- precisely
-        # the failure mode this check used to have, and the reason it is not a
-        # `problems` entry: an artifact cannot be blamed for a missing checkout.
-        if _NVFP4_DISPATCH is None:
-            report["nvfp4_dispatch_check"] = "unavailable"
-            report["nvfp4_shapes_without_dispatch"] = []
-            report["notes"].append(
-                "NVFP4 dispatch coverage not checkable: could not read "
-                f"{_NVFP4_DISPATCH_CPP}. Run the audit from a source checkout.")
+        # Distinguish three non-pass states:
+        # - unreadable dispatch source (OSError): unavailable, recorded in notes
+        #   rather than problems so an artifact is not blamed for a missing tree;
+        # - readable source that fails to parse (ValueError): parser/table drift
+        #   inside a checkout, recorded in problems so it fails loudly;
+        # - parsed table missing one or more artifact shapes: failed, in problems.
+        try:
+            dispatch_shapes = _nvfp4_dispatch_shapes()
+        except ValueError as err:
+            report["nvfp4_dispatch_check"] = "error"
+            report["nvfp4_shapes_without_dispatch"] = None
+            report["problems"].append(
+                f"NVFP4 dispatch table parse error in {_NVFP4_DISPATCH_CPP}: {err}")
         else:
-            report["nvfp4_dispatch_check"] = "ok"
-            uncovered = sorted(
-                s for s in nvfp4_shapes if s not in _NVFP4_DISPATCH)
-            report["nvfp4_shapes_without_dispatch"] = [
-                f"{n}x{k}" for n, k in uncovered]
-            if uncovered:
-                report["problems"].append(
-                    "NVFP4 shapes with no registered dispatch: "
-                    + ", ".join(f"{n}x{k}" for n, k in uncovered))
+            if dispatch_shapes is None:
+                report["nvfp4_dispatch_check"] = "unavailable"
+                report["nvfp4_shapes_without_dispatch"] = None
+                report["notes"].append(
+                    "NVFP4 dispatch coverage not checkable: could not read "
+                    f"{_NVFP4_DISPATCH_CPP}. Run the audit from a source checkout.")
+            else:
+                uncovered = sorted(
+                    s for s in nvfp4_shapes if s not in dispatch_shapes)
+                report["nvfp4_shapes_without_dispatch"] = [
+                    f"{n}x{k}" for n, k in uncovered]
+                if uncovered:
+                    report["nvfp4_dispatch_check"] = "failed"
+                    report["problems"].append(
+                        "NVFP4 shapes with no registered dispatch: "
+                        + ", ".join(f"{n}x{k}" for n, k in uncovered))
+                else:
+                    report["nvfp4_dispatch_check"] = "passed"
 
         # ---- 4. dense (non-expert) per-token traffic ------------------------
         expert_re = re.compile(r"/moe/experts$")
@@ -303,17 +351,20 @@ def main(argv=None) -> int:
     print("objects per format:")
     for fmt, n in report["format_histogram"].items():
         print(f"  {fmt:<16} {n:>7} objects  {report['format_bytes_mib'][fmt]:>12.2f} MiB")
+    dispatch_check = report["nvfp4_dispatch_check"]
+    dispatch_checked = dispatch_check in ("passed", "failed")
+    uncovered_shapes = set(report["nvfp4_shapes_without_dispatch"] or ())
+
     print()
     print(f"NVFP4 dense shapes ({len(report['nvfp4_shapes'])}, "
           f"{report['nvfp4_shape_source']}):")
     for s in report["nvfp4_shapes"]:
-        n, k = s.split("x")
-        if _NVFP4_DISPATCH is None:
+        if not dispatch_checked:
             state = "dispatch unknown"
-        elif (int(n), int(k)) in _NVFP4_DISPATCH:
-            state = "dispatch OK"
-        else:
+        elif s in uncovered_shapes:
             state = "** NO DISPATCH **"
+        else:
+            state = "dispatch OK"
         print(f"  {s:<14} {state}")
 
     if "recipe" in report:
@@ -330,25 +381,35 @@ def main(argv=None) -> int:
         print()
         print("dense layer classes: format, logical shape, count, dispatch")
         for suffix, fmts in report["dense_classes"].items():
-            shapes = ",".join(report["dense_class_shapes"].get(suffix, []))
+            class_shapes = report["dense_class_shapes"].get(suffix, [])
+            shapes = ",".join(class_shapes)
             count = report["dense_class_counts"].get(suffix, 0)
             state = ""
             if fmts == ["nvfp4"]:
-                if _NVFP4_DISPATCH is None:
+                if not dispatch_checked:
                     state = "dispatch unknown"
+                elif not class_shapes:
+                    state = "shape unknown"
                 else:
-                    bad = [s for s in report["dense_class_shapes"].get(suffix, [])
-                           if tuple(int(x) for x in s.split("x"))
-                           not in _NVFP4_DISPATCH]
+                    bad = [s for s in class_shapes if s in uncovered_shapes]
                     state = "** NO DISPATCH **" if bad else "dispatch OK"
             print(f"  {suffix:<34} {', '.join(fmts):<12} {shapes:<12} "
                   f"x{count:<4} {state}")
+
+    if report["notes"]:
+        print()
+        print("NOTES:")
+        for note in report["notes"]:
+            print(f"  - {note}")
 
     print()
     if report["problems"]:
         print("PROBLEMS:")
         for p in report["problems"]:
             print(f"  - {p}")
+    elif dispatch_check == "unavailable":
+        print("OK: structure and formats consistent "
+              "(NVFP4 dispatch coverage not checked)")
     else:
         print("OK: structure, formats and dispatch coverage consistent")
 
