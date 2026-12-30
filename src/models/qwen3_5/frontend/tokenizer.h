@@ -1,11 +1,13 @@
 #pragma once
 
 #include "text/byte_span.h"
+#include "text/segment_cache.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -166,6 +168,12 @@ public:
     };
     using WordTable = std::unordered_map<std::string, int, WordHash, std::equal_to<>>;
 
+    [[nodiscard]] const text::SegmentTokenCache& segment_cache() const noexcept {
+        return *segment_cache_;
+    }
+
+    void clear_segment_cache() const { segment_cache_->clear(); }
+
 private:
     bool nfc_ = true;
     std::vector<std::string> decoded_token_bytes_;
@@ -180,6 +188,8 @@ private:
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
+    std::shared_ptr<text::SegmentTokenCache> segment_cache_ =
+        std::make_shared<text::SegmentTokenCache>();
 };
 
 } // namespace infernix::models::qwen3_5::frontend

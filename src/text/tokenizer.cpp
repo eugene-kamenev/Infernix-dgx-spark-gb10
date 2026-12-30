@@ -898,7 +898,8 @@ struct IndexedByteBoundary {
 
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
-                          const BpeModel& bpe, std::size_t max_tokens, BpeScratch& scratch) {
+                          const BpeModel& bpe, std::size_t max_tokens, BpeScratch& scratch,
+                          SegmentTokenCache* segment_cache) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -908,16 +909,32 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         return true;
     }
 
-    // Qwen normalizes to NFC; Inkling has no normalizer, so its text is its own normal form.
-    const bool nfc = bpe.pipeline == TokenizerPipeline::Qwen;
-    std::string nfc_text;
-    if (nfc) { nfc_text = uni::normalize_nfc(text); }
-    const std::string_view normalized = nfc ? std::string_view(nfc_text) : text;
     const bool has_internal_boundary =
         std::any_of(boundaries.begin(), boundaries.end(), [&](IndexedByteBoundary boundary) {
             const std::size_t local = boundary.offset - text_offset;
             return local != 0 && local != text.size();
         });
+    if (!has_internal_boundary && segment_cache != nullptr &&
+        segment_cache->eligible(text.size())) {
+        if (const auto cached = segment_cache->find(text);
+            cached && encoded.input_ids.size() + cached->size() <= max_tokens) {
+            encoded.input_ids.insert(encoded.input_ids.end(), cached->begin(), cached->end());
+            const std::size_t token_end = encoded.input_ids.size();
+            for (const IndexedByteBoundary boundary : boundaries) {
+                const std::size_t frontier =
+                    boundary.offset == text_offset ? token_base : token_end;
+                encoded.boundaries[boundary.index] =
+                    TokenBoundaryResult{.exact_frontier = frontier, .stable_frontier = frontier};
+            }
+            return true;
+        }
+    }
+
+    // Qwen normalizes to NFC; Inkling has no normalizer, so its text is its own normal form.
+    const bool nfc = bpe.pipeline == TokenizerPipeline::Qwen;
+    std::string nfc_text;
+    if (nfc) { nfc_text = uni::normalize_nfc(text); }
+    const std::string_view normalized = nfc ? std::string_view(nfc_text) : text;
     std::vector<std::size_t> token_ends;
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
@@ -928,6 +945,10 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     }
     const std::size_t token_end = encoded.input_ids.size();
     if (!has_internal_boundary) {
+        if (segment_cache != nullptr && segment_cache->eligible(text.size())) {
+            segment_cache->insert(
+                text, std::span<const int>(encoded.input_ids).subspan(token_base));
+        }
         for (const IndexedByteBoundary boundary : boundaries) {
             const std::size_t frontier = boundary.offset == text_offset ? token_base : token_end;
             encoded.boundaries[boundary.index] =
@@ -1110,7 +1131,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
             append_ordinary_text(encoded, text.substr(begin, end - begin), begin,
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
-                                 bpe, options.max_tokens, scratch);
+                                 bpe, options.max_tokens, scratch, segment_cache_.get());
         boundary_cursor = request_end;
         return complete;
     };
