@@ -118,6 +118,144 @@ GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input,
     return {std::move(name), args.dump()};
 }
 
+std::string_view trim_left(std::string_view body) {
+    constexpr std::string_view white = " \t\r\n";
+    const auto a = body.find_first_not_of(white);
+    return a == body.npos ? std::string_view{} : body.substr(a);
+}
+
+std::string json_string(std::string_view text) {
+    return nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+// Incremental ATEM constrained tool-call streamer: emits valid JSON argument fragments while the
+// model writes `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...`.
+class CallStream {
+public:
+    CallStream(std::string_view tool, const ToolDeclarations& tools) {
+        const auto it = tools.schemas.find(std::string(tool));
+        if (it != tools.schemas.end() && !it->second.empty()) { schema_ = Json::parse(it->second); }
+    }
+
+    [[nodiscard]] const std::optional<std::string>& invocation() const noexcept { return invocation_; }
+    [[nodiscard]] bool complete() const noexcept { return at_ == At::Closed; }
+
+    [[nodiscard]] std::string feed(std::string_view bytes) {
+        constexpr std::string_view kCallsOpener     = "<atem:function_calls>";
+        constexpr std::string_view kInvokeCloser    = "</atem:invoke>";
+        constexpr std::string_view kParameterCloser = "</atem:parameter>";
+        std::string out;
+        pending_.append(bytes);
+        std::string_view body = pending_;
+        const auto opens      = [&](std::string_view tag, At next) {
+            std::string_view rest = trim_left(body);
+            if (!consume(rest, tag)) { return false; }
+            body = rest;
+            at_  = next;
+            return true;
+        };
+        for (bool read = true; read && at_ != At::Closed;) {
+            read = false;
+            switch (at_) {
+            case At::Opener: read = opens(kCallsOpener, At::Invocation); break;
+            case At::Invocation: {
+                const auto end = body.find('>');
+                read           = end != body.npos;
+                if (read) {
+                    std::string_view tag = trim_left(body.substr(0, end));
+                    try {
+                        invocation_ = consume(tag, "<atem:invoke name=\"") && tag.find('"') != tag.npos
+                                          ? read_attribute(tag)
+                                          : std::string();
+                    } catch (const std::invalid_argument&) { invocation_ = std::string(); }
+                    body.remove_prefix(end + 1);
+                    at_ = At::Tags;
+                }
+                break;
+            }
+            case At::Tags: {
+                if (opens(kInvokeCloser, At::Closed)) {
+                    out += values_ == 0 ? "{}" : "}";
+                    break;
+                }
+                std::string_view rest = trim_left(body);
+                if (!consume(rest, "<atem:parameter name=\"") || rest.find("\">") == rest.npos) { break; }
+                try {
+                    key_ = read_attribute(rest);
+                } catch (const std::invalid_argument&) { break; }
+                rest.remove_prefix(1);
+                body = rest;
+                out += (values_++ == 0 ? "{" : ",") + json_string(key_) + ":";
+                at_ = is_string_property(key_) ? At::Text : At::Value;
+                if (at_ == At::Text) { out += '"'; }
+                read = true;
+                break;
+            }
+            case At::Text:
+            case At::Value: {
+                const auto end   = body.find(kParameterCloser);
+                const auto piece = [&](std::string_view text) {
+                    const std::string whole = json_string(text);
+                    out.append(whole, 1, whole.size() - 2);
+                };
+                if (end != body.npos) {
+                    if (at_ == At::Text) {
+                        piece(body.substr(0, end));
+                        out += '"';
+                    } else {
+                        out += parameter(body.substr(0, end), property_of(key_)).dump();
+                    }
+                    body.remove_prefix(end + kParameterCloser.size());
+                    at_  = At::Tags;
+                    read = true;
+                } else if (at_ == At::Text) {
+                    const std::size_t ready = body.size() - longest_suffix_prefix(body, kParameterCloser);
+                    std::string partial(body.substr(0, ready));
+                    piece(consume_generated_utf8(partial));
+                    body.remove_prefix(ready - partial.size());
+                }
+                break;
+            }
+            case At::Closed: break;
+            }
+        }
+        pending_.erase(0, pending_.size() - body.size());
+        if (at_ == At::Closed) { pending_.clear(); }
+        return out;
+    }
+
+    [[nodiscard]] std::string end() {
+        constexpr std::string_view kCallClosing = "\n</atem:invoke>\n</atem:function_calls>";
+        if (at_ != At::Tags || values_ == 0 || !kCallClosing.starts_with(pending_)) { return {}; }
+        pending_.clear();
+        at_ = At::Closed;
+        return "}";
+    }
+
+private:
+    enum class At : std::uint8_t { Opener, Invocation, Tags, Text, Value, Closed };
+
+    [[nodiscard]] Json property_of(const std::string& key) const {
+        if (schema_.is_object() && schema_.contains("properties") && schema_["properties"].is_object() &&
+            schema_["properties"].contains(key)) {
+            return schema_["properties"][key];
+        }
+        return Json::object();
+    }
+
+    [[nodiscard]] bool is_string_property(const std::string& key) const {
+        const Json prop = property_of(key);
+        return prop.is_object() && prop.contains("type") && prop["type"] == "string";
+    }
+
+    Json schema_ = Json::object();
+    At at_       = At::Opener;
+    std::string pending_;
+    std::string key_;
+    std::optional<std::string> invocation_;
+    std::size_t values_ = 0;
+};
+
 OutputChannel channel(Phase phase) {
     return phase == Phase::Reasoning ? OutputChannel::Reasoning : OutputChannel::Content;
 }
@@ -128,6 +266,9 @@ struct State {
     std::string header = "assistant";
     std::string recipient;
     std::string tool_body;
+    std::optional<CallStream> call;
+    bool call_named     = false;
+    bool call_cut_short = false;
     std::string utf8;
     std::string stop_tail;
     std::optional<std::string> matched_stop;
@@ -203,6 +344,15 @@ void PublishedOutput::append(OutputChannel channel_value, std::string_view text)
     }
 }
 
+void PublishedOutput::append(ToolCallDelta step) {
+    if (tool_deltas_.empty() || tool_deltas_.back().index != step.index || tool_deltas_.back().complete) {
+        tool_deltas_.push_back(std::move(step));
+        return;
+    }
+    tool_deltas_.back().arguments.append(step.arguments);
+    tool_deltas_.back().complete = step.complete;
+}
+
 struct OutputSession::Impl {
     Settings settings;
     State state;
@@ -242,6 +392,56 @@ struct OutputSession::Impl {
         s.header.clear();
     }
 
+    void publish_step(Preview& p, std::string name, std::string arguments, bool complete) const {
+        p.output.append(ToolCallDelta{.index     = static_cast<std::uint32_t>(calls.size() + p.calls.size()),
+                                      .name      = std::move(name),
+                                      .arguments = std::move(arguments),
+                                      .complete  = complete});
+    }
+
+    void open_constrained_call(Preview& p) const {
+        p.next.call.emplace(p.next.recipient, *settings.declarations);
+        p.next.call_named = false;
+    }
+
+    void feed_constrained_call(Preview& p, std::string_view bytes) const {
+        auto& s           = p.next;
+        std::string piece = s.call->feed(bytes);
+        if (!s.call_named) {
+            s.tool_body.append(bytes);
+            const auto& name = s.call->invocation();
+            if (!name) { return; }
+            if (*name != s.recipient) {
+                s.call.reset();
+                return;
+            }
+            s.call_named = true;
+            s.tool_body.clear();
+            publish_step(p, s.recipient, {}, false);
+        }
+        if (piece.empty()) { return; }
+        s.tool_body.append(piece);
+        publish_step(p, {}, std::move(piece), false);
+    }
+
+    void close_constrained_call(Preview& p) const {
+        auto& s          = p.next;
+        std::string rest = s.call->end();
+        if (!s.call->complete()) {
+            s.call_cut_short = true;
+            s.recipient.clear();
+            s.tool_body.clear();
+            s.call.reset();
+            return;
+        }
+        s.tool_body.append(rest);
+        publish_step(p, {}, std::move(rest), true);
+        p.calls.push_back(
+            GeneratedToolCall{.name = std::exchange(s.recipient, {}), .arguments_json = std::exchange(s.tool_body, {})});
+        ++s.diagnostics.structured_call_count;
+        s.call.reset();
+    }
+
     // A call that cannot be read, or that the output's limit cut, is published as text.
     void publish_call_text(Preview& p) const {
         auto& s = p.next;
@@ -258,7 +458,9 @@ struct OutputSession::Impl {
             s.phase = Phase::Between;
             return false;
         }
-        if (s.phase == Phase::Tool) {
+        if (s.phase == Phase::Tool && s.call) {
+            close_constrained_call(p);
+        } else if (s.phase == Phase::Tool) {
             try {
                 p.calls.push_back(parse_atem(s.recipient, s.tool_body, *settings.declarations));
                 ++s.diagnostics.structured_call_count;
@@ -309,6 +511,7 @@ struct OutputSession::Impl {
         }
         if (id == kMessageBody && s.phase == Phase::Header) {
             finish_header(p);
+            if (settings.grammar && s.phase == Phase::Tool) { open_constrained_call(p); }
             return FinishReason::None;
         }
         if (settings.tokenizer->is_special_token(id)) { return FinishReason::None; } // no body's text
@@ -318,6 +521,10 @@ struct OutputSession::Impl {
             if (s.header.size() <= 512) { return FinishReason::None; }
             s.phase = Phase::User; // no header is this long
             return feed(p, std::exchange(s.header, {}), settings.stop) ? FinishReason::StopString : FinishReason::None;
+        }
+        if (s.phase == Phase::Tool && s.call) {
+            feed_constrained_call(p, bytes);
+            return FinishReason::None;
         }
         if (s.phase == Phase::Tool) {
             s.tool_body.append(bytes);
@@ -338,6 +545,13 @@ struct OutputSession::Impl {
     }
 
     void end(Preview& p, FinishReason reason) const {
+        if (p.next.call) {
+            if (p.next.call->complete()) { close_constrained_call(p); }
+            p.next.call.reset();
+            p.next.tool_body.clear();
+            p.next.recipient.clear();
+            p.next.phase = Phase::Between;
+        }
         // A limit inside a message's header publishes nothing of it.
         if (reason != FinishReason::Cancelled && p.next.phase != Phase::Between && p.next.phase != Phase::Header) {
             if (p.next.phase == Phase::Tool) { publish_call_text(p); }
@@ -431,6 +645,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     }
     if (decision.finished()) { p.next.finished = true; }
     i.accept_grammar(tokens.first(decision.accepted_tokens));
+    if (p.next.call_cut_short) {
+        throw std::logic_error("Muse Glimmer: the turn's grammar let a call end inside its arguments");
+    }
     i.pending = std::move(p);
     return decision;
 }

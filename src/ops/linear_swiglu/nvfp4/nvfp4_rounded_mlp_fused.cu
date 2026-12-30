@@ -211,29 +211,33 @@ void run_rounded_mlp_quantized(const Planes& planes, std::int32_t tokens, const 
                                const Weight& down, Tensor& out, cudaStream_t stream) {
     if (tokens < 256) {
         using DownGeom          = Nvfp4Geometry<kHidden, kInner>;
-        using T16R64            = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
-        using T32R64            = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
-        using T64R64            = Nvfp4A4MmaSchedule<64, 64, 256, 2, 4, 2, 2>;
+        // GB10 (sm_121a): BlockK=512 doubles contiguous LPDDR5X weight bursts (128B -> 256B/row)
+        // and halves K-loop barriers (K=6656=13*512, K=19968=39*512); Cache::ca keeps small
+        // activation planes hot in L1/L2. Bit-exact against BlockK=256 (same K64 accumulation order).
+        using GateUpT16         = Nvfp4A4MmaSchedule<16, 64, 512, 1, 4, 2, 2, Cache::cg, Cache::ca>;
+        using GateUpT32         = Nvfp4A4MmaSchedule<32, 128, 512, 2, 4, 2, 1, Cache::cg, Cache::ca>;
+        using GateUpT64         = Nvfp4A4MmaSchedule<64, 64, 512, 4, 2, 2, 1, Cache::cg, Cache::ca>;
+        using DownT16           = Nvfp4A4MmaSchedule<16, 32, 512, 1, 4, 2, 3, Cache::cg, Cache::ca>;
+        using DownT32           = Nvfp4A4MmaSchedule<32, 32, 512, 2, 2, 2, 3, Cache::cg, Cache::ca>;
+        using DownT64           = Nvfp4A4MmaSchedule<64, 32, 512, 2, 2, 2, 2, Cache::cg, Cache::ca>;
         using T128R64           = Nvfp4A4MmaSchedule<128, 64, 256, 4, 2, 2, 1>;
         using T128R128Pipelined = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 2, 1>;
-        using DownT64R32        = Nvfp4A4MmaSchedule<64, 32, 256, 2, 2, 2, 3, Cache::cg, Cache::ca>;
         using T128R128Resident  = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 1, 2>;
         const Nvfp4A4Operands operands =
             nvfp4_a4_operands(gate_up, planes.input, tokens, Nvfp4ScaleLayout::RowMajor);
         if (tokens <= 128) {
             if (tokens <= 16) {
-                launch_gate_up_mma<T16R64, Nvfp4ScaleLayout::RowMajor>(
+                launch_gate_up_mma<GateUpT16, Nvfp4ScaleLayout::RowMajor>(
                     operands, planes.product, down.input_scale_divisor, stream);
-                nvfp4_linear_a4_mma<DownGeom, T16R64>(down, out, planes.product, tokens, stream);
+                nvfp4_linear_a4_mma<DownGeom, DownT16>(down, out, planes.product, tokens, stream);
             } else if (tokens <= 32) {
-                launch_gate_up_mma<T32R64, Nvfp4ScaleLayout::RowMajor>(
+                launch_gate_up_mma<GateUpT32, Nvfp4ScaleLayout::RowMajor>(
                     operands, planes.product, down.input_scale_divisor, stream);
-                nvfp4_linear_a4_mma<DownGeom, T32R64>(down, out, planes.product, tokens, stream);
+                nvfp4_linear_a4_mma<DownGeom, DownT32>(down, out, planes.product, tokens, stream);
             } else if (tokens <= 64) {
-                launch_gate_up_mma<T64R64, Nvfp4ScaleLayout::RowMajor>(
+                launch_gate_up_mma<GateUpT64, Nvfp4ScaleLayout::RowMajor>(
                     operands, planes.product, down.input_scale_divisor, stream);
-                nvfp4_linear_a4_mma<DownGeom, DownT64R32>(down, out, planes.product, tokens,
-                                                          stream);
+                nvfp4_linear_a4_mma<DownGeom, DownT64>(down, out, planes.product, tokens, stream);
             } else {
                 launch_gate_up_mma<T128R64, Nvfp4ScaleLayout::RowMajor>(
                     operands, planes.product, down.input_scale_divisor, stream);

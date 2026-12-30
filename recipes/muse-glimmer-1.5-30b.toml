@@ -14,4 +14,6 @@ kv-dtype = "int8"
 prefill-chunk = 2048
 spec = "dflash2"
 draft-tokens = "auto"
+ngram-draft-tokens = "auto"
+ngram-min-match = 8
 model-id = "muse-glimmer-1.5-30b"

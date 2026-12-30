@@ -191,37 +191,92 @@ __device__ __forceinline__ void stage_codes(void* tile, const void* history, con
                                scales + rows(tid) * (kKvHeads * kGroups) + kv * kGroups);
     }
 }
-template <class Element>
+template <bool Split, class Element>
 __device__ __forceinline__ void expand_unit(Element* tile, int k0, int low, int high, int tid) {
     constexpr int kShare = kUnit * kVecs / kThreads, kGroups = kD / kScaleGroup;
     const auto* codes  = reinterpret_cast<const std::int8_t*>(tile);
     const auto* scales = reinterpret_cast<const __half*>(codes + kUnit * kD);
-    int2 raw[kShare];
-    float scale[kShare];
+    if constexpr (Split) {
+        // codes live in [0, 8192) (keys 0..31) and scales in [8192, 8448) (key 32). Keys 40..63 (i = 5..7)
+        // write [10240, 16384), completely disjoint from codes and scales, so expanding them before the
+        // barrier cuts registers held across __syncthreads() from 24 (raw[8] + scale[8]) to 13, eliminating
+        // local-memory spills in Split=1 Int8G64 decode and tree-decode kernels.
+        constexpr int kHeld = 5;
+        static_assert(kShare == 8 && kHeld == 5);
+        const int key0    = tid / kVecs;
+        const int d       = (tid % kVecs) * 8;
+        const int group   = d / kScaleGroup;
+        const auto store8 = [&](int key, int2 raw_v, float sc) {
+            unsigned pair[4];
 #pragma unroll
-    for (int i = 0; i < kShare; ++i) {
-        const int chunk = tid + i * kThreads, key = chunk / kVecs, d = chunk % kVecs * 8;
-        const bool read = k0 + key >= low && k0 + key <= high;
-        raw[i]          = read ? *reinterpret_cast<const int2*>(codes + key * kD + d) : make_int2(0, 0);
-        scale[i]        = read ? __half2float(scales[key * kGroups + d / kScaleGroup]) : 0.F;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < kShare; ++i) {
-        const int chunk = tid + i * kThreads, key = chunk / kVecs, d = chunk % kVecs * 8;
-        unsigned pair[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float low_value  = static_cast<float>(signed_byte_of(raw[i], 2 * j)) * scale[i];
-            const float high_value = static_cast<float>(signed_byte_of(raw[i], 2 * j + 1)) * scale[i];
-            if constexpr (std::is_same_v<Element, __half>) {
-                pair[j] = pack_f16x2(low_value, high_value);
-            } else {
-                pair[j] = pack_bf16x2(low_value, high_value);
+            for (int j = 0; j < 4; ++j) {
+                const float low_value  = static_cast<float>(signed_byte_of(raw_v, 2 * j)) * sc;
+                const float high_value = static_cast<float>(signed_byte_of(raw_v, 2 * j + 1)) * sc;
+                if constexpr (std::is_same_v<Element, __half>) {
+                    pair[j] = pack_f16x2(low_value, high_value);
+                } else {
+                    pair[j] = pack_bf16x2(low_value, high_value);
+                }
             }
+            store_vec(tile + key * kD + swizzle(key, d),
+                      make_int4(static_cast<int>(pair[0]), static_cast<int>(pair[1]),
+                                static_cast<int>(pair[2]), static_cast<int>(pair[3])));
+        };
+        int2 raw[kHeld];
+        __half sc_h[kHeld];
+#pragma unroll
+        for (int i = 0; i < kHeld; ++i) {
+            const int key   = key0 + i * (kThreads / kVecs);
+            const bool read = k0 + key >= low && k0 + key <= high;
+            raw[i]          = read ? *reinterpret_cast<const int2*>(codes + key * kD + d) : make_int2(0, 0);
+            sc_h[i]         = read ? scales[key * kGroups + group] : __float2half(0.F);
         }
-        store_vec(tile + key * kD + swizzle(key, d), make_int4(static_cast<int>(pair[0]), static_cast<int>(pair[1]),
-                                                               static_cast<int>(pair[2]), static_cast<int>(pair[3])));
+        const __half2 sc01 = __halves2half2(sc_h[0], sc_h[1]);
+        const __half2 sc23 = __halves2half2(sc_h[2], sc_h[3]);
+        const __half sc4   = sc_h[4];
+#pragma unroll
+        for (int i = kHeld; i < kShare; ++i) {
+            const int key   = key0 + i * (kThreads / kVecs);
+            const bool read = k0 + key >= low && k0 + key <= high;
+            const int2 rv   = read ? *reinterpret_cast<const int2*>(codes + key * kD + d) : make_int2(0, 0);
+            const float sc  = read ? __half2float(scales[key * kGroups + group]) : 0.F;
+            store8(key, rv, sc);
+        }
+        __syncthreads();
+        store8(key0 + 0 * (kThreads / kVecs), raw[0], __low2float(sc01));
+        store8(key0 + 1 * (kThreads / kVecs), raw[1], __high2float(sc01));
+        store8(key0 + 2 * (kThreads / kVecs), raw[2], __low2float(sc23));
+        store8(key0 + 3 * (kThreads / kVecs), raw[3], __high2float(sc23));
+        store8(key0 + 4 * (kThreads / kVecs), raw[4], __half2float(sc4));
+    } else {
+        int2 raw[kShare];
+        float scale[kShare];
+#pragma unroll
+        for (int i = 0; i < kShare; ++i) {
+            const int chunk = tid + i * kThreads, key = chunk / kVecs, d = chunk % kVecs * 8;
+            const bool read = k0 + key >= low && k0 + key <= high;
+            raw[i]          = read ? *reinterpret_cast<const int2*>(codes + key * kD + d) : make_int2(0, 0);
+            scale[i]        = read ? __half2float(scales[key * kGroups + d / kScaleGroup]) : 0.F;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < kShare; ++i) {
+            const int chunk = tid + i * kThreads, key = chunk / kVecs, d = chunk % kVecs * 8;
+            unsigned pair[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float low_value  = static_cast<float>(signed_byte_of(raw[i], 2 * j)) * scale[i];
+                const float high_value = static_cast<float>(signed_byte_of(raw[i], 2 * j + 1)) * scale[i];
+                if constexpr (std::is_same_v<Element, __half>) {
+                    pair[j] = pack_f16x2(low_value, high_value);
+                } else {
+                    pair[j] = pack_bf16x2(low_value, high_value);
+                }
+            }
+            store_vec(tile + key * kD + swizzle(key, d),
+                      make_int4(static_cast<int>(pair[0]), static_cast<int>(pair[1]),
+                                static_cast<int>(pair[2]), static_cast<int>(pair[3])));
+        }
     }
 }
 
@@ -650,7 +705,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
         }
         cp_commit();
         if constexpr (Int8 && !Q8) {
-            expand_unit(k_tile, k0, key_low, p_high, tid);
+            expand_unit<Split>(k_tile, k0, key_low, p_high, tid);
             __syncthreads();
         } else if constexpr (kCoded) {
             expand_coded<kKeyForm>(k_tile, kv, k0, key_low, p_high, tid);
@@ -715,7 +770,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
         __syncthreads();
         if (unit < last_unit) { stage_keys(k0 + kUnit, history_row); }
         if constexpr (Int8 && !Pv8) {
-            expand_unit(v_tile, k0, key_low, p_high, tid);
+            expand_unit<Split>(v_tile, k0, key_low, p_high, tid);
             __syncthreads();
         } else if constexpr (kCoded) {
             expand_coded<kValueForm>(v_tile, kv, k0, key_low, p_high, tid);
@@ -1026,16 +1081,19 @@ void target_attention(const TargetAttentionCall& call, void* scratch, std::size_
             scratch_bytes < target_attention_scratch_bytes(call.batch * call.rows) || reinterpret_cast<std::uintptr_t>(scratch) % 256 != 0) {
             throw std::invalid_argument("Muse target attention: invalid node call");
         }
-        // Every node's own CTA is short; the shared segments take the slots those leave, and at least half of them.
-        const int blocks = static_cast<int>(call.batch), slots = 2 * sms, own = blocks * kBlockTokens * kKvHeads;
-        const int most   = call.window ? kWindow / kUnit / kWindowSegmentUnits + 1 : kMaxSegments;
+        // Every node's own CTA runs only the frontier unit and exits immediately; for global layers
+        // (long history), size shared-segment splits to saturate all 2 * sms slots so large trees do not
+        // leave most SMs idle on 48-SM GPUs. Local 2048-window layers stay on slots - own to keep combine lean.
+        const int blocks       = static_cast<int>(call.batch), slots = 2 * sms, own = blocks * kBlockTokens * kKvHeads;
+        const int most         = call.window ? kWindow / kUnit / kWindowSegmentUnits + 1 : kMaxSegments;
+        const int target_slots = call.window ? std::max(slots - own, slots / 2) : slots;
         const Args args{reinterpret_cast<const __nv_bfloat16*>(call.q), reinterpret_cast<__nv_bfloat16*>(call.out),
                         reinterpret_cast<const __nv_bfloat16*>(call.history_k), reinterpret_cast<const __half*>(call.history_v),
                         reinterpret_cast<const __half*>(call.history_ks), reinterpret_cast<const __half*>(call.history_vs),
                         nullptr, nullptr, reinterpret_cast<const __nv_bfloat16*>(call.gate), static_cast<int>(call.gate_stride),
                         call.position, call.lanes, call.tables, static_cast<float*>(scratch),
                         static_cast<int>(call.pages_per_lane), static_cast<int>(call.ring_slots), static_cast<int>(call.lane_rows),
-                        1, kBlockTokens, std::clamp(std::max(slots - own, slots / 2) / (blocks * kKvHeads), 1, most), 0,
+                        1, kBlockTokens, std::clamp(target_slots / (blocks * kKvHeads), 1, most), 0,
                         call.window, call.ring, call.nodes, call.lasts, call.ancestors};
         const dim3 grid(static_cast<unsigned>(args.splits + kBlockTokens), kKvHeads, static_cast<unsigned>(blocks));
         CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), kNodeSharedBytes, stream}, nodes_kernel(call.codec), args));

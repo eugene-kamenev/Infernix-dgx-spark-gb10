@@ -117,6 +117,8 @@ struct Walk {
     bool finished = false;
     std::string content, reasoning;
     std::vector<GeneratedToolCall> calls;
+    std::vector<ToolCallDelta> steps;
+    std::size_t pieces = 0;
 };
 
 // Feeds a turn token by token, each checked against its position's mask. `strays`: tokens no mask may hold.
@@ -142,12 +144,34 @@ Walk walk(const muse::Frontend& f, muse::OutputSession& session, std::string_vie
                                          std::to_string(ids[i]) + ") of " + std::string(turn));
             }
         }();
-        for (const auto& delta : session.commit_preview()) {
+        const auto published = session.commit_preview();
+        for (const auto& delta : published) {
             (delta.channel == OutputChannel::Reasoning ? out.reasoning : out.content) += delta.text;
+        }
+        for (const auto& piece : published.tool_calls()) {
+            ++out.pieces;
+            const bool opens = piece.index == out.steps.size();
+            require(opens ? !piece.name.empty()
+                          : piece.name.empty() && piece.index + 1U == out.steps.size() && !out.steps.back().complete,
+                    "a call's steps come in order, the name first");
+            if (opens) {
+                out.steps.push_back(piece);
+            } else {
+                out.steps.back().arguments += piece.arguments;
+                out.steps.back().complete = piece.complete;
+            }
         }
         out.finished = step.finished();
     }
     out.calls = session.take_tool_calls();
+    if (session.constrained() && out.finished) {
+        require(out.steps.size() == out.calls.size(), "the stream's calls are the turn's");
+        for (std::size_t i = 0; i < out.calls.size(); ++i) {
+            require(out.steps[i].complete && out.steps[i].name == out.calls[i].name &&
+                        out.steps[i].arguments == out.calls[i].arguments_json,
+                    "a call is what its steps say");
+        }
+    }
     return out;
 }
 
@@ -185,12 +209,34 @@ void constrained_turns(const muse::Frontend& f) {
     const auto session = [&](ToolChoice choice) { return f.make_output_session(tools, {}, {}, {}, {}, choice); };
     auto one = session({.mode = ToolChoiceMode::Required});
     got      = walk(f, one, turn(call("weather", city + days)), strays);
-    require(got.legal && got.calls.size() == 1 && got.calls[0].name == "weather" &&
+    require(got.legal && got.pieces > 2 && got.calls.size() == 1 && got.calls[0].name == "weather" &&
             Json::parse(got.calls[0].arguments_json) == Json({{"city", "Z\xC3\xBCrich <b>&"}, {"days", 3}}), "required strict call");
-    auto two = session({.mode = ToolChoiceMode::Required});
-    got      = walk(f, two, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
-                                 call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n")));
+    auto two                = session({.mode = ToolChoiceMode::Required});
+    const std::string calls = turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
+                                   call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n"));
+    got                     = walk(f, two, calls);
     require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"any":[1,2]})", "parallel calls");
+    // Wherever the output's limit falls, the calls whole by then are the turn's and nothing of the open one becomes text.
+    const auto ids         = generated(f, calls);
+    std::size_t second_cut = 0;
+    for (std::size_t n = 1; n < ids.size(); ++n) {
+        auto cut        = session({.mode = ToolChoiceMode::Required});
+        const auto end  = cut.preview_model(std::span(ids).first(n), static_cast<std::uint32_t>(n), FinishReason::OutputLimit);
+        const auto sent = cut.commit_preview();
+        std::size_t opened = 0, closed = 0;
+        for (const auto& piece : sent.tool_calls()) {
+            opened += piece.name.empty() ? 0U : 1U;
+            closed += piece.complete ? 1U : 0U;
+        }
+        const auto kept = cut.take_tool_calls();
+        require(end.finish_reason == FinishReason::OutputLimit && kept.size() == closed && opened - closed <= 1, "a cut turn's calls");
+        for (const auto& delta : sent) { require(delta.channel != OutputChannel::Content, "a cut call became text: " + delta.text); }
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            require(kept[i].name == got.calls[i].name && kept[i].arguments_json == got.calls[i].arguments_json, "a call before the cut changed");
+        }
+        second_cut += closed == 1 && opened == 2 ? 1U : 0U;
+    }
+    require(second_cut > 0, "no cut fell inside the second call");
     auto single = session({.mode = ToolChoiceMode::Required, .parallel = false});
     require(!walk(f, single, turn(call("weather", city + days) + "<|eom|><|start|>assistant" + call("note", ""))).legal,
             "parallel false took two calls");

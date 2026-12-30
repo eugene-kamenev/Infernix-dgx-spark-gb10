@@ -154,6 +154,7 @@ nvfp4_a16_slice_ring_mma_kernel(Nvfp4A16Operands operands, Output output, Epilog
                                 RowPolicy row_policy, int token_offset, int count) {
     constexpr int BR = Schedule::kBlockRows, BT = Schedule::kBlockTokens, S = Schedule::kStages;
     constexpr int W  = Schedule::kKSlices;
+    constexpr int SP = Schedule::kSlicesPerStage;
     constexpr int MT = Schedule::kMmaRows, NT = Schedule::kMmaTokens;
     constexpr bool kContiguous = [] {
         if constexpr (requires { RowPolicy::kContiguous; }) {
@@ -162,33 +163,38 @@ nvfp4_a16_slice_ring_mma_kernel(Nvfp4A16Operands operands, Output output, Epilog
             return false;
         }
     }();
-    constexpr bool kVecScales  = kContiguous && (BR == 64 || BR == 128);
+    constexpr bool kVecScales  = !Schedule::kGroupMajor && kContiguous && (BR == 64 || BR == 128);
     constexpr int kScaleQBytes = BR == 128 ? 16 : 8;
-    const int k           = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
-    const int groups      = k / Schedule::kBlockK;
-    const int token_tiles = div_up(count, BT);
-    const int row_tiles   = operands.rows / BR;
-    int token_tile        = 0;
-    int row_tile          = 0;
-    if (token_tiles <= 2 || row_tiles < 8) {
-        // Token tiles of one row tile are neighbours, so its weights leave DRAM once.
-        token_tile = static_cast<int>(blockIdx.x) % token_tiles;
-        row_tile   = static_cast<int>(blockIdx.x) / token_tiles;
-    } else {
-        // Group up to 4 token tiles across 8 row tiles so large-T activation bands stay in L2.
-        constexpr int kGroupTokens = 4;
-        const int linear     = static_cast<int>(blockIdx.x);
-        const int group_span = row_tiles * kGroupTokens;
-        const int group      = linear / group_span;
-        const int first_t    = group * kGroupTokens;
-        const int active_t   = min(kGroupTokens, token_tiles - first_t);
-        const int within     = linear - group * group_span;
-        token_tile           = first_t + within % active_t;
-        row_tile             = within / active_t;
-    }
-    const int row_begin   = row_tile * (BR / (RowPolicy::kPaired ? 2 : 1));
-    const int token_begin = token_offset + token_tile * BT;
-    const int tokens      = token_offset + count;
+    const int k                = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
+    const int groups           = k / Schedule::kBlockK;
+    const int slice_groups     = W / SP;
+    const int chunks           = groups * slice_groups;
+    const auto compute_tile = [&]() {
+        const int token_tiles = div_up(count, BT);
+        const int row_tiles   = operands.rows / BR;
+        int token_tile        = 0;
+        int row_tile          = 0;
+        if (token_tiles <= 2 || row_tiles < 8) {
+            // Token tiles of one row tile are neighbours, so its weights leave DRAM once.
+            token_tile = static_cast<int>(blockIdx.x) % token_tiles;
+            row_tile   = static_cast<int>(blockIdx.x) / token_tiles;
+        } else {
+            // Group up to 4 token tiles across 8 row tiles so large-T activation bands stay in L2.
+            constexpr int kGroupTokens = 4;
+            const int linear     = static_cast<int>(blockIdx.x);
+            const int group_span = row_tiles * kGroupTokens;
+            const int group      = linear / group_span;
+            const int first_t    = group * kGroupTokens;
+            const int active_t   = min(kGroupTokens, token_tiles - first_t);
+            const int within     = linear - group * group_span;
+            token_tile           = first_t + within % active_t;
+            row_tile             = within / active_t;
+        }
+        const int row_begin   = row_tile * (BR / (RowPolicy::kPaired ? 2 : 1));
+        const int token_begin = token_offset + token_tile * BT;
+        return make_int2(row_begin, token_begin);
+    };
+    const int tokens = token_offset + count;
 
     extern __shared__ __align__(128) unsigned char nvfp4_a16_slice_ring_shared[];
     auto* full  = reinterpret_cast<std::uint64_t*>(nvfp4_a16_slice_ring_shared +
@@ -205,54 +211,100 @@ nvfp4_a16_slice_ring_mma_kernel(Nvfp4A16Operands operands, Output output, Epilog
     __syncthreads();
 
     if (threadIdx.x < Schedule::kProducerThreads) {
+        const int2 tile        = compute_tile();
+        const int row_begin    = tile.x;
+        const int token_begin  = tile.y;
         const int lane         = static_cast<int>(threadIdx.x);
         const int valid_tokens = min(BT, tokens - token_begin);
-        const int scale_tile   = row_begin / 128;
-        const int first_q      = (row_begin & 127) >> 5;
-        for (int slice = 0; slice < W; ++slice) {
-            for (int group = 0; group < groups; ++group) {
-                const int chunk = slice * groups + group;
+        if constexpr (Schedule::kGroupMajor) {
+            const std::uint64_t code_policy =
+                Schedule::kCodeCache == Cache::cg_evict_first ? l2_evict_first_policy() : 0;
+            constexpr int kActVecsPerRow  = 8 * SP;
+            constexpr int kCodeVecsPerRow = 2 * SP;
+            for (int chunk = 0; chunk < chunks; ++chunk) {
                 const int stage = chunk % S;
                 cta_mbarrier_wait(empty + stage, 1U ^ ((chunk / S) & 1U));
-                const int k0 = group * Schedule::kBlockK + slice * Schedule::kSliceK;
-                unsigned char* activation =
-                    nvfp4_a16_slice_ring_shared + stage * Schedule::kStageBytes;
-                unsigned char* codes  = activation + Schedule::kActivationStageBytes;
-                unsigned char* scales = codes + Schedule::kCodeStageBytes;
-                // BF16 token rows, 64 values in one 128-byte swizzle span each. Rows past the
-                // slice's tokens are not loaded: they feed only output columns the epilogue never
-                // stores.
-                for (int i = lane; i < valid_tokens * 8; i += Schedule::kProducerThreads) {
-                    const int r = i >> 3, c = i & 7;
-                    cp_async<16, Cache::ca>(activation + r * 128 + ((c ^ (r & 7)) << 4),
-                                            operands.x +
-                                                static_cast<std::int64_t>(token_begin + r) * k +
-                                                k0 + c * 8);
+                const int sg = chunk % slice_groups;
+                const int g  = chunk / slice_groups;
+                const int k0 = g * Schedule::kBlockK + sg * SP * Schedule::kSliceK;
+                unsigned char* stage_base = nvfp4_a16_slice_ring_shared + stage * Schedule::kStageBytes;
+                for (int i = lane; i < valid_tokens * kActVecsPerRow; i += Schedule::kProducerThreads) {
+                    const int r = i / kActVecsPerRow, v = i % kActVecsPerRow;
+                    const int ss = v >> 3, c = v & 7;
+                    unsigned char* dst = stage_base + ss * Schedule::kSubStageBytes + r * 128 +
+                                         ((c ^ (r & 7)) << 4);
+                    cp_async<16, Schedule::kActivationCache>(
+                        dst,
+                        operands.x + static_cast<std::int64_t>(token_begin + r) * k + k0 + v * 8);
                 }
-                for (int i = lane; i < BR * 2; i += Schedule::kProducerThreads) {
-                    const int r = i >> 1, h = i & 1;
+                for (int i = lane; i < BR * kCodeVecsPerRow; i += Schedule::kProducerThreads) {
+                    const int r = i / kCodeVecsPerRow, v = i % kCodeVecsPerRow;
+                    const int ss = v >> 1, h = v & 1;
                     const int parent = row_policy.weight_row(row_begin, r, operands.rows);
-                    cp_async<16, Cache::cg>(codes + r * 32 + ((h ^ ((r >> 2) & 1)) << 4),
-                                            operands.codes +
-                                                static_cast<std::int64_t>(parent) * (k / 2) +
-                                                k0 / 2 + h * 16);
+                    unsigned char* dst = stage_base + ss * Schedule::kSubStageBytes +
+                                         Schedule::kActivationStageBytes + r * 32 +
+                                         ((h ^ ((r >> 2) & 1)) << 4);
+                    cp_async_hinted<16, Schedule::kCodeCache>(
+                        dst,
+                        operands.codes + static_cast<std::int64_t>(parent) * (k / 2) + k0 / 2 + v * 16,
+                        code_policy);
                 }
-                if constexpr (kVecScales) {
-                    const std::int64_t tile_base =
-                        static_cast<std::int64_t>(scale_tile * (k / 64) + k0 / 64) * 512 +
-                        first_q * 4;
-                    for (int r = lane; r < 32; r += Schedule::kProducerThreads) {
-                        cp_async<kScaleQBytes>(scales + r * kScaleQBytes,
-                                               operands.scales + tile_base + r * 16);
-                    }
-                } else {
-                    for (int r = lane; r < BR; r += Schedule::kProducerThreads) {
-                        const int parent = row_policy.weight_row(row_begin, r, operands.rows);
-                        cp_async<4>(scales + r * 4,
-                                    operands.scales + nvfp4_scale_byte_offset(parent, k0 / 16, k));
-                    }
+                for (int i = lane; i < BR * SP; i += Schedule::kProducerThreads) {
+                    const int ss = i / BR, r = i % BR;
+                    const int parent = row_policy.weight_row(row_begin, r, operands.rows);
+                    unsigned char* dst = stage_base + ss * Schedule::kSubStageBytes +
+                                         Schedule::kActivationStageBytes + Schedule::kCodeStageBytes +
+                                         r * 4;
+                    cp_async<4>(dst, operands.scales +
+                                         nvfp4_scale_byte_offset(parent, k0 / 16 + ss * 4, k));
                 }
                 nvfp4_cp_async_arrive(full + stage);
+            }
+        } else {
+            const int scale_tile = row_begin / 128;
+            const int first_q    = (row_begin & 127) >> 5;
+            for (int slice = 0; slice < W; ++slice) {
+                for (int group = 0; group < groups; ++group) {
+                    const int chunk = slice * groups + group;
+                    const int stage = chunk % S;
+                    cta_mbarrier_wait(empty + stage, 1U ^ ((chunk / S) & 1U));
+                    const int k0 = group * Schedule::kBlockK + slice * Schedule::kSliceK;
+                    unsigned char* activation =
+                        nvfp4_a16_slice_ring_shared + stage * Schedule::kStageBytes;
+                    unsigned char* codes  = activation + Schedule::kActivationStageBytes;
+                    unsigned char* scales = codes + Schedule::kCodeStageBytes;
+                    for (int i = lane; i < valid_tokens * 8; i += Schedule::kProducerThreads) {
+                        const int r = i >> 3, c = i & 7;
+                        cp_async<16, Cache::ca>(activation + r * 128 + ((c ^ (r & 7)) << 4),
+                                                operands.x +
+                                                    static_cast<std::int64_t>(token_begin + r) * k +
+                                                    k0 + c * 8);
+                    }
+                    for (int i = lane; i < BR * 2; i += Schedule::kProducerThreads) {
+                        const int r = i >> 1, h = i & 1;
+                        const int parent = row_policy.weight_row(row_begin, r, operands.rows);
+                        cp_async<16, Cache::cg>(codes + r * 32 + ((h ^ ((r >> 2) & 1)) << 4),
+                                                operands.codes +
+                                                    static_cast<std::int64_t>(parent) * (k / 2) +
+                                                    k0 / 2 + h * 16);
+                    }
+                    if constexpr (kVecScales) {
+                        const std::int64_t tile_base =
+                            static_cast<std::int64_t>(scale_tile * (k / 64) + k0 / 64) * 512 +
+                            first_q * 4;
+                        for (int r = lane; r < 32; r += Schedule::kProducerThreads) {
+                            cp_async<kScaleQBytes>(scales + r * kScaleQBytes,
+                                                   operands.scales + tile_base + r * 16);
+                        }
+                    } else {
+                        for (int r = lane; r < BR; r += Schedule::kProducerThreads) {
+                            const int parent = row_policy.weight_row(row_begin, r, operands.rows);
+                            cp_async<4>(scales + r * 4,
+                                        operands.scales + nvfp4_scale_byte_offset(parent, k0 / 16, k));
+                        }
+                    }
+                    nvfp4_cp_async_arrive(full + stage);
+                }
             }
         }
         asm volatile("cp.async.wait_all;\n" ::: "memory");
@@ -264,75 +316,154 @@ nvfp4_a16_slice_ring_mma_kernel(Nvfp4A16Operands operands, Output output, Epilog
     const int warp_row   = warp % Schedule::kWarpsRows;
     const int warp_token = warp / Schedule::kWarpsRows;
     const int gid        = lane >> 2;
-    float kept[MT][NT][4]  = {};
-    float total[MT][NT][4] = {};
-    int chunk              = 0;
-#pragma unroll 1
-    for (int slice = 0; slice < W; ++slice) {
-        float chain[MT][NT][4] = {};
+    const auto store_result = [&](const float (&result)[MT][NT][4]) {
+        const int2 tile       = compute_tile();
+        const int row_begin   = tile.x;
+        const int token_begin = tile.y;
+        const auto destination =
+            linear_output_tile<BR / (RowPolicy::kPaired ? 2 : 1)>(output, row_begin);
+        const float alpha = operands.alpha;
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+            const int local_row = warp_row * Schedule::kWarpRows + mi * 16 + gid;
+#pragma unroll
+            for (int ni = 0; ni < NT; ++ni) {
+                const int token0 =
+                    token_begin + warp_token * Schedule::kWarpTokens + ni * 8 + 2 * (lane & 3);
+                const auto& v = result[mi][ni];
+                if constexpr (requires { RowPolicy::kThreadPaired; }) {
+                    // Rows g (gate) and g+8 (up) of each m16 tile belong to one output row.
+                    const int out_row = row_policy.output_row(row_begin, local_row);
+                    if (token0 < tokens)
+                        epilogue.apply_pair(destination, out_row, token0, v[0] * alpha,
+                                            v[2] * alpha);
+                    if (token0 + 1 < tokens)
+                        epilogue.apply_pair(destination, out_row, token0 + 1, v[1] * alpha,
+                                            v[3] * alpha);
+                } else {
+                    static_assert(!RowPolicy::kPaired,
+                                  "paired rows require a thread-paired row policy");
+                    const int row0 = row_policy.weight_row(row_begin, local_row, operands.rows);
+                    const int row1 = row_policy.weight_row(row_begin, local_row + 8, operands.rows);
+                    if (token0 < tokens) {
+                        destination.store(row0, token0, epilogue.apply(row0, token0, v[0] * alpha));
+                        destination.store(row1, token0, epilogue.apply(row1, token0, v[2] * alpha));
+                    }
+                    if (token0 + 1 < tokens) {
+                        destination.store(row0, token0 + 1,
+                                          epilogue.apply(row0, token0 + 1, v[1] * alpha));
+                        destination.store(row1, token0 + 1,
+                                          epilogue.apply(row1, token0 + 1, v[3] * alpha));
+                    }
+                }
+            }
+        }
+    };
+    int chunk = 0;
+    if constexpr (Schedule::kGroupMajor) {
+        static_assert(SP == 4 && W == 8);
+        // Linear K pass: each group streams all 8 slices back-to-back into separate per-slice
+        // chains, then reduces in-place into p0 in exact sliced_k<8> order
+        // (((p0+p1)+(p2+p3))+(p4+p5))+(p6+p7) so no extra `total` register array stays live.
+        float p0[MT][NT][4] = {};
+        float p1[MT][NT][4] = {};
+        float p2[MT][NT][4] = {};
+        float p3[MT][NT][4] = {};
+        float p4[MT][NT][4] = {};
+        float p5[MT][NT][4] = {};
+        float p6[MT][NT][4] = {};
+        float p7[MT][NT][4] = {};
 #pragma unroll 1
         for (int group = 0; group < groups; ++group) {
-            const int stage = chunk % S;
-            cta_mbarrier_wait(full + stage, (chunk / S) & 1U);
-            nvfp4_a16_slice_ring_compute_stage<Schedule, kVecScales>(
-                nvfp4_a16_slice_ring_shared + stage * Schedule::kStageBytes, warp_row, warp_token,
-                lane, chain);
-            __syncwarp();
-            if (lane == 0) cta_mbarrier_arrive(empty + stage);
-            ++chunk;
+            {
+                const int stage = chunk % S;
+                cta_mbarrier_wait(full + stage, (chunk / S) & 1U);
+                const unsigned char* stage_base =
+                    nvfp4_a16_slice_ring_shared + stage * Schedule::kStageBytes;
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(stage_base, warp_row,
+                                                                    warp_token, lane, p0);
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(
+                    stage_base + Schedule::kSubStageBytes, warp_row, warp_token, lane, p1);
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(
+                    stage_base + 2 * Schedule::kSubStageBytes, warp_row, warp_token, lane, p2);
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(
+                    stage_base + 3 * Schedule::kSubStageBytes, warp_row, warp_token, lane, p3);
+                __syncwarp();
+                if (lane == 0) cta_mbarrier_arrive(empty + stage);
+                ++chunk;
+            }
+            {
+                const int stage = chunk % S;
+                cta_mbarrier_wait(full + stage, (chunk / S) & 1U);
+                const unsigned char* stage_base =
+                    nvfp4_a16_slice_ring_shared + stage * Schedule::kStageBytes;
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(stage_base, warp_row,
+                                                                    warp_token, lane, p4);
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(
+                    stage_base + Schedule::kSubStageBytes, warp_row, warp_token, lane, p5);
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(
+                    stage_base + 2 * Schedule::kSubStageBytes, warp_row, warp_token, lane, p6);
+                nvfp4_a16_slice_ring_compute_stage<Schedule, false>(
+                    stage_base + 3 * Schedule::kSubStageBytes, warp_row, warp_token, lane, p7);
+                __syncwarp();
+                if (lane == 0) cta_mbarrier_arrive(empty + stage);
+                ++chunk;
+            }
         }
-        // The sliced tile's reduction: total = (p0 + p1), then total += (p_{2j} + p_{2j+1}).
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    if ((slice & 1) == 0) {
-                        kept[mi][ni][e] = chain[mi][ni][e];
-                    } else {
-                        const float pair = kept[mi][ni][e] + chain[mi][ni][e];
-                        total[mi][ni][e] = slice == 1 ? pair : total[mi][ni][e] + pair;
+                    const float pair01 = p0[mi][ni][e] + p1[mi][ni][e];
+                    const float pair23 = p2[mi][ni][e] + p3[mi][ni][e];
+                    const float pair45 = p4[mi][ni][e] + p5[mi][ni][e];
+                    const float pair67 = p6[mi][ni][e] + p7[mi][ni][e];
+                    p0[mi][ni][e]      = ((pair01 + pair23) + pair45) + pair67;
+                }
+            }
+        }
+        store_result(p0);
+        return;
+    } else {
+        static_assert(SP == 1);
+        float total[MT][NT][4] = {};
+        float chain[MT][NT][4] = {};
+        float kept[MT][NT][4]  = {};
+#pragma unroll 1
+        for (int slice = 0; slice < W; ++slice) {
+#pragma unroll 1
+            for (int group = 0; group < groups; ++group, ++chunk) {
+                const int stage = chunk % S;
+                cta_mbarrier_wait(full + stage, (chunk / S) & 1U);
+                nvfp4_a16_slice_ring_compute_stage<Schedule, kVecScales>(
+                    nvfp4_a16_slice_ring_shared + stage * Schedule::kStageBytes, warp_row,
+                    warp_token, lane, chain);
+                // Release only after every lane of this warp has finished its shared reads.
+                __syncwarp();
+                if (lane == 0) cta_mbarrier_arrive(empty + stage);
+            }
+            // The sliced tile's reduction: kept = p_{2j}; total = (p0 + p1), then total += (p_{2j} + p_{2j+1}).
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < NT; ++ni) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        if ((slice & 1) == 0) {
+                            kept[mi][ni][e] = chain[mi][ni][e];
+                        } else {
+                            const float pair = kept[mi][ni][e] + chain[mi][ni][e];
+                            total[mi][ni][e] = slice == 1 ? pair : total[mi][ni][e] + pair;
+                        }
+                        chain[mi][ni][e] = 0.0f;
                     }
                 }
             }
         }
-    }
-
-    const auto destination =
-        linear_output_tile<BR / (RowPolicy::kPaired ? 2 : 1)>(output, row_begin);
-    const float alpha = operands.alpha;
-#pragma unroll
-    for (int mi = 0; mi < MT; ++mi) {
-        const int local_row = warp_row * Schedule::kWarpRows + mi * 16 + gid;
-#pragma unroll
-        for (int ni = 0; ni < NT; ++ni) {
-            const int token0 = token_begin + warp_token * Schedule::kWarpTokens + ni * 8 + 2 * (lane & 3);
-            const auto& v    = total[mi][ni];
-            if constexpr (requires { RowPolicy::kThreadPaired; }) {
-                // Rows g (gate) and g+8 (up) of each m16 tile belong to one output row.
-                const int out_row = row_policy.output_row(row_begin, local_row);
-                if (token0 < tokens)
-                    epilogue.apply_pair(destination, out_row, token0, v[0] * alpha, v[2] * alpha);
-                if (token0 + 1 < tokens)
-                    epilogue.apply_pair(destination, out_row, token0 + 1, v[1] * alpha,
-                                        v[3] * alpha);
-            } else {
-                static_assert(!RowPolicy::kPaired, "paired rows require a thread-paired row policy");
-                const int row0 = row_policy.weight_row(row_begin, local_row, operands.rows);
-                const int row1 = row_policy.weight_row(row_begin, local_row + 8, operands.rows);
-                if (token0 < tokens) {
-                    destination.store(row0, token0, epilogue.apply(row0, token0, v[0] * alpha));
-                    destination.store(row1, token0, epilogue.apply(row1, token0, v[2] * alpha));
-                }
-                if (token0 + 1 < tokens) {
-                    destination.store(row0, token0 + 1,
-                                      epilogue.apply(row0, token0 + 1, v[1] * alpha));
-                    destination.store(row1, token0 + 1,
-                                      epilogue.apply(row1, token0 + 1, v[3] * alpha));
-                }
-            }
-        }
+        store_result(total);
+        return;
     }
 }
 

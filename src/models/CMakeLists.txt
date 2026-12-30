@@ -5,7 +5,7 @@ target_link_libraries(infernix_model_loading
   PUBLIC infernix_artifact infernix_text infernix_ops infernix_runtime_support
   PRIVATE infernix_media_decode)
 
-add_library(infernix_model_runtime STATIC ablate/parameters.cpp ablate/gate.cpp ablate/request_gate.cpp dflash2/backbone.cpp output_text.cpp reasoning_loop.cpp)
+add_library(infernix_model_runtime STATIC ablate/parameters.cpp ablate/gate.cpp ablate/request_gate.cpp dflash2/backbone.cpp json_argument_stream.cpp output_text.cpp reasoning_loop.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support

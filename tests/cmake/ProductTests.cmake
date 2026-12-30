@@ -74,6 +74,10 @@ infernix_add_test(infernix_request_log_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_request_log.cpp"
   LIBRARIES infernix_serve)
 
+infernix_add_test(infernix_json_argument_stream_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_json_argument_stream.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+
 infernix_add_test(infernix_metrics_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_metrics.cpp"
   LIBRARIES infernix_serve)

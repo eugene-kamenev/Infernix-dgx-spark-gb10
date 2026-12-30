@@ -410,6 +410,20 @@ void proposals() {
 }
 
 void times() {
+    // A single host stall must not strand a short request on a larger tree
+    // when the extra columns buy virtually no acceptance. Sustained costs count.
+    DraftPolicy single = policy(2, 0.25, 1);
+    const std::array<RowTokens, 1> short_chain{falling(0.5)};
+    const auto small = [&] {
+        const auto choice = single.choose(short_chain, 2, 256);
+        return !choice.plain && choice.shape == 0;
+    };
+    require(small(), "short chain started on an oversized tree");
+    single.observe(DraftPolicy::tree(0), 256, 1000);
+    require(small(), "one stall priced the narrow tree out of later rounds");
+    for (int i = 0; i < 20; ++i) { single.observe(DraftPolicy::tree(0), 256, 20); }
+    require(!small(), "repeated high costs left the narrow tree in use");
+
     DraftPolicy p       = policy(2, 0.1);
     const auto call     = DraftPolicy::tree(1);
     const double before = p.milliseconds(call, 100);
@@ -422,6 +436,21 @@ void times() {
     const DraftPolicy empty({2, 4}, 2);
     require(empty.milliseconds(DraftPolicy::tree(1), 0) > empty.milliseconds(DraftPolicy::plain(1), 0) && empty.milliseconds(DraftPolicy::proposal(1, 0), 0) > 0,
             "unmeasured times are not ordered");
+    // Observing a slower tree(1) in bucket 1 (16K context) must lift unmeasured wider trees in that
+    // bucket without inverting them or leaking into other context buckets / proposals / plain calls.
+    DraftPolicy mono = policy(2, 0.1);
+    const double b1_tree2_seed = mono.milliseconds(DraftPolicy::tree(2), 16384);
+    const double b2_tree2_seed = mono.milliseconds(DraftPolicy::tree(2), 40000);
+    mono.observe(DraftPolicy::tree(1), 16384, 20.0);
+    const double b1_tree1 = mono.milliseconds(DraftPolicy::tree(1), 16384);
+    const double b1_tree2 = mono.milliseconds(DraftPolicy::tree(2), 16384);
+    const double b1_tree3 = mono.milliseconds(DraftPolicy::tree(3), 16384);
+    require(b1_tree2 > b1_tree1 && b1_tree3 > b1_tree2 && b1_tree2 > b1_tree2_seed,
+            "unmeasured wider trees inverted below a slower measured tree in the same bucket");
+    require(mono.milliseconds(DraftPolicy::tree(2), 40000) == b2_tree2_seed &&
+                mono.milliseconds(DraftPolicy::proposal(8, 2), 16384) == 2 &&
+                mono.milliseconds(DraftPolicy::plain(8), 16384) == 10.8,
+            "bucket monotonicity leaked to another bucket or call kind");
 }
 // The host's part of a round of eight lanes, which the GPU waits for: printed, as it depends on the machine.
 void host_time() {

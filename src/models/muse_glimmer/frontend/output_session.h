@@ -53,6 +53,7 @@ public:
     [[nodiscard]] const auto& tool_calls() const noexcept { return tool_deltas_; }
     void clear() noexcept { deltas_.clear(); tool_deltas_.clear(); }
     void append(OutputChannel channel, std::string_view text);
+    void append(ToolCallDelta step);
 
 private:
     std::vector<OutputDelta> deltas_;
