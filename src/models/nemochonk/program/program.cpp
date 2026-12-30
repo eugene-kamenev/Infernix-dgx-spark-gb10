@@ -52,6 +52,7 @@ struct ImageTag {
 
 struct QuoteImpl {};
 struct ResumeStateImpl {
+    runtime::BeginSummary begin; // the Begin the request was admitted with
     std::vector<TokenId> tokens;
     std::vector<PreparedVisionImage> images;
     std::vector<ImageTag> image_tags;
@@ -1859,8 +1860,10 @@ public:
         std::vector<std::uint8_t> vision_img_encoded;
         bool vision_layout_ready = false;
         bool vision_encoded      = false;
+        // What this binding restored; `begin` is what the request's first binding reported.
         std::uint32_t reused_tokens = 0;
         PrefixReusePath reuse_path  = PrefixReusePath::Root;
+        runtime::BeginSummary begin;
         const std::uint8_t* saved_prefix_hidden = nullptr;
         std::uint32_t prefill_cursor = 0;
         bool prefill_have_carry = false;
@@ -3399,6 +3402,14 @@ public:
             }
             zero_gdp_state(lane_id.value);
         }
+        // A request paused inside its prompt keeps the Begin it was admitted with: its resume
+        // source is usually the snapshot taken at the pause, not the one admission reported.
+        lane.begin = rs != nullptr
+                         ? rs->begin
+                         : runtime::BeginSummary{
+                               .prompt_tokens        = static_cast<std::uint32_t>(lane.prompt.size()),
+                               .reused_prompt_tokens = lane.reused_tokens,
+                               .prefix_reuse_path    = lane.reuse_path};
         check_cuda(cudaMemsetAsync(counts + static_cast<std::size_t>(lane_id.value) * vocab, 0,
                                    static_cast<std::size_t>(vocab) * 4, stream),
                    "the counts zero");
@@ -3485,6 +3496,7 @@ public:
                                                ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, lane.pos))
                                                : lane.prefill_cursor;
             auto rs = std::make_unique<ResumeStateImpl>();
+            rs->begin = lane.begin;
             const std::uint32_t take_len =
                 std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(lane.history_tokens.size()));
             rs->tokens.assign(lane.history_tokens.begin(), lane.history_tokens.begin() + take_len);
@@ -3789,9 +3801,7 @@ public:
         const auto prefill_start = std::chrono::steady_clock::now();
         const auto n = static_cast<std::uint32_t>(lane.prompt.size());
         const std::uint32_t reused = lane.reused_tokens;
-        progress.summary.prompt_tokens = n;
-        progress.summary.reused_prompt_tokens = reused;
-        progress.summary.prefix_reuse_path = lane.reuse_path;
+        progress.summary = lane.begin;
         if (lane.decode_ready || lane.prefill_cursor > n) {
             throw std::logic_error("nemochonk prefill: the prompt was already prefilled");
         }
