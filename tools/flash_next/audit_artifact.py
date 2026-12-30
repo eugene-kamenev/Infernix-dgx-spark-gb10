@@ -29,14 +29,36 @@ import sys
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorObject
 
-# Dispatch shapes compiled into `src/ops/linear/nvfp4/shapes/`. Kept in sync with
-# nvfp4_shapes.h; the audit reports any artifact shape missing here.
-_NVFP4_DISPATCH = {
-    (14336, 5120), (16384, 5120), (34816, 5120), (5120, 6144), (5120, 17408),
-    (16384, 2560), (13952, 2560), (12800, 2560), (2560, 6144),
-    (2048, 2560), (6144, 2560), (512, 2560), (128, 2560), (10240, 2560),
-    (2560, 2560),
-}
+# Dispatch shapes: parsed live from the runtime dispatch table, so the audit can
+# never drift from the build again. `&kNvfp4N<out>K<in>` in
+# src/ops/linear/nvfp4/nvfp4_dispatch.cpp is the set the server can route, and
+# the shape name itself carries the dimensions. The hand-maintained literal this
+# replaces had drifted: 15 shapes known to the audit against 42 registered.
+_NVFP4_DISPATCH_CPP = (
+    Path(__file__).resolve().parents[2]
+    / "src" / "ops" / "linear" / "nvfp4" / "nvfp4_dispatch.cpp"
+)
+
+
+def _nvfp4_dispatch_shapes() -> set[tuple[int, int]] | None:
+    """(out, in) pairs registered for NVFP4 dispatch, read from the source.
+
+    None means unknown, which is not the same as empty: an empty set would flag
+    every nvfp4 shape in the artifact and re-create the false alarm this check
+    exists to prevent. A check that cannot see the build has to say so.
+    """
+    try:
+        text = _NVFP4_DISPATCH_CPP.read_text()
+    except OSError:
+        return None
+    shapes = {
+        (int(n), int(k))
+        for n, k in re.findall(r"&kNvfp4N(\d+)K(\d+)\b", text)
+    }
+    return shapes or None
+
+
+_NVFP4_DISPATCH = _nvfp4_dispatch_shapes()
 
 _BYTES_PER_WEIGHT = {
     "nvfp4": 0.5625,      # E2M1 4-bit + E4M3 per 16
@@ -190,15 +212,28 @@ def audit(artifact_path: Path, recipe: str | None, model_path: Path | None) -> d
                 if len(shape) >= 2:
                     nvfp4_shapes.add((shape[0], shape[1]))
 
-        uncovered = sorted(s for s in nvfp4_shapes if s not in _NVFP4_DISPATCH)
         report["nvfp4_shape_source"] = nvfp4_shape_source
         report["nvfp4_shapes"] = [f"{n}x{k}" for n, k in sorted(nvfp4_shapes)]
-        report["nvfp4_shapes_without_dispatch"] = [
-            f"{n}x{k}" for n, k in uncovered]
-        if uncovered:
-            report["problems"].append(
-                "NVFP4 shapes with no registered dispatch: "
-                + ", ".join(f"{n}x{k}" for n, k in uncovered))
+        # An unreadable dispatch table is an unknown, not a zero. Collapsing the
+        # two would call every nvfp4 shape in the artifact a problem -- precisely
+        # the failure mode this check used to have, and the reason it is not a
+        # `problems` entry: an artifact cannot be blamed for a missing checkout.
+        if _NVFP4_DISPATCH is None:
+            report["nvfp4_dispatch_check"] = "unavailable"
+            report["nvfp4_shapes_without_dispatch"] = []
+            report["notes"].append(
+                "NVFP4 dispatch coverage not checkable: could not read "
+                f"{_NVFP4_DISPATCH_CPP}. Run the audit from a source checkout.")
+        else:
+            report["nvfp4_dispatch_check"] = "ok"
+            uncovered = sorted(
+                s for s in nvfp4_shapes if s not in _NVFP4_DISPATCH)
+            report["nvfp4_shapes_without_dispatch"] = [
+                f"{n}x{k}" for n, k in uncovered]
+            if uncovered:
+                report["problems"].append(
+                    "NVFP4 shapes with no registered dispatch: "
+                    + ", ".join(f"{n}x{k}" for n, k in uncovered))
 
         # ---- 4. dense (non-expert) per-token traffic ------------------------
         expert_re = re.compile(r"/moe/experts$")
@@ -273,8 +308,13 @@ def main(argv=None) -> int:
           f"{report['nvfp4_shape_source']}):")
     for s in report["nvfp4_shapes"]:
         n, k = s.split("x")
-        ok = (int(n), int(k)) in _NVFP4_DISPATCH
-        print(f"  {s:<14} {'dispatch OK' if ok else '** NO DISPATCH **'}")
+        if _NVFP4_DISPATCH is None:
+            state = "dispatch unknown"
+        elif (int(n), int(k)) in _NVFP4_DISPATCH:
+            state = "dispatch OK"
+        else:
+            state = "** NO DISPATCH **"
+        print(f"  {s:<14} {state}")
 
     if "recipe" in report:
         print()
@@ -294,10 +334,13 @@ def main(argv=None) -> int:
             count = report["dense_class_counts"].get(suffix, 0)
             state = ""
             if fmts == ["nvfp4"]:
-                bad = [s for s in report["dense_class_shapes"].get(suffix, [])
-                       if tuple(int(x) for x in s.split("x"))
-                       not in _NVFP4_DISPATCH]
-                state = "** NO DISPATCH **" if bad else "dispatch OK"
+                if _NVFP4_DISPATCH is None:
+                    state = "dispatch unknown"
+                else:
+                    bad = [s for s in report["dense_class_shapes"].get(suffix, [])
+                           if tuple(int(x) for x in s.split("x"))
+                           not in _NVFP4_DISPATCH]
+                    state = "** NO DISPATCH **" if bad else "dispatch OK"
             print(f"  {suffix:<34} {', '.join(fmts):<12} {shapes:<12} "
                   f"x{count:<4} {state}")
 
