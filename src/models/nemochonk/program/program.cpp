@@ -53,7 +53,8 @@ struct ImageTag {
 struct QuoteImpl {};
 struct ResumeStateImpl {
     runtime::BeginSummary begin; // the Begin the request was admitted with
-    std::vector<TokenId> tokens;
+    std::vector<TokenId> tokens;  // the prefix through the paused frontier: what a resume restores or replays
+    std::vector<TokenId> history; // the whole ledger: also the unread prompt or the last accepted token
     std::vector<PreparedVisionImage> images;
     std::vector<ImageTag> image_tags;
     std::uint32_t prompt_len              = 0;
@@ -3361,7 +3362,7 @@ public:
         lane.epoch = next_epoch;
         lane.prompt = b.tokens;
         lane.listings = b.listings;
-        lane.history_tokens = rs != nullptr ? rs->tokens : b.tokens;
+        lane.history_tokens = rs != nullptr ? rs->history : b.tokens;
         lane.images = rs != nullptr ? rs->images : b.images;
         lane.image_tags = rs != nullptr ? rs->image_tags : b.image_tags;
         lane.tap_frontiers = b.tap_frontiers;
@@ -3462,10 +3463,9 @@ public:
                 }
             }
             if (rs->was_decode_ready) {
-                // `rs->tokens` holds the KV-consumed prefix `[0 .. frontier)`; re-attach the
-                // pending decode-input token `rs->last` so history_tokens, token counts, DRY,
-                // and n-gram reasoning-span scanning match the pre-pause state.
-                if (rs->last >= 0) { lane.history_tokens.push_back(rs->last); }
+                // `rs->history` already holds the whole token ledger `[0 .. frontier)` plus the
+                // pending decode-input token `rs->last`; rebuild the sampling counts and n-gram
+                // state over the committed generated tokens without duplicating `rs->last`.
                 for (std::uint32_t k = rs->prompt_len; k < lane.history_tokens.size(); ++k) {
                     increment_counts(lane_id.value, lane.history_tokens[k]);
                 }
@@ -3492,10 +3492,14 @@ public:
             p.kind         = ContextOperationKind::Pause;
             pausing        = false;
             Lane& lane     = lanes[pausing_lane];
-            const std::uint32_t frontier = lane.decode_ready
-                                               ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, lane.pos))
-                                               : lane.prefill_cursor;
+            // A lane paused inside its replay still owes the frontier and phase of its first pause.
+            const bool was_decode_ready = lane.replaying ? lane.resume_was_decode_ready : lane.decode_ready;
+            const std::uint32_t frontier =
+                lane.replaying      ? lane.replay_target
+                : lane.decode_ready ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, lane.pos))
+                                    : lane.prefill_cursor;
             auto rs = std::make_unique<ResumeStateImpl>();
+            rs->history = lane.history_tokens;
             rs->begin = lane.begin;
             const std::uint32_t take_len =
                 std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(lane.history_tokens.size()));
@@ -3505,7 +3509,7 @@ public:
             rs->prompt_len                    = static_cast<std::uint32_t>(lane.prompt.size());
             rs->generated                     = lane.generated;
             rs->last                          = lane.last;
-            rs->was_decode_ready              = lane.decode_ready;
+            rs->was_decode_ready              = was_decode_ready;
             rs->prefill_ns                    = lane.prefill_ns;
             rs->decode_ns                     = lane.decode_ns;
             rs->speculative_rounds            = lane.speculative_rounds;
@@ -3517,8 +3521,10 @@ public:
             rs->ngram_accepted                = lane.ngram_accepted;
             rs->speculative_accepted_at       = lane.speculative_accepted_at;
             rs->speculative_full_rounds_by_length = lane.speculative_full_rounds_by_length;
+            // The state of an unfinished replay is short of the frontier: it is not a snapshot of it.
             const std::uint8_t* h_ptr =
-                lane.decode_ready
+                lane.replaying ? nullptr
+                : lane.decode_ready
                     ? (last_hiddens != nullptr ? last_hiddens + static_cast<std::size_t>(pausing_lane) * H * 2 : nullptr)
                     : (lane.prefill_have_carry && d_prefill_carry != nullptr
                            ? d_prefill_carry + static_cast<std::size_t>(pausing_lane) * H * 2
