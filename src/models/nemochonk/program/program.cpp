@@ -50,6 +50,118 @@ struct ImageTag {
     friend bool operator==(const ImageTag&, const ImageTag&) noexcept = default;
 };
 
+struct NgramAdaptiveState {
+    std::uint32_t current_k          = 15U;
+    std::uint32_t low_accept_streak  = 0U;
+    std::uint32_t rounds_since_ngram = 0U;
+
+    void reset(std::uint32_t max_k) noexcept {
+        current_k          = std::min<std::uint32_t>(max_k, 15U);
+        low_accept_streak  = 0U;
+        rounds_since_ngram = 0U;
+    }
+    void on_section_boundary(std::uint32_t max_k) noexcept {
+        current_k          = std::min<std::uint32_t>(max_k, 15U);
+        low_accept_streak  = 0U;
+        rounds_since_ngram = 0U;
+    }
+    void on_non_ngram_round(std::uint32_t max_k) noexcept {
+        ++rounds_since_ngram;
+        if (rounds_since_ngram >= 4U) {
+            current_k = std::min<std::uint32_t>(current_k, std::min<std::uint32_t>(max_k, 15U));
+        }
+        if (rounds_since_ngram >= 256U && (rounds_since_ngram % 256U) == 0U &&
+            low_accept_streak > 0U) {
+            --low_accept_streak;
+        }
+    }
+    [[nodiscard]] std::uint32_t effective_min_match(std::uint32_t base_min) const noexcept {
+        if (low_accept_streak < 2U) { return base_min; }
+        return std::min<std::uint32_t>(64U, base_min + 8U * (low_accept_streak - 1U));
+    }
+    [[nodiscard]] std::uint32_t round_k_limit(std::uint32_t max_k,
+                                              std::uint32_t matched) const noexcept {
+        std::uint32_t lim = std::min(max_k, current_k);
+        if (low_accept_streak == 0U && matched >= 32U) {
+            lim = std::min(max_k, std::max<std::uint32_t>(lim, 31U));
+        }
+        return std::max<std::uint32_t>(1U, lim);
+    }
+    void observe(std::uint32_t drafted, std::uint32_t accepted_drafts,
+                 std::uint32_t neural_drafts, std::uint32_t max_k) noexcept {
+        rounds_since_ngram = 0U;
+        if (accepted_drafts <= neural_drafts) {
+            low_accept_streak = std::min<std::uint32_t>(low_accept_streak + 1U, 6U);
+            current_k         = std::min<std::uint32_t>(max_k, 15U);
+            return;
+        }
+        low_accept_streak = 0U;
+        const bool high_accept =
+            (drafted > 0U) &&
+            (accepted_drafts + 1U >= drafted || accepted_drafts * 4U >= drafted * 3U);
+        if (high_accept) {
+            if (current_k < 15U) {
+                current_k = std::min<std::uint32_t>(max_k, 15U);
+            } else if (current_k < 31U) {
+                current_k = std::min<std::uint32_t>(max_k, 31U);
+            } else {
+                current_k = std::min<std::uint32_t>(max_k, 63U);
+            }
+        } else {
+            current_k = std::min<std::uint32_t>(
+                max_k, std::max<std::uint32_t>(15U, std::min(current_k, 31U)));
+        }
+    }
+};
+
+struct MtpCondAccept {
+    static constexpr double kDecay = 0.90;
+    static constexpr double kPrior = 0.65;
+    static constexpr double kPriorWeight = 2.0;
+    static constexpr double kShrink = 3.0;
+    static constexpr std::size_t kMaxPos = 15;
+    std::array<double, kMaxPos> tested{};
+    std::array<double, kMaxPos> accepted{};
+    std::uint32_t current_k = 0;
+    std::uint32_t rounds    = 0;
+
+    void observe(std::uint32_t k, std::uint32_t acc) noexcept {
+        for (std::size_t i = 0; i < kMaxPos; ++i) {
+            tested[i] *= kDecay;
+            accepted[i] *= kDecay;
+        }
+        const std::uint32_t lim = std::min<std::uint32_t>(k, static_cast<std::uint32_t>(kMaxPos));
+        for (std::uint32_t i = 0; i < lim; ++i) {
+            tested[i] += 1.0;
+            if (i < acc) {
+                accepted[i] += 1.0;
+            } else {
+                break;
+            }
+        }
+        ++rounds;
+    }
+    [[nodiscard]] double pooled() const noexcept {
+        double t = kPriorWeight, a = kPriorWeight * kPrior;
+        for (std::size_t i = 0; i < kMaxPos; ++i) {
+            t += tested[i];
+            a += accepted[i];
+        }
+        return a / t;
+    }
+    [[nodiscard]] double expected_tokens(std::uint32_t k) const noexcept {
+        const double pool = pooled();
+        double total = 1.0, prefix = 1.0;
+        const std::uint32_t lim = std::min<std::uint32_t>(k, static_cast<std::uint32_t>(kMaxPos));
+        for (std::uint32_t i = 0; i < lim; ++i) {
+            const double p = (accepted[i] + kShrink * pool) / (tested[i] + kShrink);
+            prefix *= p;
+            total += prefix;
+        }
+        return total;
+    }
+};
+
 struct QuoteImpl {};
 struct ResumeStateImpl {
     runtime::BeginSummary begin; // the Begin the request was admitted with
@@ -67,11 +179,19 @@ struct ResumeStateImpl {
     std::uint64_t speculative_drafted     = 0;
     std::uint64_t speculative_accepted    = 0;
     std::uint64_t speculative_fallbacks   = 0;
+    std::uint64_t tree_rounds             = 0;
+    std::uint64_t tree_side_rounds        = 0;
+    std::uint64_t tree_side_accepted_tokens = 0;
     std::uint64_t ngram_rounds            = 0;
     std::uint64_t ngram_drafted           = 0;
     std::uint64_t ngram_accepted          = 0;
     std::array<std::uint64_t, 15> speculative_accepted_at{};
     std::array<std::uint64_t, 15> speculative_full_rounds_by_length{};
+    NgramAdaptiveState ngram_adaptive;
+    MtpCondAccept mtp_accept;
+    runtime::speculative::DraftCalibration dflash_cal;
+    bool dflash_cal_inited           = false;
+    std::uint32_t dflash_auto_rounds = 0;
 };
 
 struct BasePlanImpl {
@@ -587,14 +707,22 @@ public:
             check_cuda(cudaEventCreateWithFlags(&prefill_ids_upload_done[i], cudaEventDisableTiming),
                        "the prefill ids upload event create");
         }
+        if (options.context_cache_enabled || mtp_draft_tokens > 0 || ngram_draft_tokens > 0 ||
+            dflash2_draft_tokens > 0) {
+            const std::size_t last_hidden_bytes =
+                static_cast<std::size_t>(concurrency) * H * 2U;
+            check_cuda(cudaMalloc(&last_hiddens, last_hidden_bytes),
+                       "the last_hidden allocation");
+            check_cuda(cudaMemsetAsync(last_hiddens, 0, last_hidden_bytes, stream),
+                       "the last_hidden zero");
+            plan.io += last_hidden_bytes;
+        }
         if (mtp_draft_tokens > 0 || ngram_draft_tokens > 0 || dflash2_draft_tokens > 0) {
             gdp_replay_records.resize(concurrency);
             init_gdp_replay_records();
             if (ngram_draft_tokens > 15U) {
                 plan.state += gdp_replay_record_bytes(text, 64);
             }
-            check_cuda(cudaMalloc(&last_hiddens, static_cast<std::size_t>(concurrency) * H * 2),
-                       "the last_hidden allocation");
             check_cuda(cudaMalloc(&mtp_hiddens, static_cast<std::size_t>(concurrency) * H * 2),
                        "the mtp_hidden allocation");
             check_cuda(cudaMalloc(&d_argmax_out, static_cast<std::size_t>(concurrency) * 16 * sizeof(TokenId)),
@@ -1151,7 +1279,7 @@ public:
         return h;
     }
 
-    std::size_t gdp_snapshot_bytes() const {
+    std::size_t gdp_snapshot_bytes() const noexcept {
         std::size_t bytes = 0;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
             if (text.layer_types[l] != MixerKind::Gdp) continue;
@@ -1161,7 +1289,7 @@ public:
         return bytes;
     }
 
-    std::size_t kv_range_bytes(std::uint32_t start_col, std::uint32_t count) const {
+    std::size_t kv_range_bytes(std::uint32_t start_col, std::uint32_t count) const noexcept {
         if (count == 0) return 0;
         const std::size_t kd     = text.attention.head_dim;
         const std::size_t id     = text.indexer.head_dim;
@@ -1197,7 +1325,7 @@ public:
         return dsa_layers * per_layer + mtp_bytes + dflash_bytes;
     }
 
-    std::size_t dflash_sliding_snapshot_bytes(std::uint32_t total_len) const {
+    std::size_t dflash_sliding_snapshot_bytes(std::uint32_t total_len) const noexcept {
         if (total_len == 0U || dflash2_draft_tokens == 0U || !config.dflash2.has_value() ||
             dflash_kv_views.empty()) {
             return 0U;
@@ -1602,6 +1730,10 @@ public:
                 return;
             }
         }
+        if (!is_endpoint && !options.fast_paths.free_cache_resume &&
+            (len % kPrefixBlockToks) != 0U) {
+            return;
+        }
 
         // Compute block hashes and pin any already-cached blocks before checking budget / evicting.
         const std::uint32_t num_blocks = len / kPrefixBlockToks;
@@ -1614,6 +1746,7 @@ public:
         };
         std::vector<BlockPlan> block_plans(num_blocks);
         std::vector<std::uint32_t> pinned_hits;
+        std::size_t hit_block_bytes = 0U;
         std::size_t new_block_bytes = 0U;
         std::uint64_t rolling_hash  = 0xCBF29CE484222325ULL;
         for (std::uint32_t b = 0; b < num_blocks; ++b) {
@@ -1627,6 +1760,7 @@ public:
             if (hit != UINT32_MAX) {
                 kv_blocks[hit].ref_count += 1U;
                 pinned_hits.push_back(hit);
+                hit_block_bytes += block_plans[b].bytes;
             } else {
                 new_block_bytes += block_plans[b].bytes;
             }
@@ -1645,7 +1779,9 @@ public:
         const std::size_t sb = dflash_sliding_snapshot_bytes(len);
         const std::size_t hb = static_cast<std::size_t>(H) * 2U;
         const std::size_t snap_bytes = new_block_bytes + gb + tb + sb + hb;
-        if (snap_bytes > prefix_cache_budget_bytes_) {
+        // Pinned hit blocks remain resident during ensure_prefix_budget_for(); reject before
+        // evicting any live snapshot if the total resident footprint cannot fit in budget.
+        if (hit_block_bytes + snap_bytes > prefix_cache_budget_bytes_) {
             unpin_hits();
             return;
         }
@@ -1675,19 +1811,23 @@ public:
             }
         }
 
-        if (!ensure_prefix_budget_for(snap_bytes, target_idx)) {
-            unpin_hits();
-            return;
-        }
-
         PrefixSnapshot& target = prefix_cache[target_idx];
         if (!target.tokens.empty() || target.gdp_buf != nullptr || target.tail_kv_buf != nullptr ||
             target.dflash_sliding_buf != nullptr || target.last_hidden_buf != nullptr) {
+            const bool evicted_live = !target.tokens.empty();
             if (prefix_mem_pool_ == nullptr) { sync_stream_noexcept(/*resume_submit_after=*/true); }
             release_snapshot_blocks(target);
             free_snapshot_buffers(target);
             target.tokens.clear();
             target.image_tags.clear();
+            target.is_endpoint = false;
+            target.lru_tick    = 0;
+            if (evicted_live) { ++prefix_cache_epoch_; }
+        }
+
+        if (!ensure_prefix_budget_for(snap_bytes, target_idx)) {
+            unpin_hits();
+            return;
         }
 
         std::vector<std::uint32_t> new_blocks;
@@ -1899,119 +2039,9 @@ public:
         bool ngram_ingested = false;
         bool in_thinking    = false;
         std::size_t think_start_index = 0;
-        struct NgramAdaptiveState {
-            std::uint32_t current_k          = 15U;
-            std::uint32_t low_accept_streak  = 0U;
-            std::uint32_t rounds_since_ngram = 0U;
-
-            void reset(std::uint32_t max_k) noexcept {
-                current_k          = std::min<std::uint32_t>(max_k, 15U);
-                low_accept_streak  = 0U;
-                rounds_since_ngram = 0U;
-            }
-            void on_section_boundary(std::uint32_t max_k) noexcept {
-                current_k          = std::min<std::uint32_t>(max_k, 15U);
-                low_accept_streak  = 0U;
-                rounds_since_ngram = 0U;
-            }
-            void on_non_ngram_round(std::uint32_t max_k) noexcept {
-                ++rounds_since_ngram;
-                if (rounds_since_ngram >= 4U) {
-                    current_k = std::min<std::uint32_t>(current_k, std::min<std::uint32_t>(max_k, 15U));
-                }
-                if (rounds_since_ngram >= 256U && (rounds_since_ngram % 256U) == 0U &&
-                    low_accept_streak > 0U) {
-                    --low_accept_streak;
-                }
-            }
-            [[nodiscard]] std::uint32_t effective_min_match(std::uint32_t base_min) const noexcept {
-                if (low_accept_streak < 2U) { return base_min; }
-                return std::min<std::uint32_t>(64U, base_min + 8U * (low_accept_streak - 1U));
-            }
-            [[nodiscard]] std::uint32_t round_k_limit(std::uint32_t max_k,
-                                                      std::uint32_t matched) const noexcept {
-                std::uint32_t lim = std::min(max_k, current_k);
-                if (low_accept_streak == 0U && matched >= 32U) {
-                    lim = std::min(max_k, std::max<std::uint32_t>(lim, 31U));
-                }
-                return std::max<std::uint32_t>(1U, lim);
-            }
-            void observe(std::uint32_t drafted, std::uint32_t accepted_drafts,
-                         std::uint32_t neural_drafts, std::uint32_t max_k) noexcept {
-                rounds_since_ngram = 0U;
-                if (accepted_drafts <= neural_drafts) {
-                    low_accept_streak = std::min<std::uint32_t>(low_accept_streak + 1U, 6U);
-                    current_k         = std::min<std::uint32_t>(max_k, 15U);
-                    return;
-                }
-                low_accept_streak = 0U;
-                const bool high_accept =
-                    (drafted > 0U) &&
-                    (accepted_drafts + 1U >= drafted || accepted_drafts * 4U >= drafted * 3U);
-                if (high_accept) {
-                    if (current_k < 15U) {
-                        current_k = std::min<std::uint32_t>(max_k, 15U);
-                    } else if (current_k < 31U) {
-                        current_k = std::min<std::uint32_t>(max_k, 31U);
-                    } else {
-                        current_k = std::min<std::uint32_t>(max_k, 63U);
-                    }
-                } else {
-                    current_k = std::min<std::uint32_t>(
-                        max_k, std::max<std::uint32_t>(15U, std::min(current_k, 31U)));
-                }
-            }
-        };
         NgramAdaptiveState ngram_adaptive;
         std::array<std::uint64_t, 15> speculative_accepted_at{};
         std::array<std::uint64_t, 15> speculative_full_rounds_by_length{};
-        struct MtpCondAccept {
-            static constexpr double kDecay = 0.90;
-            static constexpr double kPrior = 0.65;
-            static constexpr double kPriorWeight = 2.0;
-            static constexpr double kShrink = 3.0;
-            static constexpr std::size_t kMaxPos = 15;
-            std::array<double, kMaxPos> tested{};
-            std::array<double, kMaxPos> accepted{};
-            std::uint32_t current_k = 0;
-            std::uint32_t rounds    = 0;
-
-            void observe(std::uint32_t k, std::uint32_t acc) noexcept {
-                for (std::size_t i = 0; i < kMaxPos; ++i) {
-                    tested[i] *= kDecay;
-                    accepted[i] *= kDecay;
-                }
-                const std::uint32_t lim = std::min<std::uint32_t>(k, static_cast<std::uint32_t>(kMaxPos));
-                for (std::uint32_t i = 0; i < lim; ++i) {
-                    tested[i] += 1.0;
-                    if (i < acc) {
-                        accepted[i] += 1.0;
-                    } else {
-                        break;
-                    }
-                }
-                ++rounds;
-            }
-            [[nodiscard]] double pooled() const noexcept {
-                double t = kPriorWeight, a = kPriorWeight * kPrior;
-                for (std::size_t i = 0; i < kMaxPos; ++i) {
-                    t += tested[i];
-                    a += accepted[i];
-                }
-                return a / t;
-            }
-            [[nodiscard]] double expected_tokens(std::uint32_t k) const noexcept {
-                const double pool = pooled();
-                double total = 1.0, prefix = 1.0;
-                const std::uint32_t lim = std::min<std::uint32_t>(k, static_cast<std::uint32_t>(kMaxPos));
-                for (std::uint32_t i = 0; i < lim; ++i) {
-                    const double p = (accepted[i] + kShrink * pool) / (tested[i] + kShrink);
-                    prefix *= p;
-                    total += prefix;
-                }
-                return total;
-            }
-        };
         MtpCondAccept mtp_accept;
         // Sampled MTP draft-confidence lookup calibrated for GB10 stochastic rejection sampling:
         // maps per-step top-1 draft log-probability to expected stochastic acceptance so a single
@@ -3327,6 +3357,32 @@ public:
         }
         const BasePlanImpl& b     = *base.impl_;
         const ResumeStateImpl* rs = ContractAccess::resume(resume);
+        const std::vector<TokenId>& lookup_tokens = rs != nullptr ? rs->history : b.tokens;
+        const std::vector<ImageTag>& lookup_tags  = rs != nullptr ? rs->image_tags : b.image_tags;
+        PrefixSnapshot* matched_snapshot          = nullptr;
+        if (source.reused_tokens > 0U) {
+            if (!tags_cut_mid_image(lookup_tags, source.reused_tokens)) {
+                for (auto& s : prefix_cache) {
+                    if (s.tokens.size() == source.reused_tokens &&
+                        s.tokens.size() <= lookup_tokens.size() &&
+                        std::equal(s.tokens.begin(), s.tokens.end(), lookup_tokens.begin()) &&
+                        tags_match_prefix(s.image_tags, lookup_tags, source.reused_tokens)) {
+                        matched_snapshot = &s;
+                        break;
+                    }
+                }
+            }
+            if (matched_snapshot == nullptr) {
+                // The requested prefix snapshot disappeared between sources() and start_binding();
+                // refuse immediately with source_valid=false before reserving VMM chunks or
+                // mutating the lane so EngineCore falls back to Root without preempting a peer.
+                BindingReservation out;
+                out.reserved          = false;
+                out.source_valid      = false;
+                out.capacity_possible = true;
+                return out;
+            }
+        }
         // Defensive sweep: ensure an unbound lane holds no leaked VMM chunks.
         release_lane_kv(lane_id.value);
         const std::uint32_t first_chunk =
@@ -3377,15 +3433,17 @@ public:
         lane.reused_tokens = source.reused_tokens;
         lane.reuse_path    = source.reuse_path;
         bool restored = false;
-        if (source.reused_tokens > 0 && !tags_cut_mid_image(lane.image_tags, source.reused_tokens)) {
-            for (auto& s : prefix_cache) {
-                if (s.tokens.size() == source.reused_tokens &&
-                    s.tokens.size() <= lane.history_tokens.size() &&
-                    std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin()) &&
-                    tags_match_prefix(s.image_tags, lane.image_tags, source.reused_tokens)) {
-                    restored = restore_prefix_snapshot(lane_id.value, s);
-                    break;
-                }
+        if (matched_snapshot != nullptr) {
+            restored = restore_prefix_snapshot(lane_id.value, *matched_snapshot);
+            if (!restored) {
+                release_lane_kv(lane_id.value);
+                lane.bound = false;
+                BindingReservation out;
+                out.reserved               = false;
+                out.source_valid           = true;
+                out.capacity_possible      = true;
+                out.shortage.main_kv_pages = 1U;
+                return out;
             }
         }
         if (!restored) {
@@ -3424,11 +3482,18 @@ public:
             lane.speculative_drafted          = rs->speculative_drafted;
             lane.speculative_accepted         = rs->speculative_accepted;
             lane.speculative_fallbacks        = rs->speculative_fallbacks;
+            lane.tree_rounds                  = rs->tree_rounds;
+            lane.tree_side_rounds             = rs->tree_side_rounds;
+            lane.tree_side_accepted_tokens    = rs->tree_side_accepted_tokens;
             lane.ngram_rounds                 = rs->ngram_rounds;
             lane.ngram_drafted                = rs->ngram_drafted;
             lane.ngram_accepted               = rs->ngram_accepted;
             lane.speculative_accepted_at      = rs->speculative_accepted_at;
             lane.speculative_full_rounds_by_length = rs->speculative_full_rounds_by_length;
+            lane.mtp_accept                   = rs->mtp_accept;
+            lane.dflash_cal                   = rs->dflash_cal;
+            lane.dflash_cal_inited            = rs->dflash_cal_inited;
+            lane.dflash_auto_rounds           = rs->dflash_auto_rounds;
             lane.resume_was_decode_ready      = rs->was_decode_ready;
             lane.pos                          = static_cast<std::int32_t>(lane.reused_tokens);
             if (lane.reused_tokens < frontier) {
@@ -3473,6 +3538,8 @@ public:
                     init_lane_ngram(lane, lane.history_tokens, rs->prompt_len);
                 }
             }
+            // Restore after init_lane_ngram(), which resets ngram_adaptive to cold defaults.
+            lane.ngram_adaptive = rs->ngram_adaptive;
         } else {
             lane.pos            = static_cast<std::int32_t>(lane.reused_tokens);
             lane.prefill_cursor = lane.reused_tokens;
@@ -3484,6 +3551,28 @@ public:
         BindingReservation out;
         out.reserved = true;
         return out;
+    }
+
+    const std::uint8_t* pause_snapshot_hidden_ptr(std::uint32_t lane_idx) const noexcept {
+        const Lane& lane = lanes[lane_idx];
+        // The state of an unfinished replay is short of the frontier: it is not a snapshot of it.
+        if (lane.replaying) { return nullptr; }
+        if (lane.decode_ready) {
+            if (last_hiddens == nullptr || lane.pos <= 0 || lane.pos != states[lane_idx].position) {
+                return nullptr;
+            }
+            return last_hiddens + static_cast<std::size_t>(lane_idx) * H * 2;
+        }
+        const std::uint32_t st_pos =
+            static_cast<std::uint32_t>(std::max<std::int32_t>(0, states[lane_idx].position));
+        if (lane.prefill_cursor == 0U || lane.prefill_cursor != st_pos) { return nullptr; }
+        if (lane.prefill_have_carry && d_prefill_carry != nullptr) {
+            return d_prefill_carry + static_cast<std::size_t>(lane_idx) * H * 2;
+        }
+        if (lane.prefill_cursor == lane.reused_tokens && lane.saved_prefix_hidden != nullptr) {
+            return lane.saved_prefix_hidden;
+        }
+        return nullptr;
     }
 
     ContextProgress poll_context() {
@@ -3516,23 +3605,21 @@ public:
             rs->speculative_drafted           = lane.speculative_drafted;
             rs->speculative_accepted          = lane.speculative_accepted;
             rs->speculative_fallbacks         = lane.speculative_fallbacks;
+            rs->tree_rounds                   = lane.tree_rounds;
+            rs->tree_side_rounds              = lane.tree_side_rounds;
+            rs->tree_side_accepted_tokens     = lane.tree_side_accepted_tokens;
             rs->ngram_rounds                  = lane.ngram_rounds;
             rs->ngram_drafted                 = lane.ngram_drafted;
             rs->ngram_accepted                = lane.ngram_accepted;
             rs->speculative_accepted_at       = lane.speculative_accepted_at;
             rs->speculative_full_rounds_by_length = lane.speculative_full_rounds_by_length;
-            // The state of an unfinished replay is short of the frontier: it is not a snapshot of it.
-            const std::uint8_t* h_ptr =
-                lane.replaying ? nullptr
-                : lane.decode_ready
-                    ? (last_hiddens != nullptr ? last_hiddens + static_cast<std::size_t>(pausing_lane) * H * 2 : nullptr)
-                    : (lane.prefill_have_carry && d_prefill_carry != nullptr
-                           ? d_prefill_carry + static_cast<std::size_t>(pausing_lane) * H * 2
-                           : nullptr);
-            if (lane.options && lane.options->allow_prefix_reuse && !rs->tokens.empty() &&
-                h_ptr != nullptr && rs->tokens.size() <= max_cached_tokens) {
-                save_prefix_snapshot(pausing_lane, rs->tokens, h_ptr, false);
-            }
+            rs->ngram_adaptive                = lane.ngram_adaptive;
+            rs->mtp_accept                    = lane.mtp_accept;
+            rs->dflash_cal                    = lane.dflash_cal;
+            rs->dflash_cal_inited             = lane.dflash_cal_inited;
+            rs->dflash_auto_rounds            = lane.dflash_auto_rounds;
+            const std::uint8_t* h_ptr = pause_snapshot_hidden_ptr(pausing_lane);
+            save_prefix_snapshot(pausing_lane, rs->tokens, h_ptr, false);
             free_lane_vision(lane);
             release_lane_ngram(lane);
             release_lane_kv(pausing_lane);
@@ -3816,9 +3903,15 @@ public:
         }
         const std::uint32_t idx = lane_index_of(lane);
         if (lane.prefill_cursor == n) {
-            // Exact-length prefix cache hit: KV, GDP state, and last-token hidden state are
-            // already restored; sample the first output token directly without recomputing prompt.
-            if (lane.saved_prefix_hidden == nullptr) {
+            // Exact-length prefix cache hit (or replay reaching the full prompt frontier):
+            // KV, GDP state, and last-token hidden state are already populated; sample token 0.
+            const std::uint8_t* last_col =
+                lane.saved_prefix_hidden != nullptr
+                    ? lane.saved_prefix_hidden
+                    : (lane.prefill_have_carry && d_prefill_carry != nullptr
+                           ? d_prefill_carry + static_cast<std::size_t>(idx) * H * 2
+                           : nullptr);
+            if (last_col == nullptr) {
                 throw std::logic_error("nemochonk prefill: exact-length reuse lacks saved hidden");
             }
             auto& st = state_for(idx);
@@ -3827,7 +3920,6 @@ public:
             progress.processed_prompt_tokens = 0U;
             free_lane_vision(lane);
             st.mtp_position = st.position > 0 ? st.position - 1 : 0;
-            const std::uint8_t* last_col = lane.saved_prefix_hidden;
             if (last_hiddens != nullptr) {
                 check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
                                            last_col, static_cast<std::size_t>(H) * 2,
@@ -3979,15 +4071,17 @@ public:
                                                   options.fast_paths,
                                                   next_ov ? &(*next_ov) : nullptr);
                 }
-                if (!is_final) {
-                    check_cuda(cudaMemcpyAsync(carry_h.data,
-                                               static_cast<const std::uint8_t*>(hidden_part.data) +
-                                                   static_cast<std::size_t>(count - 1) * H * 2,
-                                               static_cast<std::size_t>(H) * 2,
-                                               cudaMemcpyDeviceToDevice, stream),
-                               "the MTP carry hidden copy");
-                    lane.prefill_have_carry = true;
-                }
+            }
+            if (!is_final && d_prefill_carry != nullptr &&
+                ((mtp_draft_tokens > 0 && params.mtp.has_value()) ||
+                 (options.context_cache_enabled && options.fast_paths.preemption))) {
+                check_cuda(cudaMemcpyAsync(carry_h.data,
+                                           static_cast<const std::uint8_t*>(hidden_part.data) +
+                                               static_cast<std::size_t>(count - 1) * H * 2,
+                                           static_cast<std::size_t>(H) * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "the prefill carry hidden copy");
+                lane.prefill_have_carry = true;
             }
             const std::uint32_t next_pos = begin + count;
             lane.prefill_cursor = next_pos;
@@ -7908,6 +8002,11 @@ public:
         return true;
     }
     void hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>) {}
+    std::size_t estimate_snapshot_bytes(std::uint32_t len) const noexcept {
+        return kv_range_bytes(0U, len) + gdp_snapshot_bytes() +
+               dflash_sliding_snapshot_bytes(len) + static_cast<std::size_t>(H) * 2U;
+    }
+
     std::uint32_t pause_replay_tokens(SequenceHandle sequence) const noexcept {
         const std::uint32_t ln = ContractAccess::lane(sequence);
         if (ContractAccess::owner(sequence) != this || ln >= lanes.size() || !lanes[ln].bound ||
@@ -7916,21 +8015,39 @@ public:
         }
         const Lane& lane = lanes[ln];
         const std::uint32_t frontier =
-            lane.decode_ready ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, lane.pos))
-                              : lane.prefill_cursor;
-        if (options.context_cache_enabled && options.fast_paths.preemption &&
-            frontier <= max_cached_tokens) {
-            return 0;
+            lane.replaying      ? lane.replay_target
+            : lane.decode_ready ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, lane.pos))
+                                : lane.prefill_cursor;
+        if (frontier == 0U) { return 0U; }
+        if (!options.context_cache_enabled || !lane.options || !lane.options->allow_prefix_reuse) {
+            return frontier;
         }
         std::uint32_t best = 0;
         for (const auto& s : prefix_cache) {
             const std::uint32_t slen = static_cast<std::uint32_t>(s.tokens.size());
-            if (slen > best && slen <= frontier && slen <= lane.history_tokens.size() &&
-                std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin())) {
+            if (slen == 0U || slen <= best || slen > frontier || slen > lane.history_tokens.size()) {
+                continue;
+            }
+            if (!options.fast_paths.free_cache_resume && (slen % kPrefixBlockToks) != 0U &&
+                !s.is_endpoint) {
+                continue;
+            }
+            if (tags_cut_mid_image(lane.image_tags, slen)) { continue; }
+            if (std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin()) &&
+                tags_match_prefix(s.image_tags, lane.image_tags, slen)) {
                 best = slen;
             }
         }
-        return frontier > best ? frontier - best : 0U;
+        if (best >= frontier) { return 0U; }
+        if (options.fast_paths.preemption && prefix_cache_budget_bytes_ > 0U &&
+            frontier <= max_cached_tokens && frontier <= lane.history_tokens.size() &&
+            (options.fast_paths.free_cache_resume || (frontier % kPrefixBlockToks) == 0U) &&
+            pause_snapshot_hidden_ptr(ln) != nullptr &&
+            !tags_cut_mid_image(lane.image_tags, frontier) &&
+            estimate_snapshot_bytes(frontier) <= prefix_cache_budget_bytes_) {
+            return 0U;
+        }
+        return frontier - best;
     }
     bool start_pause(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr) {
         runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
@@ -8348,6 +8465,11 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
                        static_cast<std::uint32_t>(text.hidden_size), text.head_fp32 ? 4U : 2U);
     if (options.context_cache_enabled) {
         plan.io += kMaximumConcurrency * static_cast<std::uint64_t>(text.hidden_size) * 2U;
+    }
+    if (options.context_cache_enabled || allocate_mtp || options.ngram_draft_tokens > 0U ||
+        use_dflash2_kv) {
+        plan.io += static_cast<std::uint64_t>(concurrency) *
+                   static_cast<std::uint64_t>(text.hidden_size) * 2U;
     }
     if (options.dflash2_draft_tokens > 0U && config.dflash2.has_value()) {
         const auto& dc        = *config.dflash2;
