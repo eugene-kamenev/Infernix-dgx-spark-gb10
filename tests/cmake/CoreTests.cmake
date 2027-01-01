@@ -135,7 +135,8 @@ infernix_add_test(infernix_script_ban_test
 
 infernix_add_test(infernix_segment_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_segment_cache.cpp"
-  LIBRARIES infernix_text)
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  LIBRARIES infernix_text infernix::json)
 
 add_test(NAME infernix_cuda_stack_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_stack.py)

@@ -4614,6 +4614,185 @@ int test_qwen4_backported_framing() {
     return failures;
 }
 
+int test_qwen3_8_rendered_chat_segment_cache() {
+    // Build a realistic Qwen3.8 tokenizer (only real control added tokens — no synthetic "\n" or
+    // "assistant\n" added tokens from resources() — plus multi-byte BPE merges) so ToolBoundary,
+    // LeadingInstructionBoundary, execution_boundaries ("assistant\n", "<think>\n", "\n</think>\n\n"),
+    // and multi-tool </tool_response> boundaries genuinely land inside cached ordinary segments.
+    const nlohmann::json control_added = nlohmann::json::array({
+        added(248044, "<|endoftext|>", true),
+        added(248045, "<|im_start|>", true),
+        added(248046, "<|im_end|>", true),
+        added(248053, "<|vision_start|>", true),
+        added(248054, "<|vision_end|>", true),
+        added(248056, "<|image_pad|>", true),
+        added(248057, "<|video_pad|>", true),
+        added(248058, "<tool_call>"),
+        added(248059, "</tool_call>"),
+        added(248068, "<think>"),
+        added(248069, "</think>"),
+    });
+    nlohmann::json vocab  = nlohmann::json::object();
+    nlohmann::json merges = nlohmann::json::array();
+    for (int value = 0; value <= 255; ++value) {
+        const auto byte                = static_cast<std::uint8_t>(value);
+        vocab[byte_level_symbol(byte)] = fixture_byte_token(byte);
+    }
+    const std::array<std::pair<std::string, std::string>, 10> pairs{{
+        {"t", "h"},
+        {"th", "e"},
+        {"i", "n"},
+        {"e", "r"},
+        {"a", "n"},
+        {"r", "e"},
+        {"o", "n"},
+        {"t", "o"},
+        {"to", "o"},
+        {"too", "l"},
+    }};
+    int next_id = 5000;
+    for (const auto& [lhs, rhs] : pairs) {
+        vocab[lhs + rhs] = next_id++;
+        merges.push_back(nlohmann::json::array({lhs, rhs}));
+    }
+    const std::string merged_tok_json = nlohmann::json{
+        {"model", {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", std::move(merges)}}},
+        {"added_tokens", control_added},
+    }.dump();
+    nlohmann::json decoder = nlohmann::json::object();
+    for (const nlohmann::json& token : control_added) {
+        nlohmann::json entry = token;
+        const std::string id = std::to_string(entry.at("id").get<int>());
+        entry.erase("id");
+        decoder[id] = std::move(entry);
+    }
+    const std::string tok_cfg_json =
+        nlohmann::json{{"added_tokens_decoder", std::move(decoder)}}.dump();
+    const std::string gen_cfg_json = R"({"eos_token_id":[248046]})";
+
+    const fi::Tokenizer cached_tok({
+        .tokenizer_json         = merged_tok_json,
+        .tokenizer_config_json  = tok_cfg_json,
+        .generation_config_json = gen_cfg_json,
+    });
+    const fi::Tokenizer oracle_tok({
+        .tokenizer_json         = merged_tok_json,
+        .tokenizer_config_json  = tok_cfg_json,
+        .generation_config_json = gen_cfg_json,
+        .segment_cache          = infernix::text::SegmentCacheConfig{.max_entries = 0},
+    });
+    const fi::CompiledChatTemplate compiled =
+        fi::CompiledChatTemplate::resolve(reasoning_effort_template_source());
+
+    const auto encoded_equal = [](const fi::EncodedChat& a, const fi::EncodedChat& b) {
+        return a.input_ids == b.input_ids &&
+               a.rewrite_execution_frontiers == b.rewrite_execution_frontiers &&
+               a.message_boundaries == b.message_boundaries &&
+               a.cache_boundaries == b.cache_boundaries &&
+               a.rewrite_checkpoint.has_value() == b.rewrite_checkpoint.has_value() &&
+               (!a.rewrite_checkpoint ||
+                (a.rewrite_checkpoint->frontier == b.rewrite_checkpoint->frontier &&
+                 a.rewrite_checkpoint->recovery_frontier ==
+                     b.rewrite_checkpoint->recovery_frontier));
+    };
+
+    // Include UTF-8 em-dashes and CJK right after turn headers to exercise the non-ASCII safe-NFC
+    // boundary fast path on realistic Qwen3.8 prompts.
+    std::string long_sys = "Always verify every tool call \xE2\x80\x94 preserve exact invariants. ";
+    while (long_sys.size() < 400) { long_sys += "The tool verification rule and context; "; }
+    std::string long_asst1 = "\xE4\xBD\xA0\xE5\xA5\xBD I inspected the tool configuration. ";
+    while (long_asst1.size() < 400) { long_asst1 += "Detailed assistant response body text. "; }
+    std::string long_asst2 = "Summary \xE2\x80\x94 both files verified cleanly. ";
+    while (long_asst2.size() < 400) { long_asst2 += "Second turn non-thinking assistant reply. "; }
+    std::string long_reason = "Let me carefully analyze each candidate boundary and cache rule. ";
+    while (long_reason.size() < 400) { long_reason += "Step-by-step reasoning trace line. "; }
+    std::string long_tool1 = "file_a.cpp \xE2\x80\x94 line 1..50 ok; ";
+    while (long_tool1.size() < 300) { long_tool1 += "diagnostics output payload; "; }
+    std::string long_tool2 = "file_b.cpp: line 1..50 ok; ";
+    while (long_tool2.size() < 300) { long_tool2 += "secondary tool output payload; "; }
+
+    fi::ChatMessage assistant1   = chat_message(infernix::ChatRole::Assistant, long_asst1);
+    assistant1.reasoning_content = long_reason;
+    assistant1.tool_calls.push_back(
+        {.id = "call_1", .name = "read_file", .arguments_json = R"({"path":"file_a.cpp"})"});
+    assistant1.tool_calls.push_back(
+        {.id = "call_2", .name = "read_file", .arguments_json = R"({"path":"file_b.cpp"})"});
+
+    fi::ChatRenderOptions opts;
+    opts.reasoning_effort  = infernix::ReasoningEffort::Medium;
+    opts.preserve_thinking = true;
+    opts.tool_jsons        = {
+        R"({"type":"function","function":{"name":"read_file","description":"Read a file from disk with full content and metadata","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}})",
+    };
+    opts.cache_markers.push_back({
+        .location         = infernix::PromptCacheMarkerLocation::ToolBoundary,
+        .after_tool_count = 1,
+    });
+    opts.cache_markers.push_back({
+        .location                  = infernix::PromptCacheMarkerLocation::LeadingInstructionBoundary,
+        .leading_instruction_bytes = 120,
+    });
+
+    std::vector<fi::ChatMessage> turn1{
+        chat_message(infernix::ChatRole::System, long_sys),
+        chat_message(infernix::ChatRole::User, "Please inspect both files."),
+        assistant1,
+        chat_message(infernix::ChatRole::Tool, long_tool1),
+        chat_message(infernix::ChatRole::Tool, long_tool2),
+    };
+    auto turn2 = turn1;
+    turn2.push_back(chat_message(infernix::ChatRole::Assistant, long_asst2));
+    turn2.push_back(chat_message(infernix::ChatRole::User, "Now verify the summary."));
+    auto turn3 = turn2;
+    turn3.push_back(chat_message(infernix::ChatRole::Assistant, "Confirmed."));
+    turn3.push_back(chat_message(infernix::ChatRole::User, "Any remaining issues?"));
+
+    // Turn 1 -> Turn 2 (preserve_thinking = true):
+    // 5 cached >=256B segments repeat with interior boundaries:
+    //   1) system+tools pre-<tool_call> (ToolBoundary)
+    //   2) system+rules post-</tool_call> (LeadingInstructionBoundary + em-dashes)
+    //   3) assistant1 reasoning between <think> and </think> (execution_boundary)
+    //   4) assistant1 answer between </think> and <tool_call> (execution_boundary + CJK)
+    //   5) multi-tool user block (intermediate </tool_response> message_boundary)
+    const fi::RenderedChat rendered1 = compiled.render(turn1, opts);
+    const fi::RenderedChat rendered2 = compiled.render(turn2, opts);
+    const fi::EncodedChat cold1      = fi::encode_rendered_chat(cached_tok, rendered1);
+    const fi::EncodedChat oracle1    = fi::encode_rendered_chat(oracle_tok, rendered1);
+    int failures =
+        check(encoded_equal(cold1, oracle1),
+              "Qwen3.8 cold encode_rendered_chat diverged from uncached oracle");
+
+    const std::uint64_t hits_before2 = cached_tok.segment_cache_stats().hits;
+    const fi::EncodedChat warm2      = fi::encode_rendered_chat(cached_tok, rendered2);
+    const fi::EncodedChat oracle2    = fi::encode_rendered_chat(oracle_tok, rendered2);
+    const std::uint64_t delta_hits2  = cached_tok.segment_cache_stats().hits - hits_before2;
+    failures += check(delta_hits2 == 5,
+                      "Qwen3.8 Turn 2 with tools/thinking/multi-tool interior boundaries did not "
+                      "hit all 5 expected cached segments");
+    failures += check(encoded_equal(warm2, oracle2),
+                      "Qwen3.8 Turn 2 warm encode_rendered_chat diverged from uncached oracle");
+
+    // Turn 2 -> Turn 3 (preserve_thinking = false):
+    // Warm Turn 2 under preserve_thinking=false, then Turn 3 must hit BOTH stripped-thinking
+    // assistant1 and non-thinking assistant2 (each with execution_boundary right after
+    // "assistant\n") plus system+tools and multi-tool user block (5 segments total).
+    fi::ChatRenderOptions stripped_opts = opts;
+    stripped_opts.preserve_thinking     = false;
+    const fi::RenderedChat s_rendered2  = compiled.render(turn2, stripped_opts);
+    const fi::RenderedChat s_rendered3  = compiled.render(turn3, stripped_opts);
+    (void)fi::encode_rendered_chat(cached_tok, s_rendered2);
+    const std::uint64_t hits_before3 = cached_tok.segment_cache_stats().hits;
+    const fi::EncodedChat warm3      = fi::encode_rendered_chat(cached_tok, s_rendered3);
+    const fi::EncodedChat oracle3    = fi::encode_rendered_chat(oracle_tok, s_rendered3);
+    const std::uint64_t delta_hits3  = cached_tok.segment_cache_stats().hits - hits_before3;
+    failures += check(delta_hits3 >= 5,
+                      "Qwen3.8 Turn 3 with stripped/non-thinking assistant turns did not hit all "
+                      "expected cached segments");
+    failures += check(encoded_equal(warm3, oracle3),
+                      "Qwen3.8 Turn 3 warm encode_rendered_chat diverged from uncached oracle");
+    return failures;
+}
+
 int main(int argc, char** argv) try {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
@@ -4705,6 +4884,7 @@ int main(int argc, char** argv) try {
     failures += test_checkpoint_lowering_precedes_leading_instruction_tap();
     failures += test_next_turn_history();
     failures += test_tool_history_arguments();
+    failures += test_qwen3_8_rendered_chat_segment_cache();
     return failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL: uncaught exception: %s\n", error.what());

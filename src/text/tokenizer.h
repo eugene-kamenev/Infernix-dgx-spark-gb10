@@ -1,7 +1,7 @@
 #pragma once
 
 #include "text/byte_span.h"
-#include "text/segment_cache.h"
+#include "text/segment_cache_config.h"
 
 #include <array>
 #include <cstddef>
@@ -20,6 +20,8 @@
 // vocabulary, merges and added tokens are data; the normalizer and the Split pre-tokenizer are one of these fixed
 // pipelines, implemented by hand and checked against the resource's own description.
 namespace infernix::text {
+
+class SegmentTokenCache;
 
 enum class TokenizerPipeline {
     // Qwen3.5/3.6/3.8: NFC, then Qwen's Split pattern (kQwenSplitPattern).
@@ -62,6 +64,7 @@ struct TokenizerResources {
     std::string_view generation_config_json;
     // The family's pipeline: an omitted description in tokenizer.json takes it, a present one must equal it.
     TokenizerPipeline pipeline = TokenizerPipeline::Qwen;
+    SegmentCacheConfig segment_cache{};
 };
 
 struct BpeMergeRule {
@@ -148,6 +151,12 @@ struct BoundaryEncodedText {
 class Tokenizer {
 public:
     explicit Tokenizer(TokenizerResources resources);
+    ~Tokenizer();
+
+    Tokenizer(const Tokenizer&)            = delete;
+    Tokenizer& operator=(const Tokenizer&) = delete;
+    Tokenizer(Tokenizer&&)                 = delete;
+    Tokenizer& operator=(Tokenizer&&)      = delete;
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
     // Literal spans suppress added-token recognition without splitting ordinary NFC/BPE runs.
@@ -192,11 +201,7 @@ public:
     };
     using WordTable = std::unordered_map<std::string, int, WordHash, std::equal_to<>>;
 
-    [[nodiscard]] const SegmentTokenCache& segment_cache() const noexcept {
-        return *segment_cache_;
-    }
-
-    void clear_segment_cache() const { segment_cache_->clear(); }
+    [[nodiscard]] SegmentCacheStats segment_cache_stats() const;
 
 private:
     TokenizerPipeline pipeline_ = TokenizerPipeline::Qwen;
@@ -212,7 +217,7 @@ private:
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
-    std::shared_ptr<SegmentTokenCache> segment_cache_ = std::make_shared<SegmentTokenCache>();
+    std::unique_ptr<SegmentTokenCache> segment_cache_;
 };
 
 } // namespace infernix::text

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "text/byte_span.h"
-#include "text/segment_cache.h"
+#include "text/segment_cache_config.h"
 
 #include <array>
 #include <cstddef>
@@ -14,6 +14,10 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+namespace infernix::text {
+class SegmentTokenCache;
+}
 
 namespace infernix::models::qwen3_5::frontend {
 
@@ -46,6 +50,7 @@ struct TokenizerResources {
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;
     std::string_view generation_config_json;
+    text::SegmentCacheConfig segment_cache{};
 };
 
 struct BpeMergeRule {
@@ -132,6 +137,12 @@ struct BoundaryEncodedText {
 class Tokenizer {
 public:
     explicit Tokenizer(TokenizerResources resources);
+    ~Tokenizer();
+
+    Tokenizer(const Tokenizer&)            = delete;
+    Tokenizer& operator=(const Tokenizer&) = delete;
+    Tokenizer(Tokenizer&&)                 = delete;
+    Tokenizer& operator=(Tokenizer&&)      = delete;
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
     // Literal spans suppress added-token recognition without splitting ordinary BPE runs.
@@ -168,11 +179,7 @@ public:
     };
     using WordTable = std::unordered_map<std::string, int, WordHash, std::equal_to<>>;
 
-    [[nodiscard]] const text::SegmentTokenCache& segment_cache() const noexcept {
-        return *segment_cache_;
-    }
-
-    void clear_segment_cache() const { segment_cache_->clear(); }
+    [[nodiscard]] text::SegmentCacheStats segment_cache_stats() const;
 
 private:
     bool nfc_ = true;
@@ -188,8 +195,7 @@ private:
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
-    std::shared_ptr<text::SegmentTokenCache> segment_cache_ =
-        std::make_shared<text::SegmentTokenCache>();
+    std::unique_ptr<text::SegmentTokenCache> segment_cache_;
 };
 
 } // namespace infernix::models::qwen3_5::frontend
