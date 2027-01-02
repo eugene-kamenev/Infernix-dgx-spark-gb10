@@ -2371,19 +2371,23 @@ public:
 
     void ingest_reasoning_span_sources(Lane& lane, std::span<const TokenId> span) const {
         if (!lane.ngram || !options.tokenizer || span.empty()) { return; }
-        const std::string text = options.tokenizer->decode(span, {.skip_special_tokens = true});
-        if (text.empty()) { return; }
-        const std::vector<std::string> sources =
-            runtime::speculative::ngram_reasoning_list_sources(text);
-        std::size_t remaining = max_context;
-        for (const std::string& src : sources) {
-            if (remaining == 0U) { break; }
-            std::vector<TokenId> tokens = options.tokenizer->encode(
-                src, {.parse_added_tokens = false, .max_tokens = remaining});
-            if (tokens.empty()) { continue; }
-            remaining -= std::min(remaining, tokens.size());
-            lane.ngram->ingest(tokens);
-        }
+        // Sampled tokens can form invalid UTF-8, and decode() throws on it. These sources only speed up
+        // drafting, so a span that cannot be read is skipped instead of failing the engine.
+        try {
+            const std::string text = options.tokenizer->decode(span, {.skip_special_tokens = true});
+            if (text.empty()) { return; }
+            const std::vector<std::string> sources =
+                runtime::speculative::ngram_reasoning_list_sources(text);
+            std::size_t remaining = max_context;
+            for (const std::string& src : sources) {
+                if (remaining == 0U) { break; }
+                std::vector<TokenId> tokens = options.tokenizer->encode(
+                    src, {.parse_added_tokens = false, .max_tokens = remaining});
+                if (tokens.empty()) { continue; }
+                remaining -= std::min(remaining, tokens.size());
+                lane.ngram->ingest(tokens);
+            }
+        } catch (const std::exception&) { return; }
     }
 
     void on_committed_token_for_ngram(Lane& lane, TokenId tok) const {
