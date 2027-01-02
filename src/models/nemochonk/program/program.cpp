@@ -923,7 +923,7 @@ public:
         if (dflash_kv_base != nullptr) cudaFree(dflash_kv_base);
         for (auto& lane : lanes) {
             if (lane.vision_emb_buf != nullptr) {
-                cudaFree(lane.vision_emb_buf);
+                prefix_raw_free(lane.vision_emb_buf);
                 lane.vision_emb_buf = nullptr;
             }
         }
@@ -3720,7 +3720,9 @@ public:
 
     void free_lane_vision(Lane& lane) noexcept {
         if (lane.vision_emb_buf != nullptr) {
-            cudaFree(lane.vision_emb_buf);
+            // Stream-ordered: submitted prefill work can still read the buffer, and cudaFree does not
+            // wait for it when the buffer comes from prefix_mem_pool_.
+            prefix_raw_free(lane.vision_emb_buf);
             lane.vision_emb_buf = nullptr;
             lane.vision_emb_cap = 0;
         }
@@ -3749,7 +3751,7 @@ public:
         const std::size_t need = static_cast<std::size_t>(total_nm) * static_cast<std::size_t>(H) * 2U;
         if (need > lane.vision_emb_cap) {
             if (lane.vision_emb_buf != nullptr) {
-                cudaFree(lane.vision_emb_buf);
+                prefix_raw_free(lane.vision_emb_buf);
                 lane.vision_emb_buf = nullptr;
                 lane.vision_emb_cap = 0;
             }
