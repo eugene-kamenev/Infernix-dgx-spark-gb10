@@ -596,6 +596,8 @@ The official conversion examples select these maintained templates:
 |---|---|---|
 | Qwen3.6 Dense/MoE | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
 | Qwen3.8 27B and Flash-Next | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
+| Qwen4-35B-A3B | [qwen4_35b-a3b.jinja](../tools/chat_templates/qwen4_35b-a3b.jinja) | thinking on; effort `high`; closed-turn reasoning retained; includes `<IMPORTANT>` and `Operational rules:` tool prompt |
+| Qwen4-35B-A3B (official wire format) | [qwen4_35b-a3b-official.jinja](../tools/chat_templates/qwen4_35b-a3b-official.jinja) | thinking on; effort `high`; closed-turn reasoning retained; omits `<IMPORTANT>` and `Operational rules:` for downstream harnesses/evals |
 
 Use your own Jinja file to change the artifact's default template. A startup
 [`--chat-template FILE`](cli.md#text-input) overrides the stored template.

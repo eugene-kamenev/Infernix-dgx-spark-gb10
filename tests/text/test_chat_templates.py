@@ -8,6 +8,7 @@ import subprocess
 import sys
 import unittest
 
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +17,18 @@ SOURCES = {
     version: (ROOT / "tools" / "chat_templates" / f"{version}.jinja").read_text()
     for version in ("qwen3_6", "qwen3_8")
 }
+QWEN4_SOURCES = {
+    version: (ROOT / "tools" / "chat_templates" / f"{version}.jinja").read_text()
+    for version in ("qwen4_35b-a3b", "qwen4_35b-a3b-official")
+}
+
+
+class GenerationExtension(Extension):
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
 def fail(message):
@@ -24,17 +37,23 @@ def fail(message):
 
 def compile_template(source):
     env = ImmutableSandboxedEnvironment(
-        trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=["jinja2.ext.loopcontrols", GenerationExtension],
     )
     # Transformers' chat-template JSON convention, with insertion order preserved.
     env.filters["tojson"] = lambda value, **kwargs: json.dumps(
         value, **{"ensure_ascii": False, **kwargs}
     )
+    env.filters.setdefault("items", lambda mapping: mapping.items())
     env.globals["raise_exception"] = fail
     return env.from_string(source)
 
 
 TEMPLATES = {key: compile_template(source) for key, source in SOURCES.items()}
+QWEN4_TEMPLATES = {
+    key: compile_template(source) for key, source in QWEN4_SOURCES.items()
+}
 
 
 def message(role, content, **fields):
@@ -291,6 +310,204 @@ class ChatTemplates(unittest.TestCase):
             with self.subTest(template=name, context=context):
                 try:
                     expected = TEMPLATES[name].render(**context)
+                except ValueError:
+                    self.assertFalse(got["ok"])
+                else:
+                    self.assertTrue(got["ok"], got.get("error"))
+                    self.assertEqual(got["text"], expected)
+
+
+class Qwen4ChatTemplates(unittest.TestCase):
+    def render(self, version, messages, **kwargs):
+        return QWEN4_TEMPLATES[version].render(
+            messages=messages,
+            **{"add_generation_prompt": False, **kwargs},
+        )
+
+    def test_non_tool_parity(self):
+        history = [
+            message("system", "Always confirm before mutating state."),
+            message("user", "first"),
+            message("assistant", "answer", reasoning_content="prior reasoning"),
+            message("developer", "policy update"),
+            message("user", "second"),
+        ]
+        for extra in (
+            {"add_generation_prompt": False},
+            {"add_generation_prompt": True},
+            {"add_generation_prompt": True, "reasoning_effort": "max"},
+            {"add_generation_prompt": True, "reasoning_effort": "medium"},
+            {"add_generation_prompt": True, "reasoning_effort": "minimal"},
+            {"add_generation_prompt": True, "reasoning_effort": "none"},
+            {"add_generation_prompt": True, "preserve_thinking": False},
+        ):
+            with self.subTest(extra=extra):
+                default_text = self.render("qwen4_35b-a3b", history, **extra)
+                official_text = self.render("qwen4_35b-a3b-official", history, **extra)
+                self.assertEqual(official_text, default_text)
+                self.assertNotIn("<IMPORTANT>", official_text)
+                self.assertNotIn("Operational rules:", official_text)
+
+        continuation = [
+            message("user", "question"),
+            message("assistant", "  def f():\n    "),
+        ]
+        self.assertEqual(
+            self.render(
+                "qwen4_35b-a3b-official",
+                continuation,
+                continue_final_message=True,
+                enable_thinking=False,
+            ),
+            self.render(
+                "qwen4_35b-a3b",
+                continuation,
+                continue_final_message=True,
+                enable_thinking=False,
+            ),
+        )
+
+    def test_tools_official_omits_injected_rules(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "transfer",
+                    "description": "Transfer funds.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"amount": {"type": "number"}},
+                        "required": ["amount"],
+                    },
+                },
+            }
+        ]
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "transfer", "arguments": {"amount": 10}},
+        }
+        history = [
+            message("system", "Always ask for explicit confirmation first."),
+            message("user", "Send 10."),
+            message(
+                "assistant",
+                "",
+                reasoning_content="checking policy",
+                tool_calls=[call],
+            ),
+            message("tool", '{"status": "ok"}', tool_call_id="call_1"),
+        ]
+        for add_generation_prompt in (False, True):
+            with self.subTest(add_generation_prompt=add_generation_prompt):
+                default_text = self.render(
+                    "qwen4_35b-a3b",
+                    history,
+                    tools=tools,
+                    add_generation_prompt=add_generation_prompt,
+                )
+                official_text = self.render(
+                    "qwen4_35b-a3b-official",
+                    history,
+                    tools=tools,
+                    add_generation_prompt=add_generation_prompt,
+                )
+                self.assertIn("<IMPORTANT>", default_text)
+                self.assertIn("Operational rules:", default_text)
+                self.assertNotIn("<IMPORTANT>", official_text)
+                self.assertNotIn("Operational rules:", official_text)
+                self.assertIn("# Tools\n\n", official_text)
+                self.assertIn("<tools>\n", official_text)
+                self.assertIn(
+                    "<tool_call>\n<function=transfer>\n<parameter=amount>\n10\n</parameter>\n</function>\n</tool_call>",
+                    official_text,
+                )
+                self.assertIn('<|im_start|>tool\n{"status": "ok"}\n<|im_end|>\n', official_text)
+                # Everything before <IMPORTANT> and from <|im_end|> onward matches byte-for-byte.
+                injected_start = default_text.index("\n\n<IMPORTANT>")
+                system_end = default_text.index("<|im_end|>\n")
+                self.assertEqual(
+                    official_text,
+                    default_text[:injected_start] + default_text[system_end:],
+                )
+
+    def test_cpp_matches_independent_renderer(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "inspect", "parameters": {"type": "object"}},
+            }
+        ]
+        call = {
+            "id": "c1",
+            "type": "function",
+            "function": {
+                "name": "inspect",
+                "arguments": {"city": "北京", "enabled": True},
+            },
+        }
+        contexts = [
+            dict(messages=[message("user", "你好🌏")], add_generation_prompt=True),
+            dict(
+                messages=[message("user", "hi")],
+                add_generation_prompt=True,
+                enable_thinking=False,
+            ),
+            dict(
+                messages=[
+                    message("system", "policy"),
+                    message("user", "inspect"),
+                    message(
+                        "assistant",
+                        "",
+                        reasoning_content="plan",
+                        tool_calls=[call],
+                    ),
+                    message("tool", "ok", tool_call_id="c1"),
+                ],
+                tools=tools,
+                add_generation_prompt=True,
+                reasoning_effort="medium",
+            ),
+            dict(
+                messages=[
+                    message("user", "first"),
+                    message("assistant", "answer", reasoning_content="reason"),
+                    message("user", "next"),
+                ],
+                tools=tools,
+                add_generation_prompt=False,
+                preserve_thinking=False,
+            ),
+            dict(
+                messages=[message("user", "first"), message("assistant", "  def f():\n    ")],
+                add_generation_prompt=False,
+                continue_final_message=True,
+                enable_thinking=False,
+            ),
+        ]
+        cases = [(name, context) for name in QWEN4_SOURCES for context in contexts]
+        result = subprocess.run(
+            [str(RENDERER), "--render"],
+            text=True,
+            capture_output=True,
+            check=True,
+            input="".join(
+                json.dumps(
+                    {"source": QWEN4_SOURCES[name], "context": context},
+                    ensure_ascii=False,
+                )
+                + "\n"
+                for name, context in cases
+            ),
+            timeout=30,
+        )
+        actual = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(len(actual), len(cases))
+        for (name, context), got in zip(cases, actual):
+            with self.subTest(template=name, context=context):
+                try:
+                    expected = QWEN4_TEMPLATES[name].render(**context)
                 except ValueError:
                     self.assertFalse(got["ok"])
                 else:
